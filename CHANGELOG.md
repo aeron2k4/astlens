@@ -3,6 +3,15 @@
 All notable changes to astlens. Versions follow [Semantic Versioning](https://semver.org/).
 Each entry ends with the commits that made it.
 
+## 0.8.3 (2026-12-05)
+
+### Fixed
+
+- Keep guard fixtures distinct on case-insensitive filesystems so macOS CI
+  checks uppercase non-code paths correctly (`a4493c0`).
+- Update `url` to 2.5.9 to fix the nested `blob:` URL stack overflow reported
+  in RUSTSEC-2026-0592 (`a4493c0`).
+
 ## 0.8.2 (2026-12-05)
 
 ### Changed
