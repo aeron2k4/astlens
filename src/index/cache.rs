@@ -8,8 +8,8 @@
 //!    and validated by the file's git blob hash, so an unchanged file is never
 //!    re-parsed even after the server restarts or the mtime is touched.
 //!
-//! Writes to the store are buffered and committed in one transaction by
-//! [`ParseCache::flush`], so a project-wide search costs a single fsync.
+//! Writes to the store are buffered and committed in bounded batches, or by
+//! [`ParseCache::flush`], so searches amortize fsync without retaining every parse.
 //!
 //! Beside the parsed files, the cache keeps each file's [`SymbolNames`] under
 //! a budget of their own, a fraction of the size, so symbol search over a
@@ -43,6 +43,8 @@ const STALE_AFTER: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const MAP_SIZE: usize = 1 << 30;
 /// Pending writes that trigger an automatic flush.
 const FLUSH_THRESHOLD: usize = 512;
+/// Cap retained parse results even when the cache has a large memory budget.
+const MAX_PENDING_BYTES: usize = 8 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CacheError {
@@ -371,6 +373,27 @@ struct NamesEntry {
 /// library, so a workspace-wide search does not evict what it just parsed.
 pub const DEFAULT_MAX_BYTES: usize = 512 << 20;
 
+#[derive(Default)]
+struct PendingWrites {
+    items: Vec<(PathBuf, String, Arc<CachedFile>)>,
+    bytes: usize,
+}
+
+impl PendingWrites {
+    // Keep the pending mutex locked through persistence: detached batches could
+    // otherwise retain an unbounded number of evicted files during slow writes.
+    fn flush(&mut self, store: &PersistentStore) {
+        if self.items.is_empty() {
+            return;
+        }
+        if let Err(err) = store.save(&self.items) {
+            tracing::warn!(%err, count = self.items.len(), "failed to persist parse results");
+        }
+        self.items.clear();
+        self.bytes = 0;
+    }
+}
+
 pub struct ParseCache {
     entries: RwLock<HashMap<PathBuf, Entry>>,
     clock: AtomicU64,
@@ -380,7 +403,7 @@ pub struct ParseCache {
     used_bytes: AtomicU64,
     max_file_bytes: u64,
     store: Option<PersistentStore>,
-    pending: Mutex<Vec<(PathBuf, String, Arc<CachedFile>)>>,
+    pending: Mutex<PendingWrites>,
     counters: Counters,
     names: RwLock<HashMap<PathBuf, NamesEntry>>,
     /// Sum of the weights of `names`; changed only under its write lock.
@@ -403,7 +426,7 @@ impl ParseCache {
             used_bytes: AtomicU64::new(0),
             max_file_bytes,
             store: None,
-            pending: Mutex::new(Vec::new()),
+            pending: Mutex::new(PendingWrites::default()),
             counters: Counters::default(),
             names: RwLock::new(HashMap::new()),
             names_bytes: AtomicU64::new(0),
@@ -452,31 +475,38 @@ impl ParseCache {
 
     /// Commit buffered parse results to the persistent store, if any.
     pub fn flush(&self) {
-        let Some(store) = &self.store else {
-            return;
-        };
-        let items = match self.pending.lock() {
-            Ok(mut pending) => std::mem::take(&mut *pending),
-            Err(_) => return,
-        };
-        if items.is_empty() {
-            return;
-        }
-        if let Err(err) = store.save(&items) {
-            tracing::warn!(%err, count = items.len(), "failed to persist parse results");
+        if let Some(store) = &self.store
+            && let Ok(mut pending) = self.pending.lock()
+        {
+            pending.flush(store);
         }
     }
 
     fn queue_write(&self, path: &Path, blob: String, file: &Arc<CachedFile>) {
-        let full = match self.pending.lock() {
-            Ok(mut pending) => {
-                pending.push((path.to_path_buf(), blob, Arc::clone(file)));
-                pending.len() >= FLUSH_THRESHOLD
-            }
-            Err(_) => false,
+        let Some(store) = &self.store else {
+            return;
         };
-        if full {
-            self.flush();
+        let Ok(mut pending) = self.pending.lock() else {
+            return;
+        };
+        // Pending Arcs can outlive LRU eviction. Bound that extra retention to
+        // 1/8 of the cache budget, with an absolute cap for large caches.
+        let budget = (self.max_bytes / 8).clamp(1, MAX_PENDING_BYTES);
+        let weight = file
+            .weight()
+            .saturating_add(path.as_os_str().len())
+            .saturating_add(blob.len());
+        if pending.bytes.saturating_add(weight) > budget {
+            pending.flush(store);
+        }
+        pending
+            .items
+            .push((path.to_path_buf(), blob, Arc::clone(file)));
+        pending.bytes = pending.bytes.saturating_add(weight);
+        // A single oversized parse is persisted synchronously, never left
+        // buffered. All writes stay serialized under the pending mutex.
+        if pending.bytes >= budget || pending.items.len() >= FLUSH_THRESHOLD {
+            pending.flush(store);
         }
     }
 
@@ -779,6 +809,110 @@ mod tests {
         assert_eq!(cache.used_bytes(), weight * 2);
         cache.invalidate(&paths[3]);
         assert_eq!((cache.len(), cache.used_bytes()), (1, weight));
+    }
+
+    #[test]
+    fn pending_writes_do_not_retain_evicted_files_beyond_the_byte_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!("fn f() {{}}\n{}", "// padding\n".repeat(100));
+        let weight = CachedFile {
+            parsed: parser::parse_source(Lang::Rust, &source).unwrap(),
+            source: source.clone(),
+        }
+        .weight();
+        let budget = weight * 32;
+        let cache = ParseCache::new(1, 4096)
+            .with_max_bytes(budget)
+            .with_store(PersistentStore::open(&dir.path().join("store")).unwrap());
+        let mut files = Vec::new();
+        for i in 0..12 {
+            let path = dir.path().join(format!("f{i}.rs"));
+            fs::write(&path, &source).unwrap();
+            let file = cache.get(&path).unwrap();
+            files.push((path, Arc::downgrade(&file)));
+            drop(file);
+            let retained: usize = files
+                .iter()
+                .take(files.len() - 1)
+                .filter_map(|(_, file)| file.upgrade())
+                .map(|file| file.weight())
+                .sum();
+            assert!(retained <= budget / 8, "pending retains {retained} bytes");
+        }
+        // Byte-triggered batches reach disk before the 512-entry threshold.
+        let blob = git::blob_hash(source.as_bytes());
+        let store = cache.store.as_ref().unwrap();
+        assert!(store.load(&files[0].0, &blob).is_some());
+        cache.flush();
+        for (path, _) in &files {
+            assert!(store.load(path, &blob).is_some());
+        }
+        assert!(
+            files[..files.len() - 1]
+                .iter()
+                .all(|(_, file)| file.upgrade().is_none())
+        );
+    }
+
+    #[test]
+    fn oversized_pending_writes_are_persisted_without_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.rs");
+        let source = "fn f() {}\n";
+        fs::write(&path, source).unwrap();
+        for budget in [0, 1, 1024] {
+            let cache = ParseCache::default().with_max_bytes(budget).with_store(
+                PersistentStore::open(&dir.path().join(format!("store{budget}"))).unwrap(),
+            );
+            let file = cache.get(&path).unwrap();
+            let weak = Arc::downgrade(&file);
+            drop(file);
+            cache.invalidate(&path);
+            assert!(weak.upgrade().is_none());
+            let pending = cache.pending.lock().unwrap();
+            assert!(pending.items.is_empty());
+            assert_eq!(pending.bytes, 0);
+            assert!(
+                cache
+                    .store
+                    .as_ref()
+                    .unwrap()
+                    .load(&path, &git::blob_hash(source.as_bytes()))
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn pending_writes_still_flush_at_the_count_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ParseCache::default()
+            .with_store(PersistentStore::open(&dir.path().join("store")).unwrap());
+        let source = "fn f() {}\n".to_string();
+        let file = Arc::new(CachedFile {
+            parsed: parser::parse_source(Lang::Rust, &source).unwrap(),
+            source,
+        });
+        for i in 0..FLUSH_THRESHOLD {
+            cache.queue_write(Path::new(&format!("f{i}.rs")), format!("blob{i}"), &file);
+            if i == FLUSH_THRESHOLD - 2 {
+                let pending = cache.pending.lock().unwrap();
+                assert_eq!(pending.items.len(), FLUSH_THRESHOLD - 1);
+                assert!(pending.bytes > 0);
+            }
+        }
+        let pending = cache.pending.lock().unwrap();
+        assert!(pending.items.is_empty());
+        assert_eq!(pending.bytes, 0);
+        assert_eq!(Arc::strong_count(&file), 1);
+        assert!(
+            cache
+                .store
+                .as_ref()
+                .unwrap()
+                .load(Path::new("f0.rs"), "blob0")
+                .is_some()
+        );
     }
 
     #[test]
