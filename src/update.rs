@@ -240,13 +240,20 @@ fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
         #[cfg(windows)]
         Err(err) => {
             let _ = err;
-            let old = target.with_extension(format!("old-{}", std::process::id()));
+            let old = backup_path(target);
             fs::rename(target, &old)?;
             fs::rename(source, target)
         }
         #[cfg(not(windows))]
         Err(err) => Err(err),
     }
+}
+
+#[cfg(any(windows, test))]
+fn backup_path(target: &Path) -> PathBuf {
+    let mut name = target.as_os_str().to_os_string();
+    name.push(format!(".old-{}", std::process::id()));
+    PathBuf::from(name)
 }
 
 /// Remove the copies `replace_file` left on Windows, whose process is gone.
@@ -409,6 +416,25 @@ mod tests {
             assert!(install_download(&exe, b"new").is_err());
             assert_eq!(fs::read(&exe).unwrap(), b"old");
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn backup_names_match_cleanup_for_binary_extensions() {
+        for name in ["astlens", "astlens.exe", "astlens.custom.exe"] {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join(name);
+            fs::write(&exe, b"new").unwrap();
+            let backup = backup_path(&exe);
+            assert_eq!(
+                backup.file_name().unwrap(),
+                format!("{name}.old-{}", std::process::id()).as_str()
+            );
+            fs::write(&backup, b"old").unwrap();
+
+            remove_stale_copies(&exe);
+            assert!(!backup.exists());
+            assert_eq!(fs::read(&exe).unwrap(), b"new");
         }
     }
 
