@@ -1347,7 +1347,7 @@
       </span>
       astlens
     </a>
-    <span class="verbadge" translate="no">v0.8.1</span>
+    <span class="verbadge" translate="no">v0.8.2</span>
     <nav class="topnav" aria-label="Primary">
       <a href="#inspector">Inspector</a>
       <a href="#benchmarks">Benchmarks</a>
@@ -1493,7 +1493,7 @@
         <ul class="compare-list ast">
           <li><code translate="no">codebase_map</code> compacts 4.09M tokens of Go stdlib outlines into 1,996 tokens.</li>
           <li><code translate="no">find_references</code> filters to parsed identifier tokens — dropping 38.7%–62.9% of grep noise.</li>
-          <li><code translate="no">replace_symbol</code> and <code translate="no">replace_text</code> check syntax with tree-sitter before atomic write.</li>
+          <li>Edits reject new tree-sitter syntax errors when the original parses cleanly. Use <code translate="no">expected_source</code> with <code translate="no">replace_symbol</code> to reject stale replacements; syntax checks do not check types.</li>
         </ul>
       </div>
     </div>
@@ -1575,7 +1575,7 @@
         <span class="step-idx" aria-hidden="true">1</span>
         <div>
           <h3>Install the Binary</h3>
-          <p>Download <code translate="no">v0.8.1</code> with the install script into <code translate="no">~/.local/bin/astlens</code>, or install from <code translate="no">crates.io</code> via Cargo.</p>
+          <p>Download <code translate="no">v0.8.2</code> with the install script into <code translate="no">~/.local/bin/astlens</code>, or install from <code translate="no">crates.io</code> via Cargo.</p>
         </div>
       </li>
       <li>
@@ -1598,8 +1598,8 @@
       <div class="install-pane active" id="pane-script" role="tabpanel" aria-labelledby="install-tab-script">
         <p class="why">Downloads the release binary for Linux x86_64, macOS, or Windows (Git Bash), verifies <code translate="no">SHA256SUMS</code>, and builds from source on unsupported targets.</p>
         <div class="codeblock">
-          <pre id="code-script" translate="no"><span class="cm"># install latest release (or pin --version v0.8.1)</span>
-curl -fsSL https://raw.githubusercontent.com/aeron2k4/astlens/main/scripts/install.sh | bash -s -- --version v0.8.1
+          <pre id="code-script" translate="no"><span class="cm"># install latest release (or pin --version v0.8.2)</span>
+curl -fsSL https://raw.githubusercontent.com/aeron2k4/astlens/main/scripts/install.sh | bash -s -- --version v0.8.2
 
 <span class="cm"># register MCP server + guard hook for Claude Code / OpenCode / Antigravity</span>
 astlens install</pre>
@@ -1611,7 +1611,7 @@ astlens install</pre>
       </div>
 
       <div class="install-pane" id="pane-cargo" role="tabpanel" aria-labelledby="install-tab-cargo">
-        <p class="why">Installs <code translate="no">astlens 0.8.1</code> directly from <code translate="no">crates.io</code> into <code translate="no">~/.cargo/bin</code> (requires Rust 1.90 or later).</p>
+        <p class="why">Installs <code translate="no">astlens 0.8.2</code> directly from <code translate="no">crates.io</code> into <code translate="no">~/.cargo/bin</code> (requires Rust 1.90 or later).</p>
         <div class="codeblock">
           <pre id="code-cargo" translate="no">cargo install astlens
 
@@ -1625,11 +1625,11 @@ astlens install</pre>
       </div>
 
       <div class="install-pane" id="pane-release" role="tabpanel" aria-labelledby="install-tab-release">
-        <p class="why">Direct asset downloads with <code translate="no">SHA256SUMS</code> and SLSA build provenance on <a href="https://github.com/aeron2k4/astlens/releases/tag/v0.8.1" target="_blank" rel="noopener">GitHub Releases</a>.</p>
+        <p class="why">Direct asset downloads with <code translate="no">SHA256SUMS</code> and SLSA build provenance on <a href="https://github.com/aeron2k4/astlens/releases/tag/v0.8.2" target="_blank" rel="noopener">GitHub Releases</a>.</p>
         <div class="codeblock">
           <pre id="code-release" translate="no"><span class="cm"># download Linux x86_64 binary and verify SLSA provenance</span>
 mkdir -p ~/.local/bin
-curl -fsSL https://github.com/aeron2k4/astlens/releases/download/v0.8.1/astlens-linux -o ~/.local/bin/astlens
+curl -fsSL https://github.com/aeron2k4/astlens/releases/download/v0.8.2/astlens-linux -o ~/.local/bin/astlens
 chmod +x ~/.local/bin/astlens
 gh attestation verify ~/.local/bin/astlens --repo aeron2k4/astlens
 ~/.local/bin/astlens install</pre>
@@ -1664,7 +1664,7 @@ install -m 755 target/release/astlens ~/.local/bin/astlens
       <div class="cmd-row"><div>astlens doctor</div><div>Inspect binary path, installer owner, duplicate copies, and target asset</div></div>
       <div class="cmd-row"><div>astlens uninstall</div><div>Remove client registrations, shell PATH entry, and the installed binary</div></div>
       <div class="cmd-row"><div>astlens --serve [ROOT]</div><div>Run the MCP server over stdio (syncs MCP <code translate="no">roots/list</code> when root is omitted)</div></div>
-      <div class="cmd-row"><div>astlens --version</div><div>Print installed version (<code translate="no">0.8.1</code>)</div></div>
+      <div class="cmd-row"><div>astlens --version</div><div>Print installed version (<code translate="no">0.8.2</code>)</div></div>
     </div>
   </section>
 
@@ -2098,16 +2098,16 @@ install -m 755 target/release/astlens ~/.local/bin/astlens
     { name: "codebase_map", cat: "map", mode: "ro", modeLabel: "read-only", desc: "PageRank map of the symbols other files rely on most, bounded by max_tokens (default 2,000, max 100,000) and optional focus." },
     { name: "get_file_outline", cat: "map", mode: "ro", modeLabel: "read-only", desc: "List symbols in a file with signatures and line ranges; optional max_depth=0 for top-level only." },
     { name: "search_symbols", cat: "map", mode: "ro", modeLabel: "read-only", desc: "Ranked definition search across the workspace or optional dir/library (exact > case-insensitive > prefix > substring)." },
-    { name: "find_references", cat: "map", mode: "ro", modeLabel: "read-only", desc: "Locate identifier token uses in source files while skipping comments and string literals." },
+    { name: "find_references", cat: "map", mode: "ro", modeLabel: "read-only", desc: "Locate identifier token uses, skipping comments and strings; report unreadable or incompletely parsed files. Uses AST heuristics, not full type resolution." },
     { name: "search_text", cat: "map", mode: "ro", modeLabel: "read-only", desc: "Literal or regex text search respecting .gitignore, showing enclosing symbol and line context." },
     { name: "list_files", cat: "map", mode: "ro", modeLabel: "read-only", desc: "Walk workspace or library directory files, respecting .gitignore and hidden-file rules." },
-    { name: "read_symbol", cat: "read", mode: "ro", modeLabel: "read-only", desc: "Return line-numbered source of one or more symbols (`name` or batch `names`) in one lookup, including attached doc comments." },
-    { name: "read_lines", cat: "read", mode: "ro", modeLabel: "read-only", desc: "Read a 1-based inclusive line range (capped at 400 lines per call), including plain-text and library files." },
-    { name: "read_file_pruned", cat: "read", mode: "ro", modeLabel: "read-only", desc: "Shrink a file to max_tokens cleanly: Full → ElidedBodies (preserving kept & nested symbols) → Outline → Truncated." },
-    { name: "replace_symbol", cat: "edit", mode: "safe-edit", modeLabel: "syntax-checked", desc: "Rewrite or delete one symbol without prior read; aborts atomic write if new syntax errors are introduced." },
-    { name: "replace_text", cat: "edit", mode: "safe-edit", modeLabel: "syntax-checked", desc: "Apply ordered exact-text replacements atomically; guarded by tree-sitter check and 16 MiB plain-text cap." },
+    { name: "read_symbol", cat: "read", mode: "ro", modeLabel: "read-only", desc: "Return exact source of one or more symbols, including attached comments. Refuses source output above 1 MiB; request fewer symbols or use pruned reads." },
+    { name: "read_lines", cat: "read", mode: "ro", modeLabel: "read-only", desc: "Read a 1-based inclusive line range, capped at 400 lines and 1 MiB of source per call, including plain-text and library files." },
+    { name: "read_file_pruned", cat: "read", mode: "ro", modeLabel: "read-only", desc: "Shrink a file to a soft token estimate: full source, elided bodies, outline, then truncation. Preserved keep bodies may exceed the budget; overflow is reported." },
+    { name: "replace_symbol", cat: "edit", mode: "safe-edit", modeLabel: "syntax-checked", desc: "Rewrite or delete a symbol; optional expected_source rejects stale replacements. Syntax checks apply only when the original parses cleanly." },
+    { name: "replace_text", cat: "edit", mode: "safe-edit", modeLabel: "syntax-checked", desc: "Apply ordered exact-text replacements all or none, with a 16 MiB plain-text cap. Syntax checks apply only to supported files that originally parse cleanly." },
     { name: "replace_lines", cat: "edit", mode: "safe-edit", modeLabel: "syntax-checked", desc: "Swap or delete lines [start..end] guarded by an exact expect check so stale line numbers cannot corrupt code." },
-    { name: "insert_symbol", cat: "edit", mode: "safe-edit", modeLabel: "additive", desc: "Insert a new definition before or after a named symbol (or at file end), verified by tree-sitter before write." },
+    { name: "insert_symbol", cat: "edit", mode: "safe-edit", modeLabel: "additive", desc: "Insert a definition before or after a symbol, or at file end. Syntax checks apply only to supported files that originally parse cleanly." },
     { name: "changed_symbols", cat: "git", mode: "ro", modeLabel: "read-only", desc: "Group uncommitted working-tree or staged git diffs (optionally scoped by dir) by affected AST symbol." },
     { name: "git_status", cat: "git", mode: "ro", modeLabel: "read-only", desc: "Report concise workspace git working-tree status scoped under the active root or optional dir." }
   ];

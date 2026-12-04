@@ -3,6 +3,31 @@
 All notable changes to astlens. Versions follow [Semantic Versioning](https://semver.org/).
 Each entry ends with the commits that made it.
 
+## 0.8.2 (2026-12-05)
+
+### Changed
+
+- Exact symbol and line reads refuse source output above 1 MiB. Pruned reads
+  report when preserved bodies exceed the soft token budget, and tool descriptions
+  clarify the limits of syntax validation (`1e7fa0c`).
+
+### Fixed
+
+- Reference searches report unreadable and incompletely parsed files and retain
+  method callback references (`1e7fa0c`, `6ac4762`).
+- Symbol replacements accept optional `expected_source` to reject stale edits
+  (`1e7fa0c`).
+- Serialize edit transactions across workspaces and symlink aliases within a
+  server process, detect external changes before writing, and distinguish
+  removed, added and modified overloads (`d215960`).
+- Bound large-file text-search memory, pending parse retention and revision blob
+  reads, and decode quoted Git diff paths (`10bdf5c`, `0389d4b`, `090ea8e`,
+  `30f3b5b`).
+- Preserve requested symbol bodies when pruning files, even when they exceed
+  the soft budget (`d4bbb8f`).
+- Restore the installed binary after an update failure and align Windows backup
+  naming with replacement behavior (`8ae9c4e`, `8e2b239`).
+
 ## 0.8.1 (2026-11-25)
 
 ### Fixed
