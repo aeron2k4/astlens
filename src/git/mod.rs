@@ -267,7 +267,7 @@ pub fn diff(root: &Path, base: &str, staged: bool) -> Result<Vec<FileDiff>> {
         bail!("invalid git revision: {base:?}");
     }
     let mut cmd = Command::new("git");
-    // Fixed prefixes and unquoted paths whatever the user's git config says.
+    // Fixed prefixes and literal non-ASCII bytes whatever the user's git config says.
     cmd.arg("-C").arg(root).args([
         "-c",
         "core.quotePath=false",
@@ -405,14 +405,12 @@ fn push_announced(files: &mut Vec<FileDiff>, header_old: &mut Option<String>, ki
     }
 }
 
-/// The old side of a `diff --git a/<old> b/<new>` line, which git quotes when a
-/// path holds a character it cannot print as is.
 fn diff_old_path(rest: &str) -> Option<String> {
-    let rest = rest.strip_prefix("a/")?;
-    if let Some(quoted) = rest.strip_prefix('"') {
-        let (path, _) = quoted.split_once('"')?;
-        return Some(path.to_string());
+    if rest.starts_with('"') {
+        let (path, _) = quoted_path(rest)?;
+        return path.strip_prefix("a/").map(str::to_string);
     }
+    let rest = rest.strip_prefix("a/")?;
     // Without quoting, the two sides are equal or the second starts at ` b/`;
     // the first such split that names the same path wins is not knowable here,
     // so take the last one.
@@ -428,11 +426,56 @@ enum Kind {
     Moved,
 }
 
-/// The path in a `---` or `+++` line. Git ends the line with a tab when the
-/// path has a space; a path that itself holds a tab is quoted instead.
 fn header_path(text: &str, prefix: &str) -> Option<String> {
+    if text.starts_with('"') {
+        let (path, _) = quoted_path(text)?;
+        return path.strip_prefix(prefix).map(str::to_string);
+    }
     let path = text.strip_prefix(prefix)?;
     Some(path.strip_suffix('\t').unwrap_or(path).to_string())
+}
+
+/// Decode one Git C-quoted path, including octal-escaped UTF-8 bytes.
+fn quoted_path(text: &str) -> Option<(String, &str)> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut decoded = Vec::new();
+    let mut at = 1;
+    while let Some(&byte) = bytes.get(at) {
+        at += 1;
+        match byte {
+            b'"' => return Some((String::from_utf8(decoded).ok()?, &text[at..])),
+            b'\\' => {
+                let escaped = *bytes.get(at)?;
+                at += 1;
+                let value = match escaped {
+                    b'a' => 7,
+                    b'b' => 8,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 11,
+                    b'f' => 12,
+                    b'r' => b'\r',
+                    b'\\' | b'"' => escaped,
+                    b'0'..=b'3' => {
+                        let second = *bytes.get(at)?;
+                        let third = *bytes.get(at + 1)?;
+                        if !(b'0'..=b'7').contains(&second) || !(b'0'..=b'7').contains(&third) {
+                            return None;
+                        }
+                        at += 2;
+                        (escaped - b'0') * 64 + (second - b'0') * 8 + third - b'0'
+                    }
+                    _ => return None,
+                };
+                decoded.push(value);
+            }
+            _ => decoded.push(byte),
+        }
+    }
+    None
 }
 
 /// Contents of `path` (relative to `root`) at `rev`, or in the index when
@@ -593,6 +636,68 @@ mod tests {
         let files = parse_diff(raw);
         assert_eq!(files[0].path, "my file.rs");
         assert!(files[0].deleted);
+    }
+
+    #[test]
+    fn decodes_git_c_quoted_paths() {
+        assert_eq!(
+            header_path(r#""b/a\tb\nc\r\"\\\303\251.rs""#, "b/"),
+            Some("a\tb\nc\r\"\\é.rs".into())
+        );
+        assert_eq!(
+            diff_old_path(r#""a/a\tb.rs" "b/a\tb.rs""#),
+            Some("a\tb.rs".into())
+        );
+        assert_eq!(
+            header_path(r#""b/\a\b\v\f.rs""#, "b/"),
+            Some("\u{7}\u{8}\u{b}\u{c}.rs".into())
+        );
+        assert_eq!(header_path("/dev/null", "b/"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_preserves_quoted_paths_and_empty_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        let names = ["tab\t.rs", "line\n.rs", "quote\".rs", "slash\\.rs", "é.rs"];
+        for name in names {
+            fs::write(root.join(name), "fn before() {}\n").unwrap();
+        }
+        fs::write(root.join("deleted\t.rs"), "").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        for name in names {
+            fs::write(root.join(name), "fn after() {}\n").unwrap();
+        }
+        fs::remove_file(root.join("deleted\t.rs")).unwrap();
+        fs::write(root.join("added\n.rs"), "").unwrap();
+        git(root, &["add", "."]);
+        for staged in [false, true] {
+            let files = diff(root, "HEAD", staged).unwrap();
+            assert_eq!(files.len(), names.len() + 2, "{files:?}");
+            for name in names {
+                let file = files.iter().find(|file| file.path == name).unwrap();
+                assert_eq!(file.old, [(1, 1)]);
+                assert_eq!(file.new, [(1, 1)]);
+                assert!(!file.added && !file.deleted);
+                assert_eq!(
+                    show(root, "HEAD", &file.path).unwrap().as_deref(),
+                    Some("fn before() {}\n")
+                );
+            }
+            assert!(
+                files
+                    .iter()
+                    .any(|file| file.path == "added\n.rs" && file.added)
+            );
+            assert!(
+                files
+                    .iter()
+                    .any(|file| file.path == "deleted\t.rs" && file.deleted)
+            );
+        }
     }
 
     #[test]
