@@ -496,7 +496,7 @@ pub fn show(root: &Path, rev: &str, path: &str) -> Result<Option<String>> {
         .stdout(Stdio::piped())
         .spawn()
         .context("failed to run git")?;
-    let mut stdout = child
+    let stdout = child
         .stdout
         .take()
         .context("git show stdout was not piped")?;

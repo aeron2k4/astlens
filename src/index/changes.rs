@@ -161,17 +161,42 @@ fn file_changes(root: &Path, spec: DiffSpec<'_>, diff: &git::FileDiff) -> Result
     let (new_touched, new_other) = touched(&new, &new_source, &diff.new);
     let key =
         |p: &ParsedFile, i: usize| (p.symbols[i].qualified_name(), p.symbols[i].kind.as_str());
-    let find = |p: &'_ ParsedFile, k: &(String, &str)| {
-        p.symbols
-            .iter()
-            .position(|s| s.kind.as_str() == k.1 && s.qualified_name() == k.0)
-    };
+    let mut old_matches = vec![None; old.symbols.len()];
+    let mut new_matches = vec![None; new.symbols.len()];
+    let mut groups: BTreeMap<_, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+    for i in 0..old.symbols.len() {
+        groups.entry(key(&old, i)).or_default().0.push(i);
+    }
+    for j in 0..new.symbols.len() {
+        groups.entry(key(&new, j)).or_default().1.push(j);
+    }
+    // Match unchanged signatures first so removing an overload cannot steal
+    // another overload's identity. Then pair remaining definitions one-to-one
+    // by name and kind, preserving modifications to the signature itself.
+    for (old_indices, new_indices) in groups.values() {
+        for exact_signature in [true, false] {
+            for &j in new_indices {
+                if new_matches[j].is_some() {
+                    continue;
+                }
+                if let Some(&i) = old_indices.iter().find(|&&i| {
+                    old_matches[i].is_none()
+                        && (!exact_signature
+                            || old.symbols[i].signature == new.symbols[j].signature)
+                }) {
+                    old_matches[i] = Some(j);
+                    new_matches[j] = Some(i);
+                }
+            }
+        }
+    }
 
-    // Keyed by name and kind so a symbol touched on both sides shows once.
-    let mut found: BTreeMap<(String, &str), SymbolChange> = BTreeMap::new();
+    // A matched pair shares its old index; additions have separate identities.
+    let mut found: BTreeMap<(String, &str, usize), SymbolChange> = BTreeMap::new();
     for i in new_touched {
-        let k = key(&new, i);
-        let change = if find(&old, &k).is_some() {
+        let (name, kind) = key(&new, i);
+        let k = (name, kind, new_matches[i].unwrap_or(old.symbols.len() + i));
+        let change = if new_matches[i].is_some() {
             Change::Modified
         } else {
             Change::Added
@@ -186,11 +211,12 @@ fn file_changes(root: &Path, spec: DiffSpec<'_>, diff: &git::FileDiff) -> Result
         });
     }
     for i in old_touched {
-        let k = key(&old, i);
+        let (name, kind) = key(&old, i);
+        let k = (name, kind, i);
         if found.contains_key(&k) {
             continue;
         }
-        let (change, s) = match find(&new, &k) {
+        let (change, s) = match old_matches[i] {
             Some(j) => (Change::Modified, &new.symbols[j]),
             None => (Change::Removed, &old.symbols[i]),
         };
@@ -427,5 +453,69 @@ mod tests {
             ]
         );
         assert_eq!(files[0].other_lines, 0);
+    }
+
+    #[test]
+    fn distinguishes_removed_and_modified_overloads() {
+        let original = "int f(int value) { return 1; }\nint f(const char* value) { return 2; }\n";
+        for (replacement, expected) in [
+            (
+                "int f(int value) { return 1; }\n",
+                vec![(Change::Removed, 2)],
+            ),
+            (
+                "int f(const char* value) { return 2; }\n",
+                vec![(Change::Removed, 1)],
+            ),
+            (
+                "int f(int value) { return 1; }\nint f(const char* value) { return 3; }\n",
+                vec![(Change::Modified, 2)],
+            ),
+            (
+                "int f(int value) { return 3; }\nint f(const char* value) { return 4; }\n",
+                vec![(Change::Modified, 1), (Change::Modified, 2)],
+            ),
+            (
+                "int f(int value) { return 1; }\nint f(double value) { return 2; }\n",
+                vec![(Change::Modified, 2)],
+            ),
+            (
+                "int f(double value) { return 3; }\nint f(int value) { return 1; }\nint f(const char* value) { return 2; }\n",
+                vec![(Change::Added, 1)],
+            ),
+            (
+                "int f(int value) { return 3; }\n",
+                vec![(Change::Modified, 1), (Change::Removed, 2)],
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            git(root, &["init", "-q"]);
+            fs::write(root.join("lib.cpp"), original).unwrap();
+            git(root, &["add", "."]);
+            git(root, &["commit", "-qm", "init"]);
+            fs::write(root.join("lib.cpp"), replacement).unwrap();
+
+            let files = changed_symbols(
+                root,
+                DiffSpec {
+                    base: "HEAD",
+                    staged: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(files.len(), 1);
+            assert!(files[0].parsed);
+            assert_eq!(
+                files[0]
+                    .symbols
+                    .iter()
+                    .map(|s| (s.change, s.start_line))
+                    .collect::<Vec<_>>(),
+                expected,
+                "{replacement}"
+            );
+            assert!(files[0].symbols.iter().all(|s| s.qualified_name == "f"));
+        }
     }
 }

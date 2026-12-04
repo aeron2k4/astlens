@@ -4,9 +4,10 @@
 //! exposes it as `#[tool]` functions and runs each call on a blocking thread
 //! so file I/O and parsing never stall the async runtime.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{Context, Result, anyhow, bail};
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -588,6 +589,8 @@ impl Workspace {
         new_source: &str,
     ) -> Result<String> {
         let (root, path) = self.resolve_write(rel)?;
+        let edit_lock = edit_lock(&path);
+        let _edit_guard = edit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (source, parsed) = self.read_fresh(&path)?;
         let parsed = self.symbols_needed(&path, parsed)?;
         let sym = unique_symbol(&parsed, rel, name, line)?;
@@ -607,7 +610,7 @@ impl Workspace {
                 &source[sym.end_byte..]
             )
         };
-        self.write_checked(&path, Some(&parsed), &updated, || {
+        self.write_checked(&path, &source, Some(&parsed), &updated, || {
             format!("the new source of {}", sym.qualified_name())
         })?;
 
@@ -644,6 +647,8 @@ impl Workspace {
         new_source: &str,
     ) -> Result<String> {
         let (root, path) = self.resolve_write(rel)?;
+        let edit_lock = edit_lock(&path);
+        let _edit_guard = edit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (source, parsed) = self.read_fresh(&path)?;
         let starts = line_starts(&source);
         if start == 0 || end < start {
@@ -670,7 +675,7 @@ impl Workspace {
         let kept = starts.len() - (end - start + 1);
         if new_source.is_empty() {
             let updated = format!("{}{}", &source[..offset], &source[after..]);
-            self.write_checked(&path, parsed.as_ref(), &updated, || {
+            self.write_checked(&path, &source, parsed.as_ref(), &updated, || {
                 format!("deleting lines {start}-{end}")
             })?;
             return Ok(format!(
@@ -690,7 +695,7 @@ impl Workspace {
             replacement.push_str(eol);
         }
         let updated = format!("{}{replacement}{}", &source[..offset], &source[after..]);
-        self.write_checked(&path, parsed.as_ref(), &updated, || {
+        self.write_checked(&path, &source, parsed.as_ref(), &updated, || {
             format!("the new lines {start}-{end}")
         })?;
 
@@ -713,6 +718,8 @@ impl Workspace {
         if edits.is_empty() {
             bail!("no edits given");
         }
+        let edit_lock = edit_lock(&path);
+        let _edit_guard = edit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (source, parsed) = self.read_fresh(&path)?;
         let eol = line_ending(&source);
         let mut updated = source.clone();
@@ -773,9 +780,11 @@ impl Workspace {
             }
             placed.push(at);
         }
-        self.write_checked(&path, parsed.as_ref(), &updated, || match edits.len() {
-            1 => "the edit".to_string(),
-            n => format!("the {n} edits"),
+        self.write_checked(&path, &source, parsed.as_ref(), &updated, || {
+            match edits.len() {
+                1 => "the edit".to_string(),
+                n => format!("the {n} edits"),
+            }
         })?;
 
         let lines: Vec<String> = placed
@@ -890,6 +899,8 @@ impl Workspace {
         line: Option<usize>,
     ) -> Result<String> {
         let (root, path) = self.resolve_write(rel)?;
+        let edit_lock = edit_lock(&path);
+        let _edit_guard = edit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (source, parsed) = self.read_fresh(&path)?;
         let body = new_source
             .trim_start_matches(['\n', '\r'])
@@ -950,7 +961,7 @@ impl Workspace {
         };
         let text = with_line_ending(&text, line_ending(&source));
         let updated = format!("{}{text}{}", &source[..pos], &source[pos..]);
-        self.write_checked(&path, parsed.as_ref(), &updated, || {
+        self.write_checked(&path, &source, parsed.as_ref(), &updated, || {
             "the inserted source".to_string()
         })?;
 
@@ -1013,6 +1024,7 @@ impl Workspace {
     fn write_checked(
         &self,
         path: &Path,
+        source: &str,
         original: Option<&ParsedFile>,
         updated: &str,
         what: impl FnOnce() -> String,
@@ -1033,6 +1045,14 @@ impl Workspace {
                 }
             }
             bail!(msg);
+        }
+        if !file_matches(path, source)
+            .with_context(|| format!("cannot check {} before writing", self.display(path)))?
+        {
+            bail!(
+                "not written: {} changed since the edit began; read it again and retry",
+                self.display(path)
+            );
         }
         write_atomic(path, updated)
             .with_context(|| format!("cannot write {}", self.display(path)))?;
@@ -1359,6 +1379,34 @@ impl Workspace {
         }
         Ok(out)
     }
+}
+
+/// Compare current contents to the source read at transaction start.
+/// Bounded by the original size, including one extra byte for growth.
+fn file_matches(path: &Path, expected: &str) -> Result<bool> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let mut current = Vec::new();
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut current)?;
+    Ok(current == expected.as_bytes())
+}
+
+/// Serialize complete edit transactions across workspaces and path aliases.
+/// Weak entries keep the registry bounded by active paths, not edit history.
+fn edit_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    lock
 }
 
 /// `rel` joined to `root`, or taken as given when absolute, with a
@@ -2699,6 +2747,102 @@ mod tests {
         assert_eq!(out, "src/lib.rs:1: pub struct Cfg;  [in Cfg]\n");
         assert!(ws.search_text("(", true, false, None, 10).is_err());
         assert!(ws.search_text("(", false, false, Some("nope"), 10).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_lock_uses_canonical_path_for_symlink_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edit.rs");
+        let alias = dir.path().join("alias.rs");
+        std::fs::write(&path, "").unwrap();
+        std::os::unix::fs::symlink("edit.rs", &alias).unwrap();
+        assert!(Arc::ptr_eq(
+            &edit_lock(&path.canonicalize().unwrap()),
+            &edit_lock(&alias.canonicalize().unwrap()),
+        ));
+    }
+
+    #[test]
+    fn write_checked_refuses_external_changes_after_read() {
+        let (dir, ws) = workspace();
+        let path = dir.path().join("changed.rs");
+        let original = "fn before() {}\n";
+        std::fs::write(&path, original).unwrap();
+        let (source, parsed) = ws.read_fresh(&path).unwrap();
+        std::fs::write(&path, "fn external() {}\n").unwrap();
+
+        let err = ws
+            .write_checked(&path, &source, parsed.as_ref(), "fn after() {}\n", || {
+                "the test edit".to_string()
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("changed since the edit began"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "fn external() {}\n");
+    }
+
+    #[test]
+    fn concurrent_edits_share_a_canonical_path_lock_across_workspaces() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edit.rs");
+        std::fs::write(&path, "fn first() {}\nfn second() {}\nfn third() {}\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("edit.rs", dir.path().join("alias.rs")).unwrap();
+        let path = path.canonicalize().unwrap();
+        let lock = edit_lock(&path);
+        let guard = lock.lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                let ws = Workspace::new(dir.path()).unwrap();
+                let started_tx = started_tx.clone();
+                let done_tx = done_tx.clone();
+                scope.spawn(move || {
+                    #[cfg(unix)]
+                    let rel = if i % 2 == 0 { "alias.rs" } else { "edit.rs" };
+                    #[cfg(not(unix))]
+                    let rel = "edit.rs";
+                    started_tx.send(()).unwrap();
+                    let result = match i {
+                        0 => ws.replace_symbol(rel, "first", None, "fn first() { let a = 1; }"),
+                        1 => ws.replace_lines(
+                            rel,
+                            2,
+                            2,
+                            "fn second() {}",
+                            "fn second() { let b = 2; }",
+                        ),
+                        2 => ws.replace_text(
+                            rel,
+                            &[text_edit("fn third() {}", "fn third() { let c = 3; }")],
+                        ),
+                        _ => ws.insert_symbol(rel, "fn fourth() {}", None, None),
+                    };
+                    done_tx.send(result).unwrap();
+                });
+            }
+            for _ in 0..4 {
+                started_rx.recv().unwrap();
+            }
+            // Every API must wait before reading, even from another workspace
+            // or through a symlink. No edit may overwrite another completed edit.
+            assert!(matches!(
+                done_rx.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            drop(guard);
+            for _ in 0..4 {
+                done_rx.recv().unwrap().unwrap();
+            }
+        });
+        let source = std::fs::read_to_string(path).unwrap();
+        for expected in ["let a = 1;", "let b = 2;", "let c = 3;", "fn fourth() {}"] {
+            assert!(source.contains(expected), "missing {expected}: {source}");
+        }
     }
 
     #[test]
