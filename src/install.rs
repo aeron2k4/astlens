@@ -42,7 +42,7 @@ When exploring, reading, or editing source code inside the workspace, prefer the
 - `codebase_map`: first look at an unfamiliar codebase or directory; ranks the symbols other files rely on most (`focus` ranks around task files).
 - `get_file_outline`: list a file's symbols and line ranges before opening it; `search_symbols` to find a definition by name.
 - `read_symbol`: read one or several functions, structs, or classes from a file (`name` or `names`) instead of the whole file; `read_lines` for a specific line range (compiler error, search hit).
-- `replace_symbol` / `insert_symbol`: rewrite, delete, or add a whole symbol without a prior `read_file`.
+- `replace_symbol` / `insert_symbol`: rewrite, delete, or add a whole symbol without a prior `read_file`. Pass `expected_source` to `replace_symbol` to reject changes since a prior symbol read.
 - `replace_text` / `replace_lines`: exact snippet or line-range edits with tree-sitter syntax validation; do not edit code with python/perl/sed scripts.
 - `read_file_pruned`: read a large file within a token budget (`keep` preserves named symbols).
 - `find_references`: AST token references skipping comments and strings; `search_text` instead of `grep`/`rg` (`.gitignore`-aware, reports enclosing symbol).
@@ -111,7 +111,7 @@ When exploring or reading source code, prefer the astlens MCP tools over Read/Gr
 - `codebase_map` for a first look at an unfamiliar codebase or directory: the symbols the rest of the code uses most; `focus` ranks around the task's files.
 - `get_file_outline` before opening a file; `search_symbols` to find a definition.
 - `read_symbol` to read one function/class (or pass `names` for several from one file) instead of the whole file; `read_lines` for a range of lines (a compiler error, a search hit).
-- `replace_symbol` to rewrite or delete a whole function/class, `insert_symbol` to add one; no Read needed.
+- `replace_symbol` to rewrite or delete a whole function/class, `insert_symbol` to add one; no Read needed. Pass `expected_source` from a prior symbol read to reject stale replacements.
 - `replace_text` for any other change (an import, a few lines, several spots in one file): exact old text, which must occur once, and its replacement; no Read needed. `replace_lines` to replace a line range, passing the lines as they are now. Do not edit code with a python/perl/sed script.
 - `read_file_pruned` when a whole file is needed but may be large.
 - `find_references` to see where a symbol is used; `search_text` instead of Grep.
@@ -127,7 +127,7 @@ When exploring or reading source code, prefer the astlens MCP tools over read/gr
 - `astlens_codebase_map` for a first look at an unfamiliar codebase or directory: the symbols the rest of the code uses most; `focus` ranks around the task's files.
 - `astlens_get_file_outline` before opening a file; `astlens_search_symbols` to find a definition.
 - `astlens_read_symbol` to read one function/class (or pass `names` for several from one file) instead of the whole file; `astlens_read_lines` for a range of lines (a compiler error, a search hit).
-- `astlens_replace_symbol` to rewrite or delete a whole function/class, `astlens_insert_symbol` to add one; no read needed.
+- `astlens_replace_symbol` to rewrite or delete a whole function/class, `astlens_insert_symbol` to add one; no read needed. Pass `expected_source` from a prior symbol read to reject stale replacements.
 - `astlens_replace_text` for any other change (an import, a few lines, several spots in one file): exact old text, which must occur once, and its replacement; no read needed. `astlens_replace_lines` to replace a line range, passing the lines as they are now. Do not edit code with a python/perl/sed script.
 - `astlens_read_file_pruned` when a whole file is needed but may be large.
 - `astlens_find_references` to see where a symbol is used; `astlens_search_text` instead of grep.

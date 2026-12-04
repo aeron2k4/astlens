@@ -40,6 +40,8 @@ const MAX_REGEX_BYTES: usize = 1 << 20;
 const MAX_SYMBOL_MATCHES: usize = 5;
 /// Most distinct symbols one batch `read_symbol` call returns.
 const MAX_READ_SYMBOLS: usize = 20;
+/// Hard ceiling for exact source output, excluding small response headers.
+const MAX_EXACT_READ_BYTES: usize = 1024 * 1024;
 /// Most lines one `read_lines` call returns.
 const MAX_READ_LINES: usize = 400;
 /// Most context lines `search_text` shows on each side of a match.
@@ -490,6 +492,16 @@ impl Workspace {
         }
         let display_path = self.display_in(&root, &path);
         let mut out = String::new();
+        let bytes: usize = matches
+            .iter()
+            .take(MAX_SYMBOL_MATCHES)
+            .map(|sym| sym.end_byte - symbol_start(&file.parsed, &file.source, sym))
+            .sum();
+        if bytes > MAX_EXACT_READ_BYTES {
+            bail!(
+                "symbol source exceeds the 1 MiB output limit; use read_lines or read_file_pruned"
+            );
+        }
         for sym in matches.iter().take(MAX_SYMBOL_MATCHES) {
             let start = symbol_start(&file.parsed, &file.source, sym);
             Self::append_symbol_source(&mut out, &display_path, &file.source, sym, start);
@@ -545,6 +557,12 @@ impl Workspace {
                 let start = symbol_start(&file.parsed, &file.source, sym);
                 let span = (start, sym.end_byte);
                 if !seen_spans.contains(&span) {
+                    let bytes: usize = seen_spans.iter().map(|(start, end)| end - start).sum();
+                    if bytes + span.1 - span.0 > MAX_EXACT_READ_BYTES {
+                        bail!(
+                            "symbol source exceeds the 1 MiB output limit; request fewer symbols or use read_lines"
+                        );
+                    }
                     seen_spans.push(span);
                     Self::append_symbol_source(&mut out, &display_path, &file.source, sym, start);
                 }
@@ -588,6 +606,18 @@ impl Workspace {
         line: Option<usize>,
         new_source: &str,
     ) -> Result<String> {
+        self.replace_symbol_checked(rel, name, line, new_source, None)
+    }
+
+    /// Optionally reject a symbol whose exact source changed since the caller read it.
+    pub fn replace_symbol_checked(
+        &self,
+        rel: &str,
+        name: &str,
+        line: Option<usize>,
+        new_source: &str,
+        expected_source: Option<&str>,
+    ) -> Result<String> {
         let (root, path) = self.resolve_write(rel)?;
         let edit_lock = edit_lock(&path);
         let _edit_guard = edit_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -596,6 +626,11 @@ impl Workspace {
         let sym = unique_symbol(&parsed, rel, name, line)?;
 
         let start = symbol_start(&parsed, &source, sym);
+        if let Some(expected) = expected_source
+            && source[start..sym.end_byte] != *expected
+        {
+            bail!("not written: symbol changed since it was read; read it again and retry");
+        }
         let first_line = line_number(&source, start);
         let replacement = with_line_ending(
             new_source.trim_end_matches(['\n', '\r']),
@@ -807,7 +842,7 @@ impl Workspace {
     /// line by line, so only the lines returned are held in memory, whatever
     /// its size.
     pub fn read_lines(&self, rel: &str, start: usize, end: Option<usize>) -> Result<String> {
-        use std::io::BufRead as _;
+        use std::io::{BufRead as _, Read as _};
 
         let (root, path) = self.resolve_read(rel)?;
         if !path.is_file() {
@@ -829,6 +864,7 @@ impl Workspace {
         let mut kept: Vec<String> = Vec::new();
         let mut buf = Vec::new();
         let mut total = 0;
+        let mut kept_bytes = 0;
         loop {
             if total + 1 < start || total >= kept_until {
                 if reader.skip_until(b'\n').with_context(cannot_read)? == 0 {
@@ -838,12 +874,19 @@ impl Workspace {
                 continue;
             }
             buf.clear();
-            if reader
+            if (&mut reader)
+                .take((MAX_EXACT_READ_BYTES - kept_bytes + 1) as u64)
                 .read_until(b'\n', &mut buf)
                 .with_context(cannot_read)?
                 == 0
             {
                 break;
+            }
+            kept_bytes += buf.len();
+            if kept_bytes > MAX_EXACT_READ_BYTES {
+                bail!(
+                    "requested lines exceed the 1 MiB output limit; use read_file_pruned or request fewer lines"
+                );
             }
             total += 1;
             if buf.ends_with(b"\n") {
@@ -1087,6 +1130,9 @@ impl Workspace {
         if result.elided_bodies > 0 {
             let _ = write!(out, " | {} bodies elided", result.elided_bodies);
         }
+        if result.estimated_tokens > max_tokens {
+            out.push_str(" | soft budget exceeded to preserve requested bodies");
+        }
         out.push('\n');
         out.push_str(&result.text);
         Ok(out)
@@ -1129,7 +1175,14 @@ impl Workspace {
             limit,
         };
         let hits = refs::find_references(&root, &base, &self.cache, name, &opts);
-        let note = self.truncation_note(hits.truncated);
+        let mut note = self.truncation_note(hits.truncated);
+        if hits.incomplete > 0 {
+            let _ = writeln!(
+                note,
+                "… reference search incomplete: {} files could not be fully searched",
+                hits.incomplete
+            );
+        }
         if hits.is_empty() {
             return Ok(format!(
                 "no references to {name:?}\n{note}{UNSEARCHED_NOTE}"
@@ -1860,6 +1913,10 @@ pub struct ReplaceSymbolParams {
     /// Start line of the symbol, to choose among several with the same name.
     #[serde(default)]
     pub line: Option<usize>,
+    /// Optional exact source from read_symbol, without line numbers or headers.
+    /// Includes indentation and attached comments; rejects stale replacements.
+    #[serde(default)]
+    pub expected_source: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1952,7 +2009,8 @@ pub struct ReadPrunedParams {
     /// File path relative to the workspace root, or the absolute path of a
     /// dependency source (e.g. under ~/.cargo/registry/src).
     pub path: String,
-    /// Token budget for the returned text (default 4000).
+    /// Soft token budget estimated at roughly 4 bytes/token (default 4000).
+    /// Requested keep bodies may exceed it; the response reports overflow.
     #[serde(default)]
     pub max_tokens: Option<usize>,
     /// Symbol names whose bodies must be kept intact.
@@ -2166,7 +2224,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Return the exact source of one or more symbols (functions, classes, ...) in a file, with line numbers. Pass `name` for one symbol or `names` for up to 20 in one call.",
+        description = "Return the exact source of one or more symbols (functions, classes, ...) in a file, with line numbers (1 MiB source limit). Pass `name` for one symbol or `names` for up to 20 in one call.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2195,7 +2253,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Replace the whole source of one symbol (function, class, ...) in a file, without reading the file first. new_source covers exactly the lines read_symbol shows; empty deletes the symbol. Refused if the result has syntax errors.",
+        description = "Replace a whole symbol; empty new_source deletes it. Covers the source read_symbol shows. Pass expected_source to reject stale replacements. Rejects new syntax errors only when the original parses cleanly; no type checking.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2207,12 +2265,20 @@ impl AstLens {
         &self,
         Parameters(p): Parameters<ReplaceSymbolParams>,
     ) -> Result<String, String> {
-        self.run(move |ws| ws.replace_symbol(&p.path, &p.name, p.line, &p.new_source))
-            .await
+        self.run(move |ws| {
+            ws.replace_symbol_checked(
+                &p.path,
+                &p.name,
+                p.line,
+                &p.new_source,
+                p.expected_source.as_deref(),
+            )
+        })
+        .await
     }
 
     #[tool(
-        description = "Replace or delete a range of lines in a file without reading it first. `expect` holds those lines as they are now, without line numbers; the write is refused if they no longer match or would introduce syntax errors. Empty new_source deletes the lines.",
+        description = "Replace or delete a range of lines in a file without reading it first. `expect` holds those lines as they are now, without line numbers; the write is refused if they no longer match. Rejects new syntax errors only when the original parses cleanly in a supported language; no type checking. Empty new_source deletes the lines.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2229,7 +2295,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Replace exact text in a file without reading it first, for changes that are not a whole definition: an import, a few lines, several spots in one file. Each edit's old_text must occur exactly once, whitespace included, in the file as the earlier edits left it. All edits apply or none; refused if the result has syntax errors. Empty new_text deletes.",
+        description = "Replace exact text in a file without reading it first, for changes that are not a whole definition: an import, a few lines, several spots in one file. Each edit's old_text must occur exactly once, whitespace included, in the file as the earlier edits left it. All edits apply or none. Rejects new syntax errors only when the original parses cleanly in a supported language; no type checking. Empty new_text deletes.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -2245,7 +2311,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Return lines start..end of a file, numbered, at most 400 per call: for code that is not one definition, such as the line of a compiler error or a search hit. Prefer read_symbol for a whole function or class.",
+        description = "Return lines start..end of a file, numbered, at most 400 lines and 1 MiB per call: for code that is not one definition, such as the line of a compiler error or a search hit. Prefer read_symbol for a whole function or class.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2262,7 +2328,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Insert a new function, class, method, ... into a file without reading it first: after or before a named symbol (a blank line apart), or at the end of the file when neither is given. Indent new_source for its place, e.g. inside a class. Refused if the result has syntax errors.",
+        description = "Insert a definition before/after a named symbol, or at file end without an anchor. Include indentation. Rejects new syntax errors only when the original parses cleanly in a supported language; no type checking.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -2287,7 +2353,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Read a file shrunk to a token budget: the full text if it fits, otherwise function bodies are elided (largest first), falling back to an outline.",
+        description = "Read a file within a soft token estimate (roughly 4 bytes/token), eliding bodies then falling back to an outline or truncation. Requested keep bodies stay intact and may exceed the budget; overflow is reported.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2449,7 +2515,7 @@ impl ServerHandler for AstLens {
                  lines such as a compiler error's, and read_file_pruned to read a whole file \
                  within a token budget. Use find_references to see where a symbol is used and \
                  search_text instead of grep. To rewrite a whole function or class, use \
-                 replace_symbol, and insert_symbol to add one, instead of reading and editing \
+                 replace_symbol (pass expected_source from a prior read to reject stale replacements), and insert_symbol to add one, instead of reading and editing \
                  the file. For other changes (an import, a few lines, several spots in a file) \
                  use replace_text with the exact text to replace, or replace_lines with the \
                  lines as they are now. changed_symbols summarises a git diff by symbol. The \
@@ -2474,6 +2540,84 @@ mod tests {
         .unwrap();
         let ws = Workspace::new(dir.path()).unwrap();
         (dir, ws)
+    }
+
+    #[test]
+    fn symbol_precondition_rejects_stale_source() {
+        let (dir, ws) = workspace();
+        let path = dir.path().join("stale.rs");
+        fs::write(&path, "fn value() { let external = 1; }\n").unwrap();
+        let err = ws
+            .replace_symbol_checked(
+                "stale.rs",
+                "value",
+                None,
+                "fn value() {}",
+                Some("fn value() { let old = 1; }"),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("symbol changed since it was read"));
+        assert!(fs::read_to_string(&path).unwrap().contains("external"));
+        ws.replace_symbol_checked(
+            "stale.rs",
+            "value",
+            None,
+            "fn value() {}",
+            Some("fn value() { let external = 1; }"),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "fn value() {}\n");
+    }
+
+    #[test]
+    fn pruned_read_reports_keep_overflow() {
+        let (dir, ws) = workspace();
+        fs::write(
+            dir.path().join("keep.rs"),
+            "fn keep_me() { let value = 42; }\n",
+        )
+        .unwrap();
+        let output = ws
+            .read_pruned("keep.rs", 1, vec!["keep_me".to_string()])
+            .unwrap();
+        assert!(output.contains("soft budget exceeded"));
+        assert!(output.contains("let value = 42;"));
+    }
+
+    #[test]
+    fn references_report_unreadable_files_with_and_without_hits() {
+        let (dir, ws) = workspace();
+        fs::write(dir.path().join("valid.rs"), "fn target() {}\n").unwrap();
+        fs::write(dir.path().join("invalid.rs"), [0xff, 0xfe]).unwrap();
+        for name in ["target", "absent"] {
+            let output = ws.find_references(name, None, true, 100).unwrap();
+            assert!(
+                output.contains("reference search incomplete: 1 files"),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_reads_refuse_oversized_source_without_truncation() {
+        let (dir, ws) = workspace();
+        let source = format!(
+            "fn huge() {{ /* {} */ }}\n",
+            "x".repeat(MAX_EXACT_READ_BYTES)
+        );
+        fs::write(dir.path().join("huge.rs"), source).unwrap();
+        assert!(
+            ws.read_symbol("huge.rs", "huge")
+                .unwrap_err()
+                .to_string()
+                .contains("1 MiB")
+        );
+        assert!(
+            ws.read_lines("huge.rs", 1, Some(1))
+                .unwrap_err()
+                .to_string()
+                .contains("1 MiB")
+        );
     }
 
     #[test]

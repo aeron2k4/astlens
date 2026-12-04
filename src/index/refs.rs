@@ -1,6 +1,7 @@
 //! Find where a symbol name is used, by identifier tokens in the syntax tree.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::Serialize;
 
@@ -218,21 +219,29 @@ pub fn find_references(
     // the names kept in memory spare reading it. A name with other characters
     // (`r#type`) is never one whole token and is looked for in every file.
     let token = mentions::is_token(word).then(|| mentions::hash(word));
+    let incomplete = AtomicUsize::new(0);
     let candidates = par_flat_map(&files, |rel| {
         let abs = root.join(rel);
         if let Some(h) = token
             && let Ok(names) = cache.symbol_names(&abs)
             && !names.mentions().contains(h)
         {
+            if names.incomplete() {
+                incomplete.fetch_add(1, Ordering::Relaxed);
+            }
             return Vec::new();
         }
         let file = match cache.get(&abs) {
             Ok(f) => f,
             Err(err) => {
                 tracing::debug!(%err, "skipping file in reference search");
+                incomplete.fetch_add(1, Ordering::Relaxed);
                 return Vec::new();
             }
         };
+        if file.parsed.incomplete {
+            incomplete.fetch_add(1, Ordering::Relaxed);
+        }
         let occurrences = parser::identifier_occurrences(&file.parsed, &file.source, word);
         let ruby = file.parsed.lang == Lang::Ruby;
         let same = |n: &str| n == name || (ruby && n.strip_suffix('=') == Some(name));
@@ -366,7 +375,7 @@ pub fn find_references(
         hits,
         total,
         truncated,
-        incomplete: 0,
+        incomplete: incomplete.into_inner(),
     }
 }
 
@@ -412,6 +421,108 @@ mod tests {
             ]
         );
         assert_eq!(hits[2].text, "load();");
+    }
+
+    #[test]
+    fn incomplete_parses_are_counted_with_hits_and_through_the_names_fast_skip() {
+        use super::super::cache::PersistentStore;
+        use super::super::{git, store_format};
+        use heed::types::Bytes;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = PersistentStore::open(store_dir.path()).unwrap();
+        let database_dir = fs::read_dir(store_dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        // Seed incomplete parses directly: real query timeouts depend on machine
+        // load, and the cache deliberately does not persist them itself.
+        drop(store);
+        // SAFETY: PersistentStore has closed this environment; all access goes
+        // through heed transactions, with no external file modifications.
+        let env = unsafe {
+            heed::EnvOpenOptions::new()
+                .map_size(1 << 30)
+                .open(database_dir)
+                .unwrap()
+        };
+        let mut txn = env.write_txn().unwrap();
+        let db = env
+            .open_database::<Bytes, Bytes>(&txn, None)
+            .unwrap()
+            .unwrap();
+        for (name, source) in [
+            ("hit.rs", "fn run() { load(); }\n"),
+            ("miss.rs", "fn other() {}\n"),
+        ] {
+            let path = root.join(name);
+            fs::write(&path, source).unwrap();
+            let mut parsed = parser::parse_path(&path, source).unwrap();
+            parsed.incomplete = true;
+            let blob = git::blob_hash(source.as_bytes());
+            // PersistentStore's header: language, flags (incomplete), hash length.
+            let mut stored = vec![parsed.lang.index() as u8, 2, blob.len() as u8];
+            stored.extend_from_slice(blob.as_bytes());
+            stored.extend_from_slice(&store_format::encode(&parsed));
+            db.put(&mut txn, path.as_os_str().as_encoded_bytes(), &stored)
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        drop(env);
+        fs::write(root.join("complete.rs"), "fn run() { load(); }\n").unwrap();
+        let cache =
+            ParseCache::default().with_store(PersistentStore::open(store_dir.path()).unwrap());
+
+        // Exercise both cold and warm compact names, including a non-token
+        // query that bypasses the names fast skip and finds no occurrences.
+        for _ in 0..2 {
+            for (name, total) in [("load", 2), ("absent", 0), ("missing-name", 0)] {
+                let found = find_references(root, root, &cache, name, &RefOptions::default());
+                assert_eq!(found.incomplete, 2, "query {name}");
+                assert_eq!(found.total, total, "query {name}");
+                assert_eq!(found.hits.len(), total, "query {name}");
+                assert!(!found.truncated);
+            }
+        }
+        assert_eq!(cache.stats().store_hits, 2);
+    }
+
+    #[test]
+    fn cache_errors_are_counted_once_per_file_without_losing_valid_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("valid.rs"), "fn run() { load(); }\n").unwrap();
+        fs::write(root.join("binary.rs"), [0xff]).unwrap();
+        fs::write(root.join("large.rs"), " ".repeat(65)).unwrap();
+        fs::write(root.join("notes.txt"), [0xff]).unwrap();
+        let cache = ParseCache::new(16, 64);
+
+        for name in ["load", "absent", "missing-name"] {
+            for limit in [0, 10] {
+                let found = find_references(
+                    root,
+                    root,
+                    &cache,
+                    name,
+                    &RefOptions {
+                        limit,
+                        ..RefOptions::default()
+                    },
+                );
+                let total = usize::from(name == "load");
+                assert_eq!(found.incomplete, 2, "query {name}, limit {limit}");
+                assert_eq!(found.total, total);
+                assert_eq!(found.hits.len(), total.min(limit));
+                assert!(!found.truncated);
+                if let Some(hit) = found.hits.first() {
+                    assert_eq!(hit.path, "valid.rs");
+                }
+            }
+        }
     }
 
     #[test]

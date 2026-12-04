@@ -254,6 +254,22 @@ means `readOnlyHint: true`. `write` means `readOnlyHint: false`, and
 throughout. `update` is a command, not a tool, and is the only thing that
 does.
 
+`replace_symbol` accepts optional `expected_source`: the exact source from
+`read_symbol`, without headers or line numbers, including indentation and attached
+comments. A mismatch refuses the write, protecting edits made since that read.
+Without it, the symbol is replaced using its current name and optional start line.
+Edit locks serialize calls within one server process; the pre-write content check
+is not an atomic compare-and-swap against external writers.
+
+Syntax checks reject new parse errors only when the original file parses cleanly
+in a supported language. They do not check types or compilation, and are skipped
+for files that already have syntax errors.
+
+`read_symbol` and `read_lines` refuse source output over 1 MiB instead of silently
+truncating it. Request fewer symbols/lines or use `read_file_pruned`.
+`max_tokens` is a soft estimate at roughly four bytes per token; `keep` preserves
+requested bodies even above that budget, with an explicit overflow notice.
+
 Files in other languages are plain text: `read_lines`, `read_file_pruned` (the
 text, cut at `max_tokens`), `replace_text`, `replace_lines` and `insert_symbol`
 at the end of the file work on them, without the syntax check.
