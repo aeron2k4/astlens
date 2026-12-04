@@ -27,7 +27,8 @@ ln -s README.md "$WS/alias.rs"
 echo 'fn a() {}' >"$WS/src/a.rs"
 echo 'fn b() {}' >"$WS/src/tiếng việt.rs"
 echo '# hi' >"$WS/README.md"
-echo '# hi' >"$WS/NOTES.MD"
+# Keep this fixture distinct from notes.md on case-insensitive filesystems.
+echo '# hi' >"$WS/UPPER.MD"
 echo 'fn up() {}' >"$WS/src/UP.RS"
 echo 'int x;' >"$WS/src/x.c++"
 echo 'int y;' >"$WS/src/y.H++"
@@ -105,7 +106,7 @@ expect deny Read "{\"file_path\": \"$WS/src/show.jbuilder\"}" 'Read .jbuilder'
 expect deny Grep '{"pattern": "x", "type": "ruby"}' 'Grep ruby type'
 expect deny Grep '{"pattern": "x", "glob": "*.rake"}' 'Grep .rake glob'
 expect allow Read "{\"file_path\": \"$WS/src/robe.txt\"}" 'Read .txt with letters of rb'
-expect allow Read "{\"file_path\": \"$WS/NOTES.MD\"}" 'Read upper-case non-code'
+expect allow Read "{\"file_path\": \"$WS/UPPER.MD\"}" 'Read upper-case non-code'
 expect deny Grep '{"pattern": "x", "glob": "*.RS"}' 'Grep upper-case glob'
 expect deny Grep '{"pattern": "x", "glob": "*.c++"}' 'Grep .c++ glob'
 expect deny Grep '{"pattern": "x", "glob": "*.INL"}' 'Grep .INL glob'
@@ -120,7 +121,7 @@ bash_cmd allow 'head src/y.H++'
 bash_cmd allow 'head src/main.rs'
 bash_cmd deny 'grep foo src/UP.RS'
 bash_cmd deny 'grep --include=*.c++ -r foo .'
-bash_cmd allow 'cat NOTES.MD'
+bash_cmd allow 'cat UPPER.MD'
 bash_cmd allow 'cat src'
 
 while IFS= read -r c; do [ -n "$c" ] && bash_cmd deny "$c"; done <<'CASES'
