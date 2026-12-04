@@ -1,13 +1,16 @@
 //! Git integration: `.gitignore`-aware file walking and working-tree status.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use serde::Serialize;
+
+const MAX_BLOB_BYTES: usize = 2 * 1024 * 1024;
 
 /// List files under `root`, honouring `.gitignore`, `.ignore` and git
 /// excludes. Paths are relative to `root` and sorted. Stops after `limit`.
@@ -485,17 +488,33 @@ pub fn show(root: &Path, rev: &str, path: &str) -> Result<Option<String>> {
     if rev.starts_with('-') {
         bail!("invalid git revision: {rev:?}");
     }
-    let output = Command::new("git")
+    let mut child = Command::new("git")
         .arg("-C")
         .arg(root)
         .arg("show")
         .arg(format!("{rev}:./{path}"))
-        .output()
+        .stdout(Stdio::piped())
+        .spawn()
         .context("failed to run git")?;
-    if !output.status.success() {
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("git show stdout was not piped")?;
+    let mut contents = Vec::new();
+    stdout
+        .take(MAX_BLOB_BYTES as u64 + 1)
+        .read_to_end(&mut contents)
+        .context("failed to read git show output")?;
+    if contents.len() > MAX_BLOB_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
         return Ok(None);
     }
-    Ok(String::from_utf8(output.stdout).ok())
+    let status = child.wait().context("failed to wait for git")?;
+    if !status.success() {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(contents).ok())
 }
 
 /// Untracked, non-ignored files under `root`, relative to it.
@@ -823,6 +842,17 @@ mod tests {
     fn status_outside_repo_is_error() {
         let dir = tempfile::tempdir().unwrap();
         assert!(status(dir.path()).is_err());
+    }
+
+    #[test]
+    fn show_rejects_oversized_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        fs::write(root.join("large.rs"), vec![b'x'; MAX_BLOB_BYTES + 1]).unwrap();
+        git(root, &["add", "large.rs"]);
+        git(root, &["commit", "-qm", "large"]);
+        assert_eq!(show(root, "HEAD", "large.rs").unwrap(), None);
     }
 
     #[test]
