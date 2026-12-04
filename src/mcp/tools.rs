@@ -1195,12 +1195,11 @@ impl Workspace {
         };
         let found = text::search_text(&root, &base, &self.cache, &re, &opts);
         let mut note = self.truncation_note(found.truncated);
-        if found.not_utf8 + found.oversized > 0 {
-            let _ = writeln!(
-                note,
-                "… skipped {} not UTF-8 and {} over 2 MB files",
-                found.not_utf8, found.oversized
-            );
+        if found.not_utf8 > 0 {
+            let _ = writeln!(note, "… skipped {} not UTF-8 files", found.not_utf8);
+        }
+        if found.oversized > 0 {
+            let _ = writeln!(note, "… skipped {} files over 32 MiB", found.oversized);
         }
         if found.total == 0 {
             return Ok(format!(
@@ -2534,7 +2533,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_searches_say_what_they_did_not_cover() {
+    fn text_searches_large_files_and_reports_unread_files() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join(".github")).unwrap();
         fs::write(dir.path().join(".github/h.py"), "def needle(): pass\n").unwrap();
@@ -2544,12 +2543,9 @@ mod tests {
         let ws = Workspace::new(dir.path()).unwrap();
 
         let out = ws.search_text("needle", false, false, None, 10).unwrap();
-        assert!(out.starts_with("no matches"), "{out}");
-        assert!(
-            out.contains("skipped 1 not UTF-8 and 1 over 2 MB files"),
-            "{out}"
-        );
-        assert!(out.contains("hidden files were not searched"), "{out}");
+        assert!(out.contains("big.py:1: # needle"), "{out}");
+        assert!(out.contains("skipped 1 not UTF-8 files"), "{out}");
+        assert!(!out.contains("over 2 MB"), "{out}");
         let out = ws.search("needle", None, 10);
         assert!(out.contains("not searched: hidden files"), "{out}");
         let out = ws.find_references("needle", None, false, 10).unwrap();
@@ -2559,6 +2555,17 @@ mod tests {
             .search_text("needle", false, false, Some(".github"), 10)
             .unwrap();
         assert!(out.starts_with(".github/h.py:1:"), "{out}");
+    }
+
+    #[test]
+    fn text_search_reports_files_above_the_memory_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = fs::File::create(dir.path().join("huge.txt")).unwrap();
+        file.set_len(32 * 1024 * 1024 + 1).unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        let out = ws.search_text("needle", false, false, None, 10).unwrap();
+        assert!(out.starts_with("no matches"), "{out}");
+        assert!(out.contains("skipped 1 files over 32 MiB"), "{out}");
     }
 
     #[test]

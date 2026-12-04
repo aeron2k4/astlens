@@ -2,20 +2,20 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use regex::Regex;
 use serde::Serialize;
 
 use super::cache::ParseCache;
 use super::{
-    DEFAULT_MAX_FILES, MAX_EXCERPT_CHARS, enclosing_symbol, files_under, line_excerpt,
-    par_flat_map, slash_path,
+    DEFAULT_MAX_FILES, MAX_EXCERPT_CHARS, enclosing_symbol, files_under, line_excerpt, slash_path,
 };
 use crate::ast::parser::Lang;
 
-/// Files larger than this are skipped (same bound as the parse cache).
+/// Maximum size for in-memory text reads outside text search.
 pub(crate) const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Hard memory bound for a whole-file text search, independent of line length.
+const MAX_SEARCH_BYTES: u64 = 32 * 1024 * 1024;
 /// Bytes inspected for a NUL to detect binary files.
 pub(super) const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
@@ -64,13 +64,15 @@ pub struct TextHits {
     pub truncated: bool,
     /// Files skipped for not being valid UTF-8.
     pub not_utf8: usize,
-    /// Files skipped for exceeding the size limit.
+    /// Files skipped for exceeding the whole-file search memory bound.
     pub oversized: usize,
 }
 
 /// Lines matching `re` in text files under `dir`, one hit per line, sorted by
-/// path and line. Binary, non-UTF-8 and oversized files are skipped. Only the
-/// first `limit` hits are kept and annotated; the rest are just counted.
+/// path and line. Binary and non-UTF-8 files are skipped. Large files are
+/// searched with whole-file regex semantics up to [`MAX_SEARCH_BYTES`]; files
+/// above that bound are counted in [`TextHits::oversized`]. Only the first
+/// `limit` hits are kept and annotated; the rest are just counted.
 pub fn search_text(
     root: &Path,
     dir: &Path,
@@ -78,99 +80,119 @@ pub fn search_text(
     re: &Regex,
     opts: &TextOptions,
 ) -> TextHits {
-    let (files, truncated) = files_under(root, dir, opts.max_files);
-    let total = AtomicUsize::new(0);
-    let not_utf8 = AtomicUsize::new(0);
-    let oversized = AtomicUsize::new(0);
-    let mut found = par_flat_map(&files, |rel| {
-        let source = match read_text(&root.join(rel)) {
+    let (mut files, truncated) = files_under(root, dir, opts.max_files);
+    files.sort();
+    let mut hits = Vec::new();
+    let mut total = 0;
+    let mut not_utf8 = 0;
+    let mut oversized = 0;
+    for rel in files {
+        let abs = root.join(&rel);
+        let source = match read_text_bounded(&abs, MAX_SEARCH_BYTES) {
             Ok(source) => source,
-            Err(skipped) => {
-                match skipped {
-                    Unread::NotUtf8 => not_utf8.fetch_add(1, Ordering::Relaxed),
-                    Unread::Oversized => oversized.fetch_add(1, Ordering::Relaxed),
-                    Unread::Other => 0,
-                };
-                return Vec::new();
+            Err(Unread::NotUtf8) => {
+                not_utf8 += 1;
+                continue;
             }
+            Err(Unread::Oversized) => {
+                oversized += 1;
+                continue;
+            }
+            Err(Unread::Other) => continue,
         };
+        let path: Arc<str> = slash_path(&rel).into();
+        let remaining = TextOptions {
+            limit: opts.limit.saturating_sub(hits.len()),
+            ..opts.clone()
+        };
+        let result = find_in_source(path, &source, re, &remaining);
+        total += result.matched;
 
-        // One hit per line: the first match on it. No file can hold more than
-        // `limit` of the hits kept overall, so the others need not be stored.
-        // Their text waits until the kept hits are known: one short line per
-        // hit over thousands of files adds up.
-        if source.is_empty() {
-            return Vec::new();
-        }
-        let path: Arc<str> = slash_path(rel).into();
-        let mut kept: Vec<(Arc<str>, usize, usize)> = Vec::new();
-        let mut matched = 0;
-        let mut last_line = 0;
-        let mut line = 1;
-        let mut counted = 0;
-        for m in re.find_iter(&source) {
-            if m.start() == source.len() && source.ends_with('\n') {
-                break;
-            }
-            // Carried on from the end of the previous match, so a run of
-            // matches inside one line does not rescan that line each time.
-            if m.start() > counted {
-                line += source[counted..m.start()].matches('\n').count();
-            }
-            if last_line != line {
-                last_line = line;
-                matched += 1;
-                if kept.len() < opts.limit {
-                    kept.push((Arc::clone(&path), line, m.start()));
-                }
-            }
-            if m.end() > m.start() {
-                let from = counted.max(m.start());
-                if m.end() > from {
-                    line += source[from..m.end()].matches('\n').count();
-                }
-            }
-            counted = counted.max(m.end());
-        }
-        total.fetch_add(matched, Ordering::Relaxed);
-        kept
-    });
-    found.truncate(opts.limit);
-
-    // Text and symbols only for the hits returned, so the walk stays cheap.
-    let mut source = None;
-    let mut parsed = None;
-    let mut current = None;
-    let hits = found
-        .into_iter()
-        .filter_map(|(path, line, byte)| {
-            if current.as_ref() != Some(&path) {
-                let abs = root.join(&*path);
-                source = read_text(&abs).ok();
-                parsed = Lang::from_path(&abs).and_then(|_| cache.get(&abs).ok());
-                current = Some(Arc::clone(&path));
-            }
+        // Text and symbols only for the hits returned, so the walk stays cheap.
+        let parsed = if result.found.is_empty() {
+            None
+        } else {
+            Lang::from_path(&abs).and_then(|_| cache.get(&abs).ok())
+        };
+        for candidate in result.found {
             // Not valid here means the file changed since the search read it.
-            let text = source.as_deref().filter(|s| s.is_char_boundary(byte))?;
-            Some(TextHit {
-                path: path.to_string(),
-                line,
-                text: line_excerpt(text, byte),
+            let Some(text) = Some(source.as_str()).filter(|s| s.is_char_boundary(candidate.byte))
+            else {
+                continue;
+            };
+            hits.push(TextHit {
+                path: candidate.path.to_string(),
+                line: candidate.line,
+                text: line_excerpt(text, candidate.byte),
                 enclosing: parsed
                     .as_ref()
-                    .and_then(|f| enclosing_symbol(&f.parsed.symbols, byte))
+                    .and_then(|f| enclosing_symbol(&f.parsed.symbols, candidate.byte))
                     .map(|s| s.qualified_name()),
-                context: context_lines(text, byte, line, opts.context),
-            })
-        })
-        .collect();
+                context: context_lines(text, candidate.byte, candidate.line, opts.context),
+            });
+        }
+    }
     TextHits {
         hits,
-        total: total.into_inner(),
+        total,
         truncated,
-        not_utf8: not_utf8.into_inner(),
-        oversized: oversized.into_inner(),
+        not_utf8,
+        oversized,
     }
+}
+
+struct FileSearch {
+    matched: usize,
+    found: Vec<HitCandidate>,
+}
+
+struct HitCandidate {
+    path: Arc<str>,
+    line: usize,
+    byte: usize,
+}
+
+fn find_in_source(path: Arc<str>, source: &str, re: &Regex, opts: &TextOptions) -> FileSearch {
+    if source.is_empty() {
+        return FileSearch {
+            matched: 0,
+            found: Vec::new(),
+        };
+    }
+    let mut found = Vec::new();
+    let mut matched = 0;
+    let mut last_line = 0;
+    let mut line = 1;
+    let mut counted = 0;
+    for m in re.find_iter(source) {
+        if m.start() == source.len() && source.ends_with('\n') {
+            break;
+        }
+        // Carried on from the end of the previous match, so a run of
+        // matches inside one line does not rescan that line each time.
+        if m.start() > counted {
+            line += source[counted..m.start()].matches('\n').count();
+        }
+        if last_line != line {
+            last_line = line;
+            matched += 1;
+            if found.len() < opts.limit {
+                found.push(HitCandidate {
+                    path: Arc::clone(&path),
+                    line,
+                    byte: m.start(),
+                });
+            }
+        }
+        if m.end() > m.start() {
+            let from = counted.max(m.start());
+            if m.end() > from {
+                line += source[from..m.end()].matches('\n').count();
+            }
+        }
+        counted = counted.max(m.end());
+    }
+    FileSearch { matched, found }
 }
 
 /// The lines from `n` before the one holding `byte` (number `line`) to `n`
@@ -211,14 +233,35 @@ pub(super) enum Unread {
 }
 
 pub(super) fn read_text(path: &Path) -> Result<String, Unread> {
+    read_text_bounded(path, MAX_FILE_BYTES)
+}
+
+fn read_text_bounded(path: &Path, max_bytes: u64) -> Result<String, Unread> {
+    use std::io::Read as _;
+
     let meta = std::fs::metadata(path).map_err(|_| Unread::Other)?;
     if !meta.is_file() {
         return Err(Unread::Other);
     }
-    if meta.len() > MAX_FILE_BYTES {
+    if meta.len() > max_bytes {
         return Err(Unread::Oversized);
     }
-    let bytes = std::fs::read(path).map_err(|_| Unread::Other)?;
+    let file = std::fs::File::open(path).map_err(|_| Unread::Other)?;
+    let meta = file.metadata().map_err(|_| Unread::Other)?;
+    if !meta.is_file() {
+        return Err(Unread::Other);
+    }
+    if meta.len() > max_bytes {
+        return Err(Unread::Oversized);
+    }
+    let limit = max_bytes + 1;
+    let mut bytes = Vec::with_capacity(meta.len().min(limit) as usize);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Unread::Other)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(Unread::Oversized);
+    }
     if bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
         return Err(Unread::Other);
     }
@@ -296,6 +339,104 @@ mod tests {
         assert_eq!(kept, [("a.rs", 2, Some("x")), ("a.rs", 3, Some("x"))]);
         // The file past the limit was not parsed.
         assert_eq!(cache.stats().parses, 1);
+    }
+
+    #[test]
+    fn read_text_skips_files_over_the_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.txt");
+        fs::write(&path, vec![b'a'; MAX_FILE_BYTES as usize + 1]).unwrap();
+
+        assert!(matches!(read_text(&path), Err(Unread::Oversized)));
+    }
+
+    #[test]
+    fn large_files_preserve_whole_file_regex_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.txt");
+        let source = format!(
+            "header\n{}\nneedle\nfoo\nbar\nend",
+            "x".repeat(MAX_FILE_BYTES as usize)
+        );
+        fs::write(&path, &source).unwrap();
+        let cache = ParseCache::default();
+        for pattern in [
+            r"\Aneedle",
+            r"\Aheader",
+            r"needle\z",
+            r"end\z",
+            "foo\nbar",
+            r"foo\s+bar",
+        ] {
+            let re = Regex::new(pattern).unwrap();
+            let opts = TextOptions {
+                context: 1,
+                ..Default::default()
+            };
+            let expected = find_in_source(Arc::from("large.txt"), &source, &re, &opts);
+            let actual = search_text(dir.path(), &path, &cache, &re, &opts);
+            assert_eq!(actual.total, expected.matched, "{pattern}");
+            assert_eq!(actual.oversized, 0);
+            assert_eq!(
+                actual.hits.iter().map(|h| h.line).collect::<Vec<_>>(),
+                expected.found.iter().map(|h| h.line).collect::<Vec<_>>(),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn large_file_results_obey_the_global_limit_with_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = format!(
+            "before\nhit\nafter\nhit\n{}",
+            "x".repeat(MAX_FILE_BYTES as usize)
+        );
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(dir.path().join(name), &source).unwrap();
+        }
+        let cache = ParseCache::default();
+        let re = Regex::new("hit").unwrap();
+        let opts = TextOptions {
+            limit: 1,
+            context: 1,
+            ..Default::default()
+        };
+        let result = search_text(dir.path(), dir.path(), &cache, &re, &opts);
+        assert_eq!(result.total, 6);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].path, "a.txt");
+        assert_eq!(
+            result.hits[0].context,
+            [(1, "before".into()), (2, "hit".into()), (3, "after".into())]
+        );
+        let result = search_text(
+            dir.path(),
+            dir.path(),
+            &cache,
+            &re,
+            &TextOptions { limit: 0, ..opts },
+        );
+        assert_eq!(result.total, 6);
+        assert!(result.hits.is_empty());
+    }
+
+    #[test]
+    fn oversized_newline_free_files_are_reported_without_reading_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.txt");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_SEARCH_BYTES + 1).unwrap();
+        let result = search_text(
+            dir.path(),
+            &path,
+            &ParseCache::default(),
+            &Regex::new("needle").unwrap(),
+            &TextOptions::default(),
+        );
+        assert_eq!(result.oversized, 1);
+        assert_eq!(result.total, 0);
+        assert!(result.hits.is_empty());
     }
 
     #[test]
