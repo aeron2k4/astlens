@@ -1,7 +1,9 @@
 //! AST token pruning: shrink a file's source to fit a token budget while
 //! keeping as much structure as possible.
 //!
-//! Strategies are tried in order, stopping at the first that fits:
+//! Strategies are tried in order, stopping at the first that fits. When a
+//! requested `keep` symbol matches, full source is returned rather than falling
+//! back to an outline that would discard it, even if this exceeds the budget:
 //! 1. `Full` — the source as-is.
 //! 2. `ElidedBodies` — function/method bodies replaced by placeholders,
 //!    largest first, only as many as needed.
@@ -30,6 +32,8 @@ pub enum Strategy {
 
 #[derive(Debug, Clone, Default)]
 pub struct PruneOptions {
+    /// Target token budget. Matched `keep` symbols take priority if no
+    /// body-elided source fits; in that case the full source is returned.
     pub max_tokens: usize,
     /// Symbols (plain or qualified names) whose bodies must never be elided.
     pub keep: Vec<String>,
@@ -63,6 +67,16 @@ pub fn prune(lang: Lang, source: &str, symbols: &[Symbol], opts: &PruneOptions) 
 
     if let Some(result) = elide_bodies(lang, source, symbols, opts) {
         return result;
+    }
+
+    // Outlines cannot preserve kept bodies. Prefer the full source over
+    // silently dropping a matched keep request when elision cannot fit.
+    if symbols.iter().any(|s| {
+        opts.keep
+            .iter()
+            .any(|k| *k == s.name || *k == s.qualified_name())
+    }) {
+        return PruneResult::new(source.to_string(), Strategy::Full, 0);
     }
 
     // No symbols means an empty outline, so show the start of the file instead.
@@ -335,6 +349,43 @@ fn other() {
     }
 
     #[test]
+    fn keep_survives_outline_fallback_even_when_over_budget() {
+        let parsed = parse_source(Lang::Rust, SRC).unwrap();
+        let symbol = parsed
+            .symbols
+            .iter()
+            .find(|s| s.qualified_name() == "Big::large")
+            .unwrap();
+        let (start, end) = symbol.body.unwrap();
+        let body = &SRC[start..end];
+        for keep in ["large", "Big::large", "Big"] {
+            for budget in [0, 12, 30, 45] {
+                let r = run(budget, &[keep]);
+                assert!(
+                    r.text.contains(body),
+                    "keep {keep}, budget {budget}: {}",
+                    r.text
+                );
+                assert_eq!(r.strategy, Strategy::Full);
+                assert_eq!(r.text, SRC);
+                assert_eq!(r.estimated_tokens, estimate_tokens(SRC));
+                assert_eq!(r.elided_bodies, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn unmatched_keep_does_not_prevent_outline_fallback() {
+        for budget in [0, 12, 30, 45] {
+            let expected = run(budget, &[]);
+            let actual = run(budget, &["missing"]);
+            assert_eq!(actual.strategy, expected.strategy);
+            assert_eq!(actual.text, expected.text);
+            assert!(actual.estimated_tokens <= budget);
+        }
+    }
+
+    #[test]
     fn falls_back_to_outline() {
         let r = run(45, &[]);
         assert_eq!(r.strategy, Strategy::Outline);
@@ -496,5 +547,14 @@ function outer() {
         assert_eq!(r.elided_bodies, 1, "{}", r.text);
         assert!(r.text.contains("return 1 + 2;"), "{}", r.text);
         assert!(!r.text.contains("const f = 6;"), "{}", r.text);
+
+        let opts = PruneOptions {
+            max_tokens: 0,
+            ..opts
+        };
+        let r = prune(Lang::JavaScript, src, &parsed.symbols, &opts);
+        assert_eq!(r.strategy, Strategy::Full);
+        assert_eq!(r.text, src);
+        assert_eq!(r.estimated_tokens, estimate_tokens(src));
     }
 }
