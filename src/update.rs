@@ -235,17 +235,42 @@ fn install_download(exe: &Path, bytes: &[u8]) -> io::Result<()> {
 /// executable, but lets it be renamed first; the file left behind is removed
 /// on a later run.
 fn replace_file(source: &Path, target: &Path) -> io::Result<()> {
-    match fs::rename(source, target) {
+    #[cfg(windows)]
+    {
+        replace_file_with(source, target, |source, target| fs::rename(source, target))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(source, target)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn replace_file_with(
+    source: &Path,
+    target: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match rename(source, target) {
         Ok(()) => Ok(()),
-        #[cfg(windows)]
-        Err(err) => {
-            let _ = err;
+        Err(_) => {
             let old = backup_path(target);
-            fs::rename(target, &old)?;
-            fs::rename(source, target)
+            rename(target, &old)?;
+            if let Err(install_err) = rename(source, target) {
+                if let Err(rollback_err) = rename(&old, target) {
+                    return Err(io::Error::new(
+                        install_err.kind(),
+                        format!(
+                            "{install_err}; restoring {} failed: {rollback_err}; original binary remains at {}",
+                            target.display(),
+                            old.display()
+                        ),
+                    ));
+                }
+                return Err(install_err);
+            }
+            Ok(())
         }
-        #[cfg(not(windows))]
-        Err(err) => Err(err),
     }
 }
 
@@ -417,6 +442,92 @@ mod tests {
             assert_eq!(fs::read(&exe).unwrap(), b"old");
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    #[test]
+    fn replacement_fallback_keeps_the_old_binary_for_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("download");
+        let target = dir.path().join("astlens.exe");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let mut calls = 0;
+        replace_file_with(&source, &target, |from, to| {
+            calls += 1;
+            if calls == 1 {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            fs::rename(from, to)
+        })
+        .unwrap();
+
+        assert_eq!(calls, 3);
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(fs::read(backup_path(&target)).unwrap(), b"old");
+        assert!(!source.exists());
+        remove_stale_copies(&target);
+        assert!(!backup_path(&target).exists());
+    }
+
+    #[test]
+    fn failed_rollback_reports_and_preserves_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("download");
+        let target = dir.path().join("astlens.exe");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let mut calls = 0;
+        let err = replace_file_with(&source, &target, |from, to| {
+            calls += 1;
+            match calls {
+                2 => fs::rename(from, to),
+                4 => Err(io::Error::other("rollback failed")),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "install failed",
+                )),
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(calls, 4);
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("install failed"));
+        assert!(err.to_string().contains("rollback failed"));
+        assert!(
+            err.to_string()
+                .contains(&backup_path(&target).display().to_string())
+        );
+        assert_eq!(fs::read(backup_path(&target)).unwrap(), b"old");
+        assert_eq!(fs::read(&source).unwrap(), b"new");
+    }
+
+    #[test]
+    fn failed_replacement_restores_the_original_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("download");
+        let target = dir.path().join("astlens.exe");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let mut calls = 0;
+        let err = replace_file_with(&source, &target, |from, to| {
+            calls += 1;
+            if calls == 1 || calls == 3 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "install failed",
+                ));
+            }
+            fs::rename(from, to)
+        })
+        .unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), "install failed");
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(fs::read(&source).unwrap(), b"new");
+        assert!(!backup_path(&target).exists());
+        assert_eq!(calls, 4);
     }
 
     #[test]
