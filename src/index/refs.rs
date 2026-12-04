@@ -98,6 +98,7 @@ struct Candidate {
     ownership: Ownership,
     /// Followed by a call: `name(` or `name::<T>(`.
     call: bool,
+    member: bool,
     def_kind: Option<SymbolKind>,
 }
 
@@ -321,15 +322,17 @@ pub fn find_references(
                     },
                     ownership,
                     call,
+                    member: after_access(&file.source, o.start_byte),
                     def_kind,
                 })
             })
             .collect()
     });
 
-    // When the definitions on the owner are all functions or methods, a use
-    // through an unknown receiver must at least be a call: that drops
-    // variables, fields and parameters that merely share the name.
+    // When the definitions on the owner are all functions or methods, keep
+    // calls and member accesses through unknown receivers: a method may be
+    // passed as a value. Bare variables and parameters merely sharing the
+    // name are still dropped.
     let target_kinds: Vec<SymbolKind> = candidates
         .iter()
         .filter(|c| c.ownership == Ownership::Owner)
@@ -343,7 +346,11 @@ pub fn find_references(
         .into_iter()
         .filter(|c| opts.include_definitions || c.def_kind.is_none())
         .filter(|c| {
-            !calls_only || c.def_kind.is_some() || c.ownership == Ownership::Owner || c.call
+            !calls_only
+                || c.def_kind.is_some()
+                || c.ownership == Ownership::Owner
+                || c.call
+                || c.member
         })
         .filter_map(|c| {
             total += 1;
@@ -443,6 +450,32 @@ mod tests {
     }
 
     #[test]
+    fn qualified_python_method_keeps_callback_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("app.py"),
+            "class Handler:\n    def run(self):\n        return self.run\n\nclass Other:\n    def run(self):\n        return self.run\n\ndef register(handler):\n    connect(callback=handler.run)\n    connect(callback=Handler.run)\n    handler.run()\n    connect(callback=make_handler().run)\n",
+        )
+        .unwrap();
+        let cache = ParseCache::default();
+        for include_definitions in [false, true] {
+            let opts = RefOptions {
+                include_definitions,
+                ..Default::default()
+            };
+            let hits = find_references(root, root, &cache, "Handler::run", &opts);
+            let lines: Vec<_> = hits.iter().map(|h| h.line).collect();
+            let expected = if include_definitions {
+                vec![2, 3, 10, 11, 12, 13]
+            } else {
+                vec![3, 10, 11, 12, 13]
+            };
+            assert_eq!(lines, expected);
+        }
+    }
+
+    #[test]
     fn qualified_name_drops_other_owners() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -464,9 +497,10 @@ mod tests {
         };
         assert_eq!(lines("new"), [4, 5, 8, 11, 12, 13, 14, 15, 15]);
         // `Self::new()` on line 5 is inside `impl A`; the variable `new`
-        // and the field `x.new` are not calls, so they cannot be the method.
-        assert_eq!(lines("A::new"), [4, 5, 11, 13]);
-        assert_eq!(lines("B::new"), [8, 12, 13]);
+        // is not a call. Keep `x.new`: its receiver's type is unknown and
+        // a member access may refer to a method value.
+        assert_eq!(lines("A::new"), [4, 5, 11, 13, 15]);
+        assert_eq!(lines("B::new"), [8, 12, 13, 15]);
     }
 
     #[test]
