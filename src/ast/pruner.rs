@@ -629,3 +629,39 @@ mod lua_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod kotlin_tests {
+    use super::*;
+
+    #[test]
+    fn kotlin_pruned_block_and_expression_bodies_parse() {
+        for source in [
+            format!(
+                "fun answer(): Int {{ {} return 1\n}}",
+                "println(1)\n".repeat(100)
+            ),
+            format!("fun answer(): Int = {}1", "1 + ".repeat(100)),
+        ] {
+            let parsed = crate::ast::parser::parse_source(Lang::Kotlin, &source).unwrap();
+            assert!(!parsed.has_errors);
+            let result = prune(
+                Lang::Kotlin,
+                &source,
+                &parsed.symbols,
+                &PruneOptions {
+                    max_tokens: 80,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(result.strategy, Strategy::ElidedBodies);
+            assert!(
+                !crate::ast::parser::parse_source(Lang::Kotlin, &result.text)
+                    .unwrap()
+                    .has_errors,
+                "{}",
+                result.text
+            );
+        }
+    }
+}

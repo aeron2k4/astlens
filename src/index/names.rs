@@ -616,7 +616,7 @@ fn is_private(lang: Lang, sym: &Symbol, enclosing: Option<&Symbol>) -> bool {
                     || (matches!(sym.kind, Function | Variable | Constant)
                         && modifiers().any(|w| w == "static")))
         }
-        Lang::Java => modifiers().any(|w| w == "private"),
+        Lang::Java | Lang::Kotlin => modifiers().any(|w| w == "private"),
         Lang::CSharp => {
             // A member of a class or struct with no access modifier is
             // private, unless it implements an interface's member by its
@@ -997,5 +997,31 @@ mod php_tests {
                 .iter()
                 .any(|(name, r)| *name == "open" && *r == Reach::Public)
         );
+    }
+}
+
+#[cfg(test)]
+mod kotlin_tests {
+    use super::*;
+    use crate::ast::parser::parse_source;
+
+    #[test]
+    fn kotlin_private_declarations_have_private_reach() {
+        let source = "private fun hidden() {}\nfun visible() {}\nclass Vault {\n private val key = 1\n fun open() {}\n}\n";
+        let parsed = parse_source(Lang::Kotlin, source).unwrap();
+        assert!(
+            !parsed.has_errors,
+            "{:?}",
+            crate::ast::parser::first_syntax_error(Lang::Kotlin, source)
+        );
+        let names = SymbolNames::of(&parsed.symbols, Some(Lang::Kotlin), source);
+        for (i, symbol) in parsed.symbols.iter().enumerate() {
+            assert_eq!(
+                matches!(names.reach(i), Reach::Private),
+                matches!(symbol.name.as_str(), "hidden" | "key"),
+                "{}",
+                symbol.name
+            );
+        }
     }
 }

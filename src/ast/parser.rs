@@ -47,10 +47,11 @@ pub enum Lang {
     Ruby,
     Lua,
     Php,
+    Kotlin,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 14] = [
+    pub const ALL: [Lang; 15] = [
         Lang::Rust,
         Lang::Python,
         Lang::JavaScript,
@@ -65,6 +66,7 @@ impl Lang {
         Lang::Ruby,
         Lang::Lua,
         Lang::Php,
+        Lang::Kotlin,
     ];
 
     pub fn from_path(path: &Path) -> Option<Lang> {
@@ -85,6 +87,7 @@ impl Lang {
             "gd" => Lang::GdScript,
             "lua" => Lang::Lua,
             "php" => Lang::Php,
+            "kt" | "kts" => Lang::Kotlin,
             "rb" | "rbw" | "rake" | "gemspec" | "ru" | "jbuilder" | "thor" => Lang::Ruby,
             _ => return None,
         })
@@ -108,6 +111,7 @@ impl Lang {
             Lang::Ruby => 11,
             Lang::Lua => 12,
             Lang::Php => 13,
+            Lang::Kotlin => 14,
         }
     }
 
@@ -132,6 +136,7 @@ impl Lang {
             Lang::Ruby => "ruby",
             Lang::Lua => "lua",
             Lang::Php => "php",
+            Lang::Kotlin => "kotlin",
         }
     }
 
@@ -151,6 +156,7 @@ impl Lang {
             Lang::Ruby => tree_sitter_ruby::LANGUAGE.into(),
             Lang::Lua => tree_sitter_lua::LANGUAGE.into(),
             Lang::Php => tree_sitter_php::LANGUAGE_PHP.into(),
+            Lang::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
         }
     }
 
@@ -169,6 +175,7 @@ impl Lang {
             Lang::Ruby => RUBY_QUERY.to_string(),
             Lang::Lua => LUA_QUERY.to_string(),
             Lang::Php => PHP_QUERY.to_string(),
+            Lang::Kotlin => KOTLIN_QUERY.to_string(),
         }
     }
 
@@ -201,6 +208,14 @@ const GDSCRIPT_QUERY: &str = r#"
 (source (export_variable_statement name: (_) @name) @variable)
 (source (onready_variable_statement name: (_) @name) @variable)
 (class_body (variable_statement name: (_) @name) @variable)
+"#;
+
+const KOTLIN_QUERY: &str = r#"
+(class_declaration name: (identifier) @name) @class
+(object_declaration name: (identifier) @name) @class
+(function_declaration name: (identifier) @name) @function
+(property_declaration (variable_declaration (identifier) @name)) @variable
+(type_alias (identifier) @name) @type
 "#;
 
 const PHP_QUERY: &str = r#"
@@ -836,6 +851,12 @@ fn extract_symbols(
         let (Some((node, mut kind)), Some(name_node)) = (def, name_node) else {
             continue;
         };
+        if lang == Lang::Kotlin && kind == SymbolKind::Class {
+            let mut cursor = node.walk();
+            if node.children(&mut cursor).any(|n| n.kind() == "interface") {
+                kind = SymbolKind::Interface;
+            }
+        }
         if lang == Lang::Lua && !lua_symbol_supported(node, kind) {
             continue;
         }
@@ -1245,6 +1266,18 @@ fn find_body(node: Node<'_>) -> Option<Node<'_>> {
     }
     if let Some(body) = node.child_by_field_name("body") {
         return Some(body);
+    }
+    if matches!(
+        node.kind(),
+        "function_declaration" | "class_declaration" | "object_declaration"
+    ) {
+        let mut cursor = node.walk();
+        if let Some(body) = node
+            .named_children(&mut cursor)
+            .find(|n| matches!(n.kind(), "function_body" | "class_body" | "enum_class_body"))
+        {
+            return Some(body);
+        }
     }
     match node.kind() {
         // `f = () => {...}`, as a variable or a class field.
@@ -2681,5 +2714,58 @@ mod php_tests {
         assert_eq!(refs.len(), 1);
         assert!(identifier_occurrences(&parsed, src, "field").len() == 1);
         assert!(identifier_occurrences(&parsed, src, "make").len() == 1);
+    }
+}
+
+#[cfg(test)]
+mod kotlin_tests {
+    use super::*;
+
+    #[test]
+    fn kotlin_symbols_bodies_and_identifiers() {
+        let source = "package demo\ninterface Named {\n fun name(): String\n}\nobject Registry {\n val count = 1\n}\nclass Greeter { private val secret = 1\n fun greet(): String = \"hello\"\n}\ntypealias Label = String\nfun main() { Greeter().greet() }\n// greet\nval text = \"greet\"\n";
+        let parsed = parse_source(Lang::Kotlin, source).unwrap();
+        assert!(
+            !parsed.has_errors,
+            "{:?}",
+            first_syntax_error(Lang::Kotlin, source)
+        );
+        for (name, kind, parent) in [
+            ("Named", SymbolKind::Interface, None),
+            ("Registry", SymbolKind::Class, None),
+            ("count", SymbolKind::Variable, Some("Registry")),
+            ("greet", SymbolKind::Method, Some("Greeter")),
+            ("Label", SymbolKind::Type, None),
+        ] {
+            assert!(
+                parsed
+                    .symbols
+                    .iter()
+                    .any(|s| s.name == name && s.kind == kind && s.parent.as_deref() == parent),
+                "{name}: {:?}",
+                parsed.symbols
+            );
+        }
+        assert_eq!(identifier_occurrences(&parsed, source, "greet").len(), 2);
+        assert!(
+            parsed
+                .symbols
+                .iter()
+                .find(|s| s.name == "greet")
+                .unwrap()
+                .body
+                .is_some()
+        );
+        for extension in ["kt", "kts", "KT", "KTS"] {
+            assert_eq!(
+                Lang::from_path(Path::new(&format!("main.{extension}"))),
+                Some(Lang::Kotlin)
+            );
+        }
+        assert!(
+            parse_source(Lang::Kotlin, "fun broken( {")
+                .unwrap()
+                .has_errors
+        );
     }
 }
