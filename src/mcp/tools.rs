@@ -2761,6 +2761,56 @@ mod tests {
     }
 
     #[test]
+    fn dart_symbol_edits_preserve_annotations_comments_crlf_and_invalidate_cache() {
+        let (dir, ws) = workspace();
+        let filename = "main.dart";
+        let path = dir.path().join(filename);
+        let old_symbol = "/// Tài liệu.\r\n@deprecated\r\nint answer() {\r\n  return 1;\r\n}";
+        let original = format!("{old_symbol}\r\n\r\nint untouched() {{ return 9; }}\r\n");
+        fs::write(&path, &original).unwrap();
+        let read = ws.read_symbol(filename, "answer").unwrap();
+        assert!(read.contains("/// Tài liệu."), "{read}");
+        assert!(read.contains("@deprecated"), "{read}");
+        assert!(!read.contains("int untouched"), "{read}");
+        assert!(ws.outline(filename, None).unwrap().contains("answer"));
+
+        let replacement = "/// Tài liệu.\n@deprecated\nint updated() {\n  return 2;\n}";
+        let stale = ws
+            .replace_symbol_checked(
+                filename,
+                "answer",
+                None,
+                replacement,
+                Some("int answer() { return 0; }"),
+            )
+            .unwrap_err();
+        assert!(stale.to_string().contains("symbol changed"), "{stale}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        let invalid = ws
+            .replace_symbol(filename, "answer", None, "int answer( {")
+            .unwrap_err();
+        assert!(invalid.to_string().contains("syntax errors"), "{invalid}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        ws.replace_symbol_checked(filename, "answer", None, replacement, Some(old_symbol))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original
+                .replace("int answer", "int updated")
+                .replace("return 1", "return 2")
+        );
+        let outline = ws.outline(filename, None).unwrap();
+        assert!(outline.contains("updated"), "{outline}");
+        assert!(!outline.contains("answer"), "{outline}");
+        let updated = ws.read_symbol(filename, "updated").unwrap();
+        assert!(updated.contains("@deprecated"), "{updated}");
+        assert!(updated.contains("return 2;"), "{updated}");
+        assert!(ws.read_symbol(filename, "answer").is_err());
+    }
+
+    #[test]
     fn pruned_read_reports_keep_overflow() {
         let (dir, ws) = workspace();
         fs::write(

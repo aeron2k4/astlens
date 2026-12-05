@@ -8,7 +8,7 @@ Landing page: <https://aeron2k4.github.io/astlens/>
 
 Supported languages: Rust, Python, JavaScript, TypeScript/TSX, Go, C, C++, Java,
 C#, GDScript, Ruby, Lua (`.lua`), PHP (`.php`), Kotlin (`.kt`, `.kts`), Swift
-(`.swift`). `.h` headers are parsed as C, or as C++ when C fails.
+(`.swift`), Dart (`.dart`). `.h` headers are parsed as C, or as C++ when C fails.
 
 ## Performance
 
