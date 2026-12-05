@@ -7,7 +7,8 @@ AI coding agents can explore large codebases without reading whole files.
 Landing page: <https://aeron2k4.github.io/astlens/>
 
 Supported languages: Rust, Python, JavaScript, TypeScript/TSX, Go, C, C++, Java,
-C#, GDScript, Ruby, Lua (`.lua`), PHP (`.php`). `.h` headers are parsed as C, or as C++ when C fails.
+C#, GDScript, Ruby, Lua (`.lua`), PHP (`.php`), Kotlin (`.kt`, `.kts`). `.h` headers
+are parsed as C, or as C++ when C fails.
 
 ## Performance
 

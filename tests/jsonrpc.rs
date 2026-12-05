@@ -648,6 +648,96 @@ async fn php_navigation_over_jsonrpc() {
     handle.await.unwrap();
 }
 
+#[tokio::test]
+async fn kotlin_navigation_over_jsonrpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = "class Greeter {\n    fun greet(name: String): String {\n        return \"Hello, \" + name\n    }\n}\n// greet(\"comment\")\nval example = \"greet('string')\"\nfun main() {\n    Greeter().greet(\"Kotlin\")\n}\n";
+    fs::write(dir.path().join("Main.kt"), source).unwrap();
+
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server = AstLens::new(Workspace::new(dir.path()).unwrap());
+    let handle = tokio::spawn(async move {
+        server
+            .serve(server_io)
+            .await
+            .unwrap()
+            .waiting()
+            .await
+            .unwrap();
+    });
+    let (r, w) = tokio::io::split(client_io);
+    let mut client = Client {
+        writer: w,
+        reader: BufReader::new(r),
+    };
+    let init = client
+        .call(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "kotlin-test", "version": "0"}
+            }),
+        )
+        .await;
+    assert!(
+        init["result"]["capabilities"]["tools"].is_object(),
+        "{init}"
+    );
+    client
+        .send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .await;
+
+    let outline = client
+        .call(
+            2,
+            "tools/call",
+            json!({"name": "get_file_outline", "arguments": {"path": "Main.kt"}}),
+        )
+        .await;
+    assert_ne!(outline["result"]["isError"], true, "{outline}");
+    for expected in ["Greeter", "greet", "[class] L1-5", "[method] L2-4"] {
+        assert!(tool_text(&outline).contains(expected), "{outline}");
+    }
+
+    let symbol = client
+        .call(
+            3,
+            "tools/call",
+            json!({"name": "read_symbol", "arguments": {
+                "path": "Main.kt", "name": "Greeter::greet"
+            }}),
+        )
+        .await;
+    assert_ne!(symbol["result"]["isError"], true, "{symbol}");
+    let lines: Vec<_> = tool_text(&symbol).lines().collect();
+    assert_eq!(lines.len(), 4, "{symbol}");
+    assert!(lines[0].starts_with("// Main.kt:2-4 [method]"), "{symbol}");
+    assert_eq!(lines[1], "2\t    fun greet(name: String): String {");
+    assert_eq!(lines[2], "3\t        return \"Hello, \" + name");
+    assert_eq!(lines[3], "4\t    }");
+
+    // Identifier references include the call, never lookalikes in comments or strings.
+    let refs = client
+        .call(
+            4,
+            "tools/call",
+            json!({"name": "find_references", "arguments": {
+                "name": "greet", "dir": "Main.kt", "include_definitions": true
+            }}),
+        )
+        .await;
+    assert_ne!(refs["result"]["isError"], true, "{refs}");
+    let references: Vec<_> = tool_text(&refs).lines().collect();
+    assert_eq!(references.len(), 2, "{refs}");
+    assert!(references[0].starts_with("Main.kt:2:"), "{refs}");
+    assert!(references[1].starts_with("Main.kt:9:"), "{refs}");
+
+    drop(client);
+    handle.await.unwrap();
+}
+
 fn path_to_file_uri(path: &std::path::Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     if s.starts_with('/') {
