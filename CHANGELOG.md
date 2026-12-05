@@ -3,6 +3,13 @@
 All notable changes to astlens. Versions follow [Semantic Versioning](https://semver.org/).
 Each entry ends with the commits that made it.
 
+## Unreleased
+
+### Added
+
+- Hỗ trợ Lua (`.lua`) cho điều hướng AST, references, codebase map, đọc rút gọn
+  và chỉnh sửa symbol; đồng bộ guard shell/native (`b20adb1`, `94a4773`).
+
 ## 0.8.3 (2026-12-05)
 
 ### Fixed

@@ -2570,6 +2570,48 @@ mod tests {
     }
 
     #[test]
+    fn lua_symbol_edits_preserve_comments_crlf_and_reject_stale_or_invalid_source() {
+        let (dir, ws) = workspace();
+        let path = dir.path().join("module.lua");
+        let original = "--[=[\r\nTài liệu của hàm.\r\n]=]\r\nlocal function value()\r\n    return 1\r\nend\r\n\r\nfunction untouched()\r\n    return 9\r\nend\r\n";
+        fs::write(&path, original).unwrap();
+        let read = ws.read_symbol("module.lua", "value").unwrap();
+        assert!(read.contains("Tài liệu của hàm."), "{read}");
+        assert!(!read.contains("function untouched"), "{read}");
+
+        let stale = ws.replace_symbol_checked(
+            "module.lua",
+            "value",
+            None,
+            "local function value()\n    return 2\nend",
+            Some("local function value()\n    return 0\nend"),
+        );
+        assert!(stale.unwrap_err().to_string().contains("symbol changed"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        let invalid = ws
+            .replace_symbol("module.lua", "value", None, "local function value(")
+            .unwrap_err();
+        assert!(invalid.to_string().contains("syntax errors"), "{invalid}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        ws.replace_symbol(
+            "module.lua",
+            "value",
+            None,
+            "--[=[\nTài liệu của hàm.\n]=]\nlocal function value()\n    return 2\nend",
+        )
+        .unwrap();
+        let edited = fs::read_to_string(&path).unwrap();
+        assert_eq!(edited, original.replace("return 1", "return 2"));
+        assert!(
+            ws.read_symbol("module.lua", "value")
+                .unwrap()
+                .contains("return 2")
+        );
+    }
+
+    #[test]
     fn pruned_read_reports_keep_overflow() {
         let (dir, ws) = workspace();
         fs::write(

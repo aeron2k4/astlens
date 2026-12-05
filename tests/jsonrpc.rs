@@ -460,6 +460,93 @@ async fn mcp_session_over_jsonrpc() {
     handle.await.unwrap();
 }
 
+#[tokio::test]
+async fn lua_navigation_over_jsonrpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let original_symbol = "local function greet(name)\n    return \"Hello, \" .. name\nend";
+    let suffix = "\n-- greet(\"comment\")\nlocal example = \"greet('string')\"\nprint(greet(\"Lua\"), example)\n";
+    let path = dir.path().join("main.lua");
+    fs::write(&path, format!("{original_symbol}{suffix}")).unwrap();
+
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server = AstLens::new(Workspace::new(dir.path()).unwrap());
+    let handle = tokio::spawn(async move {
+        server
+            .serve(server_io)
+            .await
+            .unwrap()
+            .waiting()
+            .await
+            .unwrap();
+    });
+    let (r, w) = tokio::io::split(client_io);
+    let mut client = Client {
+        writer: w,
+        reader: BufReader::new(r),
+    };
+    let init = client
+        .call(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "lua-test", "version": "0"}
+            }),
+        )
+        .await;
+    assert!(
+        init["result"]["capabilities"]["tools"].is_object(),
+        "{init}"
+    );
+    client
+        .send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        .await;
+
+    let outline = client
+        .call(
+            2,
+            "tools/call",
+            json!({"name": "get_file_outline", "arguments": {"path": "main.lua"}}),
+        )
+        .await;
+    assert_ne!(outline["result"]["isError"], true, "{outline}");
+    assert!(tool_text(&outline).contains("[function] L1-3"), "{outline}");
+    assert!(tool_text(&outline).contains("greet"), "{outline}");
+
+    let symbol = client
+        .call(
+            3,
+            "tools/call",
+            json!({"name": "read_symbol", "arguments": {"path": "main.lua", "name": "greet"}}),
+        )
+        .await;
+    assert_ne!(symbol["result"]["isError"], true, "{symbol}");
+    assert_eq!(
+        tool_text(&symbol),
+        "// main.lua:1-3 [function] greet\n1\tlocal function greet(name)\n2\t    return \"Hello, \" .. name\n3\tend\n"
+    );
+
+    // Identifier references include the call, never lookalikes in comments or strings.
+    let refs = client
+        .call(
+            4,
+            "tools/call",
+            json!({"name": "find_references", "arguments": {
+                "name": "greet", "dir": "main.lua", "include_definitions": true
+            }}),
+        )
+        .await;
+    assert_ne!(refs["result"]["isError"], true, "{refs}");
+    let references: Vec<_> = tool_text(&refs).lines().collect();
+    assert_eq!(references.len(), 2, "{refs}");
+    assert!(references[0].starts_with("main.lua:1:"), "{refs}");
+    assert!(references[1].starts_with("main.lua:6:"), "{refs}");
+
+    drop(client);
+    handle.await.unwrap();
+}
+
 fn path_to_file_uri(path: &std::path::Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     if s.starts_with('/') {
