@@ -665,3 +665,42 @@ mod kotlin_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod swift_tests {
+    use super::*;
+
+    #[test]
+    fn swift_pruned_function_and_method_bodies_parse() {
+        for source in [
+            format!(
+                "/// Documentation\n@discardableResult\nfunc answer() -> Int {{ {} return 1\n}}",
+                "print(1)\n".repeat(100)
+            ),
+            format!(
+                "struct Counter {{ var count: Int {{ return 1 }}; func answer() -> Int {{ {} return count\n}} }}",
+                "print(1)\n".repeat(100)
+            ),
+        ] {
+            let parsed = crate::ast::parser::parse_source(Lang::Swift, &source).unwrap();
+            assert!(!parsed.has_errors);
+            let result = prune(
+                Lang::Swift,
+                &source,
+                &parsed.symbols,
+                &PruneOptions {
+                    max_tokens: 80,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(result.strategy, Strategy::ElidedBodies);
+            assert!(
+                !crate::ast::parser::parse_source(Lang::Swift, &result.text)
+                    .unwrap()
+                    .has_errors,
+                "{}",
+                result.text
+            );
+        }
+    }
+}

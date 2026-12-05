@@ -114,7 +114,7 @@ pub fn tracks_members(lang: Lang) -> bool {
     // another object.
     !matches!(
         lang,
-        Lang::Java | Lang::CSharp | Lang::GdScript | Lang::Ruby | Lang::Kotlin
+        Lang::Java | Lang::CSharp | Lang::GdScript | Lang::Ruby | Lang::Kotlin | Lang::Swift
     )
 }
 

@@ -617,6 +617,7 @@ fn is_private(lang: Lang, sym: &Symbol, enclosing: Option<&Symbol>) -> bool {
                         && modifiers().any(|w| w == "static")))
         }
         Lang::Java | Lang::Kotlin => modifiers().any(|w| w == "private"),
+        Lang::Swift => modifiers().any(|w| matches!(w, "private" | "fileprivate")),
         Lang::CSharp => {
             // A member of a class or struct with no access modifier is
             // private, unless it implements an interface's member by its
@@ -1023,5 +1024,28 @@ mod kotlin_tests {
                 symbol.name
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod swift_tests {
+    use super::*;
+    use crate::ast::parser::parse_source;
+
+    #[test]
+    fn swift_private_and_fileprivate_have_private_reach() {
+        let source = "private func hidden() {}\nfileprivate struct Secret {}\nfunc visible() {}\nclass Vault {\n private var key = 1\n fileprivate func lock() {}\n func open() {}\n}\n";
+        let parsed = parse_source(Lang::Swift, source).unwrap();
+        assert!(!parsed.has_errors);
+        let names = SymbolNames::of(&parsed.symbols, Some(Lang::Swift), source);
+        for (i, symbol) in parsed.symbols.iter().enumerate() {
+            assert_eq!(
+                matches!(names.reach(i), Reach::Private),
+                matches!(symbol.name.as_str(), "hidden" | "Secret" | "key" | "lock"),
+                "{}",
+                symbol.name
+            );
+        }
+        assert!(!crate::index::mentions::tracks_members(Lang::Swift));
     }
 }

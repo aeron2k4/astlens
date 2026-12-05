@@ -48,10 +48,11 @@ pub enum Lang {
     Lua,
     Php,
     Kotlin,
+    Swift,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 15] = [
+    pub const ALL: [Lang; 16] = [
         Lang::Rust,
         Lang::Python,
         Lang::JavaScript,
@@ -67,6 +68,7 @@ impl Lang {
         Lang::Lua,
         Lang::Php,
         Lang::Kotlin,
+        Lang::Swift,
     ];
 
     pub fn from_path(path: &Path) -> Option<Lang> {
@@ -88,6 +90,7 @@ impl Lang {
             "lua" => Lang::Lua,
             "php" => Lang::Php,
             "kt" | "kts" => Lang::Kotlin,
+            "swift" => Lang::Swift,
             "rb" | "rbw" | "rake" | "gemspec" | "ru" | "jbuilder" | "thor" => Lang::Ruby,
             _ => return None,
         })
@@ -112,6 +115,7 @@ impl Lang {
             Lang::Lua => 12,
             Lang::Php => 13,
             Lang::Kotlin => 14,
+            Lang::Swift => 15,
         }
     }
 
@@ -137,6 +141,7 @@ impl Lang {
             Lang::Lua => "lua",
             Lang::Php => "php",
             Lang::Kotlin => "kotlin",
+            Lang::Swift => "swift",
         }
     }
 
@@ -157,6 +162,7 @@ impl Lang {
             Lang::Lua => tree_sitter_lua::LANGUAGE.into(),
             Lang::Php => tree_sitter_php::LANGUAGE_PHP.into(),
             Lang::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
+            Lang::Swift => tree_sitter_swift::LANGUAGE.into(),
         }
     }
 
@@ -176,6 +182,7 @@ impl Lang {
             Lang::Lua => LUA_QUERY.to_string(),
             Lang::Php => PHP_QUERY.to_string(),
             Lang::Kotlin => KOTLIN_QUERY.to_string(),
+            Lang::Swift => SWIFT_QUERY.to_string(),
         }
     }
 
@@ -208,6 +215,15 @@ const GDSCRIPT_QUERY: &str = r#"
 (source (export_variable_statement name: (_) @name) @variable)
 (source (onready_variable_statement name: (_) @name) @variable)
 (class_body (variable_statement name: (_) @name) @variable)
+"#;
+
+const SWIFT_QUERY: &str = r#"
+(class_declaration name: (_) @name) @class
+(protocol_declaration name: (type_identifier) @name) @interface
+(function_declaration name: (simple_identifier) @name) @function
+(protocol_function_declaration name: (simple_identifier) @name) @function
+(property_declaration name: (pattern bound_identifier: (simple_identifier) @name)) @variable
+(typealias_declaration name: (type_identifier) @name) @type
 "#;
 
 const KOTLIN_QUERY: &str = r#"
@@ -857,6 +873,17 @@ fn extract_symbols(
                 kind = SymbolKind::Interface;
             }
         }
+        if lang == Lang::Swift && kind == SymbolKind::Class {
+            kind = match node
+                .child_by_field_name("declaration_kind")
+                .map(|n| node_text(n, source))
+            {
+                Some("struct") => SymbolKind::Struct,
+                Some("enum") => SymbolKind::Enum,
+                Some("extension") => SymbolKind::Impl,
+                _ => SymbolKind::Class,
+            };
+        }
         if lang == Lang::Lua && !lua_symbol_supported(node, kind) {
             continue;
         }
@@ -1263,6 +1290,9 @@ fn find_body(node: Node<'_>) -> Option<Node<'_>> {
         if let Some(value) = value.filter(|v| v.kind() == "function_definition") {
             return value.child_by_field_name("body");
         }
+    }
+    if let Some(body) = node.child_by_field_name("computed_value") {
+        return Some(body);
     }
     if let Some(body) = node.child_by_field_name("body") {
         return Some(body);
@@ -2767,5 +2797,75 @@ mod kotlin_tests {
                 .unwrap()
                 .has_errors
         );
+    }
+}
+
+#[cfg(test)]
+mod swift_tests {
+    use super::*;
+
+    #[test]
+    fn swift_symbols_bodies_and_identifiers() {
+        let source = "protocol Named { func greet(_ name: String) -> String }\nclass Greeter: Named {\n let title = \"greet\"\n func greet(_ name: String) -> String { return name }\n var count: Int { return 1 }\n}\nstruct Point { var x: Int }\nenum Choice { case first }\nextension Greeter { func extra() {} }\ntypealias Alias = Greeter\nfunc main() { let value: Greeter = Greeter(); value.greet(\"Swift\") }\n// greet Greeter\n";
+        let parsed = parse_source(Lang::Swift, source).unwrap();
+        assert!(
+            !parsed.has_errors,
+            "{:?}",
+            first_syntax_error(Lang::Swift, source)
+        );
+        let symbols: Vec<_> = parsed
+            .symbols
+            .iter()
+            .map(|s| (s.qualified_name(), s.kind))
+            .collect();
+        assert_eq!(
+            symbols,
+            vec![
+                ("Named".into(), SymbolKind::Interface),
+                ("Named::greet".into(), SymbolKind::Method),
+                ("Greeter".into(), SymbolKind::Class),
+                ("Greeter::title".into(), SymbolKind::Variable),
+                ("Greeter::greet".into(), SymbolKind::Method),
+                ("Greeter::count".into(), SymbolKind::Variable),
+                ("Point".into(), SymbolKind::Struct),
+                ("Point::x".into(), SymbolKind::Variable),
+                ("Choice".into(), SymbolKind::Enum),
+                ("Greeter".into(), SymbolKind::Impl),
+                ("Greeter::extra".into(), SymbolKind::Method),
+                ("Alias".into(), SymbolKind::Type),
+                ("main".into(), SymbolKind::Function),
+                ("main::value".into(), SymbolKind::Variable),
+            ]
+        );
+        assert_eq!(identifier_occurrences(&parsed, source, "greet").len(), 3);
+        assert_eq!(identifier_occurrences(&parsed, source, "Greeter").len(), 5);
+        for name in ["Greeter::greet", "Greeter::count", "main"] {
+            let sym = parsed
+                .symbols
+                .iter()
+                .find(|s| s.qualified_name() == name)
+                .unwrap();
+            let (start, end) = sym.body.unwrap();
+            assert!(source[start..end].starts_with('{'));
+        }
+        assert_eq!(Lang::from_path(Path::new("main.SWIFT")), Some(Lang::Swift));
+        assert_eq!(Lang::from_index(15), Some(Lang::Swift));
+        assert!(
+            parse_source(Lang::Swift, "func broken( {")
+                .unwrap()
+                .has_errors
+        );
+    }
+
+    #[test]
+    fn swift_attached_attributes_and_comments() {
+        let source =
+            "/// Documentation\r\n@discardableResult\r\nfunc answer() -> Int { return 1 }\r\n";
+        let parsed = parse_source(Lang::Swift, source).unwrap();
+        assert!(!parsed.has_errors);
+        let sym = &parsed.symbols[0];
+        assert_eq!(sym.name, "answer");
+        assert_eq!(symbol_start(&parsed, source, sym), 0);
+        assert!(source[sym.start_byte..sym.end_byte].starts_with("@discardableResult"));
     }
 }
