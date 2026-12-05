@@ -2612,6 +2612,53 @@ mod tests {
     }
 
     #[test]
+    fn php_symbol_edits_keep_attributes_comments_and_mixed_html() {
+        let (dir, ws) = workspace();
+        let path = dir.path().join("page.php");
+        let old_symbol =
+            "/** Tài liệu. */\r\n#[Example]\r\nfunction answer(): int {\r\n    return 1;\r\n}";
+        let original =
+            format!("<h1>Trang</h1>\r\n<?php\r\n{old_symbol}\r\n?>\r\n<footer>Cuối</footer>\r\n");
+        fs::write(&path, &original).unwrap();
+        let read = ws.read_symbol("page.php", "answer").unwrap();
+        assert!(read.contains("/** Tài liệu. */"), "{read}");
+        assert!(read.contains("#[Example]"), "{read}");
+        assert!(!read.contains("<footer>"), "{read}");
+
+        let replacement =
+            "/** Tài liệu. */\n#[Example]\nfunction answer(): int {\n    return 2;\n}";
+        let stale = ws
+            .replace_symbol_checked(
+                "page.php",
+                "answer",
+                None,
+                replacement,
+                Some("function answer(): int { return 0; }"),
+            )
+            .unwrap_err();
+        assert!(stale.to_string().contains("symbol changed"), "{stale}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        let invalid = ws
+            .replace_symbol("page.php", "answer", None, "function answer( {")
+            .unwrap_err();
+        assert!(invalid.to_string().contains("syntax errors"), "{invalid}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+        ws.replace_symbol_checked("page.php", "answer", None, replacement, Some(old_symbol))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original.replace("return 1;", "return 2;")
+        );
+        assert!(
+            ws.read_symbol("page.php", "answer")
+                .unwrap()
+                .contains("return 2;")
+        );
+    }
+
+    #[test]
     fn pruned_read_reports_keep_overflow() {
         let (dir, ws) = workspace();
         fs::write(

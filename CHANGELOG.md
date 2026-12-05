@@ -9,6 +9,8 @@ Each entry ends with the commits that made it.
 
 - Hỗ trợ Lua (`.lua`) cho điều hướng AST, references, codebase map, đọc rút gọn
   và chỉnh sửa symbol; đồng bộ guard shell/native (`b20adb1`, `94a4773`).
+- Hỗ trợ PHP (`.php`) cho symbols, namespaces, references, pruning và chỉnh sửa
+  trong file xen HTML; đồng bộ guard shell/native (`864663f`, `a905a16`).
 
 ## 0.8.3 (2026-12-05)
 
