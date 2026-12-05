@@ -47,6 +47,11 @@ echo 'local value = 1' >"$WS/src/module.lua"
 echo 'return 2' >"$WS/src/UPPER_SCRIPT.LUA"
 echo 'return 3' >"$OUTSIDE/dependency.lua"
 echo 'local value: number = 1' >"$WS/src/typed.luau"
+# Different basenames avoid collisions on case-insensitive filesystems.
+echo '<?php $value = 1;' >"$WS/src/page.php"
+echo '<?php return 2;' >"$WS/src/UPPER_HANDLER.PHP"
+echo '<?php return 3;' >"$OUTSIDE/dependency.php"
+echo '<?php return 4;' >"$WS/src/legacy.phtml"
 fail=0
 
 # verdict <mode> <tool> <json tool_input>
@@ -133,6 +138,30 @@ bash_cmd allow 'head -n 50 src/module.lua'
 bash_cmd allow "cat $OUTSIDE/dependency.lua"
 bash_cmd allow 'cat src/typed.luau'
 bash_cmd allow 'rg -g "*.luau" value .'
+expect deny Read "{\"file_path\": \"$WS/src/page.php\"}" 'Read .php'
+expect deny Read "{\"file_path\": \"$WS/src/UPPER_HANDLER.PHP\"}" 'Read upper-case .PHP'
+expect allow Read "{\"file_path\": \"$WS/src/page.php\", \"limit\": 50}" 'Read limited PHP'
+expect allow Read "{\"file_path\": \"$OUTSIDE/dependency.php\"}" 'Read PHP outside workspace'
+expect allow Read "{\"file_path\": \"$WS/src/legacy.phtml\"}" 'Read unsupported .phtml'
+expect deny Grep '{"pattern": "value", "type": "php"}' 'Grep PHP type'
+expect deny Grep '{"pattern": "value", "glob": "*.php"}' 'Grep .php glob'
+expect deny Grep '{"pattern": "value", "glob": "*.PHP"}' 'Grep upper-case .PHP glob'
+expect deny Grep '{"pattern": "value", "glob": "*.{md,php}"}' 'Grep PHP in brace glob'
+expect allow Grep "{\"pattern\": \"value\", \"path\": \"$OUTSIDE/dependency.php\"}" 'Grep PHP outside workspace'
+expect allow Grep '{"pattern": "value", "glob": "*.phtml"}' 'Grep unsupported .phtml glob'
+bash_cmd deny 'cat src/page.php'
+bash_cmd deny 'cat src/UPPER_HANDLER.PHP'
+bash_cmd deny 'rg value src/page.php'
+bash_cmd deny 'rg value src/UPPER_HANDLER.PHP'
+bash_cmd deny 'rg --type php value .'
+bash_cmd deny 'rg -tphp value .'
+bash_cmd deny 'rg -g "*.php" value .'
+bash_cmd deny 'rg -g "*.PHP" value .'
+bash_cmd allow 'head -n 50 src/page.php'
+bash_cmd allow "cat $OUTSIDE/dependency.php"
+bash_cmd allow "rg value $OUTSIDE/dependency.php"
+bash_cmd allow 'cat src/legacy.phtml'
+bash_cmd allow 'rg -g "*.phtml" value .'
 expect allow Read "{\"file_path\": \"$WS/UPPER.MD\"}" 'Read upper-case non-code'
 expect deny Grep '{"pattern": "x", "glob": "*.RS"}' 'Grep upper-case glob'
 expect deny Grep '{"pattern": "x", "glob": "*.c++"}' 'Grep .c++ glob'
