@@ -518,6 +518,7 @@ fn is_code_type(t: &str) -> bool {
             | "csharp"
             | "gdscript"
             | "ruby"
+            | "lua"
     )
 }
 

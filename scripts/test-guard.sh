@@ -42,6 +42,11 @@ echo 'Gem::Specification.new' >"$WS/src/shop.GEMSPEC"
 echo 'run App' >"$WS/config.RU"
 echo 'json.a 1' >"$WS/src/show.jbuilder"
 echo 'robe' >"$WS/src/robe.txt"
+# Different basenames avoid collisions on case-insensitive filesystems.
+echo 'local value = 1' >"$WS/src/module.lua"
+echo 'return 2' >"$WS/src/UPPER_SCRIPT.LUA"
+echo 'return 3' >"$OUTSIDE/dependency.lua"
+echo 'local value: number = 1' >"$WS/src/typed.luau"
 fail=0
 
 # verdict <mode> <tool> <json tool_input>
@@ -106,6 +111,28 @@ expect deny Read "{\"file_path\": \"$WS/src/show.jbuilder\"}" 'Read .jbuilder'
 expect deny Grep '{"pattern": "x", "type": "ruby"}' 'Grep ruby type'
 expect deny Grep '{"pattern": "x", "glob": "*.rake"}' 'Grep .rake glob'
 expect allow Read "{\"file_path\": \"$WS/src/robe.txt\"}" 'Read .txt with letters of rb'
+expect deny Read "{\"file_path\": \"$WS/src/module.lua\"}" 'Read .lua'
+expect deny Read "{\"file_path\": \"$WS/src/UPPER_SCRIPT.LUA\"}" 'Read upper-case .LUA'
+expect allow Read "{\"file_path\": \"$WS/src/module.lua\", \"limit\": 50}" 'Read limited Lua'
+expect allow Read "{\"file_path\": \"$OUTSIDE/dependency.lua\"}" 'Read Lua outside workspace'
+expect allow Read "{\"file_path\": \"$WS/src/typed.luau\"}" 'Read unsupported .luau'
+expect deny Grep '{"pattern": "value", "type": "lua"}' 'Grep Lua type'
+expect deny Grep '{"pattern": "value", "glob": "*.lua"}' 'Grep .lua glob'
+expect deny Grep '{"pattern": "value", "glob": "*.LUA"}' 'Grep upper-case .LUA glob'
+expect deny Grep '{"pattern": "value", "glob": "*.{md,lua}"}' 'Grep Lua in brace glob'
+expect allow Grep '{"pattern": "value", "glob": "*.luau"}' 'Grep unsupported .luau glob'
+bash_cmd deny 'cat src/module.lua'
+bash_cmd deny 'cat src/UPPER_SCRIPT.LUA'
+bash_cmd deny 'rg value src/module.lua'
+bash_cmd deny 'rg value src/UPPER_SCRIPT.LUA'
+bash_cmd deny 'rg --type lua value .'
+bash_cmd deny 'rg -tlua value .'
+bash_cmd deny 'rg -g "*.lua" value .'
+bash_cmd deny 'rg -g "*.LUA" value .'
+bash_cmd allow 'head -n 50 src/module.lua'
+bash_cmd allow "cat $OUTSIDE/dependency.lua"
+bash_cmd allow 'cat src/typed.luau'
+bash_cmd allow 'rg -g "*.luau" value .'
 expect allow Read "{\"file_path\": \"$WS/UPPER.MD\"}" 'Read upper-case non-code'
 expect deny Grep '{"pattern": "x", "glob": "*.RS"}' 'Grep upper-case glob'
 expect deny Grep '{"pattern": "x", "glob": "*.c++"}' 'Grep .c++ glob'
