@@ -15,6 +15,8 @@ Each entry ends with the commits that made it.
   an toàn; đồng bộ guard shell/native (`0fcb1b2`, `870109c`, `9b02530`).
 - Hỗ trợ Swift (`.swift`) cho symbols, references, pruning, codebase map và chỉnh
   sửa an toàn; đồng bộ guard shell/native (`7a0bbed`, `dc05d8c`, `967e25f`).
+- Hỗ trợ Dart (`.dart`) cho symbols, references, pruning, codebase map và chỉnh
+  sửa an toàn; đồng bộ guard shell/native (`d003736`, `fc48f7c`, `3c92962`).
 
 ## 0.8.3 (2026-12-05)
 
