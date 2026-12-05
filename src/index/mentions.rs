@@ -114,7 +114,13 @@ pub fn tracks_members(lang: Lang) -> bool {
     // another object.
     !matches!(
         lang,
-        Lang::Java | Lang::CSharp | Lang::GdScript | Lang::Ruby | Lang::Kotlin | Lang::Swift
+        Lang::Java
+            | Lang::CSharp
+            | Lang::GdScript
+            | Lang::Ruby
+            | Lang::Kotlin
+            | Lang::Swift
+            | Lang::Dart
     )
 }
 
@@ -819,5 +825,22 @@ mod lua_tests {
         assert!(mentions.contains(member_hash(hash("stop"))));
         assert!(!mentions.contains(hash("hidden")));
         assert!(!mentions.contains(hash("ignored")));
+    }
+}
+
+#[cfg(test)]
+mod dart_tests {
+    use super::*;
+    use crate::ast::parser::parse_source;
+
+    #[test]
+    fn dart_mentions_include_calls_but_not_comment_or_string_tokens() {
+        let source = "void main() { service.run(); run(); print('ghost'); /* ghost */ }\n";
+        let parsed = parse_source(Lang::Dart, source).unwrap();
+        assert!(!parsed.has_errors);
+        let mentions = Mentions::of(&parsed, source);
+        assert_eq!(mentions.count(hash("run")), 2);
+        assert!(!mentions.contains(member_hash(hash("run"))));
+        assert!(!mentions.contains(hash("ghost")));
     }
 }

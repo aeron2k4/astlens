@@ -724,6 +724,7 @@ fn family(lang: Option<Lang>) -> u32 {
         Some(Lang::Php) => 12,
         Some(Lang::Kotlin) => 13,
         Some(Lang::Swift) => 14,
+        Some(Lang::Dart) => 15,
     }
 }
 
@@ -960,7 +961,7 @@ impl Scope {
                 | Lang::TypeScript
                 | Lang::Tsx,
             ) => Scope::File,
-            Some(Lang::Lua | Lang::Php | Lang::Kotlin | Lang::Swift) => Scope::File,
+            Some(Lang::Lua | Lang::Php | Lang::Kotlin | Lang::Swift | Lang::Dart) => Scope::File,
             Some(Lang::Ruby) | None => Scope::Public,
         }
     }
@@ -2084,6 +2085,27 @@ mod tests {
         assert!(targets(&graph, &files, 3).is_empty());
         assert_eq!(targets(&graph, &files, 4), ["api.lua".to_string()].into());
         assert!(targets(&graph, &files, 5).is_empty());
+    }
+
+    #[test]
+    fn dart_graph_respects_private_names_and_language_family() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            (
+                "api.dart",
+                "void visible() {}\nvoid _hidden() {}\nclass Service { void run() {} }\n",
+            ),
+            ("use.dart", "void main() { visible(); Service().run(); }\n"),
+            ("hidden.dart", "void main() { _hidden(); }\n"),
+            ("other.py", "visible()\n"),
+            ("bare.dart", "void main() { run(); }\n"),
+        ];
+        let (graph, _) = graph_of(dir.path(), &files);
+        assert_eq!(targets(&graph, &files, 1), ["api.dart".to_string()].into());
+        assert!(targets(&graph, &files, 2).is_empty());
+        assert!(targets(&graph, &files, 3).is_empty());
+        // As with Java/Kotlin, a method edge still requires its owner name.
+        assert!(targets(&graph, &files, 4).is_empty());
     }
 
     #[test]

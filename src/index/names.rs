@@ -583,6 +583,9 @@ impl<'a> JsExports<'a> {
 /// - JavaScript and TypeScript: nothing here, a module's exports decide.
 fn is_private(lang: Lang, sym: &Symbol, enclosing: Option<&Symbol>) -> bool {
     use SymbolKind::*;
+    if lang == Lang::Dart {
+        return sym.name.starts_with('_');
+    }
     if matches!(sym.kind, Impl | Module) {
         return false;
     }
@@ -606,6 +609,7 @@ fn is_private(lang: Lang, sym: &Symbol, enclosing: Option<&Symbol>) -> bool {
             sym.kind != Macro && !in_trait && !public
         }
         Lang::Lua => sym.signature.starts_with("local "),
+        Lang::Dart => false, // Handled before the container-kind exemption above.
         Lang::Go => sym.name.starts_with(|c: char| c.is_lowercase() || c == '_'),
         Lang::Python | Lang::GdScript => {
             sym.name.starts_with('_') && !(sym.name.starts_with("__") && sym.name.ends_with("__"))
@@ -1047,5 +1051,28 @@ mod swift_tests {
             );
         }
         assert!(!crate::index::mentions::tracks_members(Lang::Swift));
+    }
+}
+
+#[cfg(test)]
+mod dart_tests {
+    use super::*;
+    use crate::ast::parser::parse_source;
+
+    #[test]
+    fn dart_underscore_names_are_private_including_extensions_and_dunders() {
+        let source = "void _hidden() {}\nvoid __dunder__() {}\nvoid visible() {}\nextension _Secret on String { int get value => 1; }\nclass Vault { int _key = 1; void _lock() {} void open() {} }\n";
+        let parsed = parse_source(Lang::Dart, source).unwrap();
+        assert!(!parsed.has_errors);
+        let names = SymbolNames::of(&parsed.symbols, Some(Lang::Dart), source);
+        for (i, symbol) in parsed.symbols.iter().enumerate() {
+            assert_eq!(
+                matches!(names.reach(i), Reach::Private),
+                symbol.name.starts_with('_'),
+                "{}",
+                symbol.name
+            );
+        }
+        assert!(!crate::index::mentions::tracks_members(Lang::Dart));
     }
 }

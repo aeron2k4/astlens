@@ -49,10 +49,11 @@ pub enum Lang {
     Php,
     Kotlin,
     Swift,
+    Dart,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 16] = [
+    pub const ALL: [Lang; 17] = [
         Lang::Rust,
         Lang::Python,
         Lang::JavaScript,
@@ -69,6 +70,7 @@ impl Lang {
         Lang::Php,
         Lang::Kotlin,
         Lang::Swift,
+        Lang::Dart,
     ];
 
     pub fn from_path(path: &Path) -> Option<Lang> {
@@ -91,6 +93,7 @@ impl Lang {
             "php" => Lang::Php,
             "kt" | "kts" => Lang::Kotlin,
             "swift" => Lang::Swift,
+            "dart" => Lang::Dart,
             "rb" | "rbw" | "rake" | "gemspec" | "ru" | "jbuilder" | "thor" => Lang::Ruby,
             _ => return None,
         })
@@ -116,6 +119,7 @@ impl Lang {
             Lang::Php => 13,
             Lang::Kotlin => 14,
             Lang::Swift => 15,
+            Lang::Dart => 16,
         }
     }
 
@@ -142,6 +146,7 @@ impl Lang {
             Lang::Php => "php",
             Lang::Kotlin => "kotlin",
             Lang::Swift => "swift",
+            Lang::Dart => "dart",
         }
     }
 
@@ -163,6 +168,7 @@ impl Lang {
             Lang::Php => tree_sitter_php::LANGUAGE_PHP.into(),
             Lang::Kotlin => tree_sitter_kotlin_ng::LANGUAGE.into(),
             Lang::Swift => tree_sitter_swift::LANGUAGE.into(),
+            Lang::Dart => tree_sitter_dart::LANGUAGE.into(),
         }
     }
 
@@ -183,6 +189,7 @@ impl Lang {
             Lang::Php => PHP_QUERY.to_string(),
             Lang::Kotlin => KOTLIN_QUERY.to_string(),
             Lang::Swift => SWIFT_QUERY.to_string(),
+            Lang::Dart => DART_QUERY.to_string(),
         }
     }
 
@@ -215,6 +222,31 @@ const GDSCRIPT_QUERY: &str = r#"
 (source (export_variable_statement name: (_) @name) @variable)
 (source (onready_variable_statement name: (_) @name) @variable)
 (class_body (variable_statement name: (_) @name) @variable)
+"#;
+
+const DART_QUERY: &str = r#"
+(class_declaration name: (identifier) @name) @class
+(class_declaration (mixin_application_class (identifier) @name)) @class
+(mixin_declaration name: (identifier) @name) @trait
+(enum_declaration name: (identifier) @name) @enum
+(extension_declaration name: (identifier) @name) @impl
+(extension_type_declaration name: (identifier) @name) @type
+(extension_type_declaration name: (extension_type_name (identifier) @name)) @type
+(type_alias (type_identifier) @name) @type
+(function_declaration signature: (function_signature name: (identifier) @name)) @function
+(external_function_declaration signature: (function_signature name: (identifier) @name)) @function
+(getter_declaration signature: (getter_signature name: (identifier) @name)) @function
+(setter_declaration signature: (setter_signature name: (identifier) @name)) @function
+(external_getter_declaration signature: (getter_signature name: (identifier) @name)) @function
+(external_setter_declaration signature: (setter_signature name: (identifier) @name)) @function
+(member_declaration (method_declaration signature: (method_signature [(function_signature name: (identifier) @name) (getter_signature name: (identifier) @name) (setter_signature name: (identifier) @name) (constructor_signature name: (identifier) @name) (factory_constructor_signature name: (identifier) @name)]))) @method
+(member_declaration (declaration [(function_signature name: (identifier) @name) (getter_signature name: (identifier) @name) (setter_signature name: (identifier) @name) (constructor_signature name: (identifier) @name) (constant_constructor_signature name: (identifier) @name) (factory_constructor_signature name: (identifier) @name) (redirecting_factory_constructor_signature name: (identifier) @name)])) @method
+(top_level_variable_declaration (initialized_identifier_list (initialized_identifier name: (identifier) @name) @variable))
+(top_level_variable_declaration (static_final_declaration_list (static_final_declaration name: (identifier) @name) @variable))
+(member_declaration (declaration (initialized_identifier_list (initialized_identifier name: (identifier) @name) @variable)))
+(member_declaration (declaration (static_final_declaration_list (static_final_declaration name: (identifier) @name) @variable)))
+(member_declaration (declaration (identifier_list (identifier) @name @variable)))
+(enum_entry name: (identifier) @name) @constant
 "#;
 
 const SWIFT_QUERY: &str = r#"
@@ -910,6 +942,21 @@ fn extract_symbols(
                 kind = SymbolKind::Constant;
             }
         }
+        let name_node = if lang == Lang::Dart
+            && name_node
+                .parent()
+                .is_some_and(|p| p.kind().contains("constructor_signature"))
+        {
+            let parent = name_node.parent().unwrap_or(name_node);
+            let mut cursor = parent.walk();
+            parent
+                .children_by_field_name("name", &mut cursor)
+                .filter(|n| n.is_named())
+                .last()
+                .unwrap_or(name_node)
+        } else {
+            name_node
+        };
         let name = if lang == Lang::Php && name_node.kind() == "variable_name" {
             node_text(name_node, source)
                 .trim_start_matches('$')
@@ -930,7 +977,9 @@ fn extract_symbols(
         {
             continue;
         }
-        let node = if (lang == Lang::Php && node.kind() == "property_element")
+        let node = if lang == Lang::Dart && kind == SymbolKind::Variable {
+            dart_variable_node(node)
+        } else if (lang == Lang::Php && node.kind() == "property_element")
             || (lang == Lang::Lua
                 && node
                     .parent()
@@ -941,7 +990,15 @@ fn extract_symbols(
             own_declarator(node, name_node)
         };
         // GDScript's body begins at the line break after the colon.
-        let body = find_body(node).map(|b| {
+        let body_node = if lang == Lang::Dart && node.kind() == "member_declaration" {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .find(|n| n.kind() == "method_declaration")
+                .and_then(find_body)
+        } else {
+            find_body(node)
+        };
+        let body = body_node.map(|b| {
             let text = node_text(b, source);
             let skipped = text.len() - text.trim_start().len();
             (b.start_byte() + skipped, b.end_byte())
@@ -1020,6 +1077,27 @@ fn extract_symbols(
         symbols.push(sym);
     }
     Ok((symbols, timed_out.get()))
+}
+
+/// Keep a complete Dart field declaration when it holds one name; retain
+/// individual declarators for a comma-separated declaration.
+fn dart_variable_node(node: Node<'_>) -> Node<'_> {
+    let Some(list) = node.parent().filter(|p| {
+        matches!(
+            p.kind(),
+            "initialized_identifier_list" | "static_final_declaration_list" | "identifier_list"
+        )
+    }) else {
+        return node;
+    };
+    if list.named_child_count() != 1 {
+        return node;
+    }
+    let declaration = list.parent().unwrap_or(node);
+    declaration
+        .parent()
+        .filter(|p| p.kind() == "member_declaration")
+        .unwrap_or(declaration)
 }
 
 fn php_scope(node: Node<'_>, source: &str) -> Option<String> {
@@ -2867,5 +2945,70 @@ mod swift_tests {
         assert_eq!(sym.name, "answer");
         assert_eq!(symbol_start(&parsed, source, sym), 0);
         assert!(source[sym.start_byte..sym.end_byte].starts_with("@discardableResult"));
+    }
+}
+
+#[cfg(test)]
+mod dart_tests {
+    use super::*;
+
+    #[test]
+    fn dart_symbols_bodies_and_identifiers() {
+        let source = "typedef Callback = int Function(int);\nmixin Named { String get label => 'name'; }\nenum Color { red, blue }\nextension Words on String { int size() => length; }\nclass Greeter {\n final String _title;\n Greeter(this._title);\n Greeter.named() : _title = 'greet';\n factory Greeter.make() { return Greeter('hi'); }\n String greet(String name) { return name; }\n int get count => 1;\n set count(int value) {}\n}\nint answer() => 42;\n// greet\nconst text = 'greet';\nvoid main() { Greeter('hi').greet('you'); }\n";
+        let parsed = parse_source(Lang::Dart, source).unwrap();
+        assert!(
+            !parsed.has_errors,
+            "{:?}",
+            first_syntax_error(Lang::Dart, source)
+        );
+        let symbols: Vec<_> = parsed
+            .symbols
+            .iter()
+            .map(|s| (s.qualified_name(), s.kind))
+            .collect();
+        for (name, kind) in [
+            ("Callback", SymbolKind::Type),
+            ("Named", SymbolKind::Trait),
+            ("Color", SymbolKind::Enum),
+            ("Words", SymbolKind::Impl),
+            ("Greeter", SymbolKind::Class),
+            ("Greeter::_title", SymbolKind::Variable),
+            ("Greeter::Greeter", SymbolKind::Method),
+            ("Greeter::named", SymbolKind::Method),
+            ("Greeter::make", SymbolKind::Method),
+            ("Greeter::greet", SymbolKind::Method),
+            ("Greeter::count", SymbolKind::Method),
+            ("answer", SymbolKind::Function),
+            ("text", SymbolKind::Variable),
+        ] {
+            assert!(
+                symbols.contains(&(name.to_string(), kind)),
+                "missing {name}: {symbols:?}"
+            );
+        }
+        let greet = parsed.symbols.iter().find(|s| s.name == "greet").unwrap();
+        let (start, end) = greet.body.unwrap();
+        assert_eq!(&source[start..end], "{ return name; }");
+        assert_eq!(identifier_occurrences(&parsed, source, "greet").len(), 2);
+        assert_eq!(Lang::from_path(Path::new("main.DART")), Some(Lang::Dart));
+        assert_eq!(Lang::from_index(16), Some(Lang::Dart));
+        assert!(
+            parse_source(Lang::Dart, "class Broken { int f( {")
+                .unwrap()
+                .has_errors
+        );
+    }
+
+    #[test]
+    fn dart_attached_docs_annotations_and_field_ranges() {
+        let source = "/// Tài liệu.\r\n@deprecated\r\nint answer() {\r\n return 1;\r\n}\r\nclass Vault {\r\n final int _key = 1;\r\n}\r\n";
+        let parsed = parse_source(Lang::Dart, source).unwrap();
+        assert!(!parsed.has_errors);
+        assert_eq!(symbol_start(&parsed, source, &parsed.symbols[0]), 0);
+        let field = parsed.symbols.iter().find(|s| s.name == "_key").unwrap();
+        assert_eq!(
+            source[field.start_byte..field.end_byte].trim(),
+            "final int _key = 1;"
+        );
     }
 }

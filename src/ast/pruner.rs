@@ -212,6 +212,15 @@ fn placeholder(lang: Lang, body: &str, after: &str) -> String {
         Lang::Python => format!("...  # {lines} lines elided"),
         Lang::GdScript => format!("pass  # {lines} lines elided"),
         Lang::Php => format!("{{ /* {lines} lines elided */ }}"),
+        // Dart function_body includes async/sync modifiers and an arrow body's
+        // semicolon. Keep modifiers when replacing the whole node with a block.
+        Lang::Dart => {
+            let modifier = ["async*", "async", "sync*"]
+                .into_iter()
+                .find(|prefix| body.starts_with(prefix))
+                .unwrap_or("");
+            format!("{modifier} {{ /* {lines} lines elided */ }}")
+        }
         // A comment would also hide the `end` of `def f; x; end` and of
         // `a\n  b; end`: it is written only when the line ends with the body.
         Lang::Ruby
@@ -698,6 +707,54 @@ mod swift_tests {
                 !crate::ast::parser::parse_source(Lang::Swift, &result.text)
                     .unwrap()
                     .has_errors,
+                "{}",
+                result.text
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod dart_tests {
+    use super::*;
+    use crate::ast::parser::{first_syntax_error, parse_source};
+
+    #[test]
+    fn dart_pruned_block_arrow_async_and_constructor_bodies_parse() {
+        for source in [
+            format!("int answer() {{ {} return 1; }}", "print(1);\n".repeat(100)),
+            format!("int answer() => {};", "1 + ".repeat(100) + "1"),
+            format!(
+                "Future<int> answer() async {{ {} return 1; }}",
+                "print(1);\n".repeat(100)
+            ),
+            format!(
+                "class Vault {{ Vault() {{ {} }} }}",
+                "print(1);\n".repeat(100)
+            ),
+            format!(
+                "class Vault {{ int get answer => {}; }}",
+                "1 + ".repeat(100) + "1"
+            ),
+        ] {
+            let parsed = parse_source(Lang::Dart, &source).unwrap();
+            assert!(
+                !parsed.has_errors,
+                "{:?}",
+                first_syntax_error(Lang::Dart, &source)
+            );
+            let result = prune(
+                Lang::Dart,
+                &source,
+                &parsed.symbols,
+                &PruneOptions {
+                    max_tokens: 80,
+                    keep: vec![],
+                },
+            );
+            assert_eq!(result.strategy, Strategy::ElidedBodies, "{}", result.text);
+            assert!(
+                !parse_source(Lang::Dart, &result.text).unwrap().has_errors,
                 "{}",
                 result.text
             );
