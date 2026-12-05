@@ -59,6 +59,10 @@ echo 'val value = 3' >"$WS/src/UPPER_CLASS.KT"
 echo 'val value = 4' >"$WS/src/UPPER_BUILD.KTS"
 echo 'val value = 5' >"$OUTSIDE/dependency.kt"
 echo 'val value = 6' >"$OUTSIDE/dependency.kts"
+# Different basenames avoid collisions on case-insensitive filesystems.
+echo 'let value = 1' >"$WS/src/main.swift"
+echo 'let value = 2' >"$WS/src/UPPER_VIEW.SWIFT"
+echo 'let value = 3' >"$OUTSIDE/dependency.swift"
 fail=0
 
 # verdict <mode> <tool> <json tool_input>
@@ -200,6 +204,31 @@ done
 expect deny Grep '{"pattern": "value", "type": "kotlin"}' 'Grep Kotlin type'
 bash_cmd deny 'rg --type kotlin value .'
 bash_cmd deny 'rg -tkotlin value .'
+expect deny Read "{\"file_path\": \"$WS/src/main.swift\"}" 'Read .swift'
+expect deny Read "{\"file_path\": \"$WS/src/UPPER_VIEW.SWIFT\"}" 'Read upper-case .SWIFT'
+expect allow Read "{\"file_path\": \"$WS/src/main.swift\", \"limit\": 50}" 'Read limited Swift'
+expect allow Read "{\"file_path\": \"$OUTSIDE/dependency.swift\"}" 'Read Swift outside workspace'
+expect deny Grep '{"pattern": "value", "glob": "*.swift"}' 'Grep .swift glob'
+expect deny Grep '{"pattern": "value", "glob": "*.SWIFT"}' 'Grep upper-case .SWIFT glob'
+expect deny Grep '{"pattern": "value", "glob": "*.{md,swift}"}' 'Grep Swift in brace glob'
+expect deny Grep "{\"pattern\": \"value\", \"path\": \"$WS/src/main.swift\"}" 'Grep Swift source path'
+expect deny Grep '{"pattern": "value", "type": "swift"}' 'Grep Swift type'
+expect allow Grep "{\"pattern\": \"value\", \"path\": \"$OUTSIDE/dependency.swift\"}" 'Grep Swift outside workspace'
+expect allow Grep "{\"pattern\": \"value\", \"path\": \"$OUTSIDE\", \"glob\": \"*.swift\"}" 'Grep Swift glob outside workspace'
+expect allow Grep "{\"pattern\": \"value\", \"path\": \"$OUTSIDE\", \"type\": \"swift\"}" 'Grep Swift type outside workspace'
+bash_cmd deny 'cat src/main.swift'
+bash_cmd deny 'cat src/UPPER_VIEW.SWIFT'
+bash_cmd deny 'rg value src/main.swift'
+bash_cmd deny 'rg value src/UPPER_VIEW.SWIFT'
+bash_cmd deny 'rg -g "*.swift" value .'
+bash_cmd deny 'rg -g "*.SWIFT" value .'
+bash_cmd deny 'rg --type swift value .'
+bash_cmd deny 'rg -tswift value .'
+bash_cmd allow 'head -n 50 src/main.swift'
+bash_cmd allow "cat $OUTSIDE/dependency.swift"
+bash_cmd allow "rg value $OUTSIDE/dependency.swift"
+bash_cmd allow "rg -g '*.swift' value $OUTSIDE"
+bash_cmd allow "rg --type swift value $OUTSIDE"
 expect allow Read "{\"file_path\": \"$WS/UPPER.MD\"}" 'Read upper-case non-code'
 expect deny Grep '{"pattern": "x", "glob": "*.RS"}' 'Grep upper-case glob'
 expect deny Grep '{"pattern": "x", "glob": "*.c++"}' 'Grep .c++ glob'
