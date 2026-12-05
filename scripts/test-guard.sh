@@ -52,6 +52,13 @@ echo '<?php $value = 1;' >"$WS/src/page.php"
 echo '<?php return 2;' >"$WS/src/UPPER_HANDLER.PHP"
 echo '<?php return 3;' >"$OUTSIDE/dependency.php"
 echo '<?php return 4;' >"$WS/src/legacy.phtml"
+# Different basenames avoid collisions on case-insensitive filesystems.
+echo 'val value = 1' >"$WS/src/main.kt"
+echo 'val value = 2' >"$WS/src/build.kts"
+echo 'val value = 3' >"$WS/src/UPPER_CLASS.KT"
+echo 'val value = 4' >"$WS/src/UPPER_BUILD.KTS"
+echo 'val value = 5' >"$OUTSIDE/dependency.kt"
+echo 'val value = 6' >"$OUTSIDE/dependency.kts"
 fail=0
 
 # verdict <mode> <tool> <json tool_input>
@@ -162,6 +169,37 @@ bash_cmd allow "cat $OUTSIDE/dependency.php"
 bash_cmd allow "rg value $OUTSIDE/dependency.php"
 bash_cmd allow 'cat src/legacy.phtml'
 bash_cmd allow 'rg -g "*.phtml" value .'
+for ext in kt kts; do
+  if [ "$ext" = kt ]; then
+    kotlin_file=main.kt
+    kotlin_upper=UPPER_CLASS.KT
+    kotlin_upper_ext=KT
+  else
+    kotlin_file=build.kts
+    kotlin_upper=UPPER_BUILD.KTS
+    kotlin_upper_ext=KTS
+  fi
+  expect deny Read "{\"file_path\": \"$WS/src/$kotlin_file\"}" "Read .$ext"
+  expect deny Read "{\"file_path\": \"$WS/src/$kotlin_upper\"}" "Read upper-case .$kotlin_upper_ext"
+  expect allow Read "{\"file_path\": \"$WS/src/$kotlin_file\", \"limit\": 50}" "Read limited Kotlin .$ext"
+  expect allow Read "{\"file_path\": \"$OUTSIDE/dependency.$ext\"}" "Read Kotlin .$ext outside workspace"
+  expect deny Grep "{\"pattern\": \"value\", \"glob\": \"*.$ext\"}" "Grep .$ext glob"
+  expect deny Grep "{\"pattern\": \"value\", \"glob\": \"*.$kotlin_upper_ext\"}" "Grep upper-case .$kotlin_upper_ext glob"
+  expect deny Grep "{\"pattern\": \"value\", \"glob\": \"*.{md,$ext}\"}" "Grep Kotlin .$ext in brace glob"
+  expect allow Grep "{\"pattern\": \"value\", \"path\": \"$OUTSIDE/dependency.$ext\"}" "Grep Kotlin .$ext outside workspace"
+  bash_cmd deny "cat src/$kotlin_file"
+  bash_cmd deny "cat src/$kotlin_upper"
+  bash_cmd deny "rg value src/$kotlin_file"
+  bash_cmd deny "rg value src/$kotlin_upper"
+  bash_cmd deny "rg -g '*.$ext' value ."
+  bash_cmd deny "rg -g '*.$kotlin_upper_ext' value ."
+  bash_cmd allow "head -n 50 src/$kotlin_file"
+  bash_cmd allow "cat $OUTSIDE/dependency.$ext"
+  bash_cmd allow "rg value $OUTSIDE/dependency.$ext"
+done
+expect deny Grep '{"pattern": "value", "type": "kotlin"}' 'Grep Kotlin type'
+bash_cmd deny 'rg --type kotlin value .'
+bash_cmd deny 'rg -tkotlin value .'
 expect allow Read "{\"file_path\": \"$WS/UPPER.MD\"}" 'Read upper-case non-code'
 expect deny Grep '{"pattern": "x", "glob": "*.RS"}' 'Grep upper-case glob'
 expect deny Grep '{"pattern": "x", "glob": "*.c++"}' 'Grep .c++ glob'
