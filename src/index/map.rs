@@ -720,6 +720,7 @@ fn family(lang: Option<Lang>) -> u32 {
         Some(Lang::GdScript) => 8,
         Some(Lang::Ruby) => 9,
         None => 10,
+        Some(Lang::Lua) => 11,
     }
 }
 
@@ -956,6 +957,7 @@ impl Scope {
                 | Lang::TypeScript
                 | Lang::Tsx,
             ) => Scope::File,
+            Some(Lang::Lua) => Scope::File,
             Some(Lang::Ruby) | None => Scope::Public,
         }
     }
@@ -2057,6 +2059,28 @@ mod tests {
         // A method of some other type: neither `Cache`'s nor the free one.
         assert!(targets(&graph, &files, 3).is_empty());
         assert_eq!(targets(&graph, &files, 4), ["other.rs".to_string()].into());
+    }
+
+    #[test]
+    fn lua_graph_respects_file_locals_members_and_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            (
+                "api.lua",
+                "local function hidden() end\nfunction visible() end\nfunction M:run() end\n",
+            ),
+            ("use.lua", "visible()\nM:run()\n"),
+            ("other.py", "visible()\n"),
+            ("hidden.lua", "hidden()\n"),
+            ("member.lua", "M:run()\n"),
+            ("bare.lua", "run()\n"),
+        ];
+        let (graph, _) = graph_of(dir.path(), &files);
+        assert_eq!(targets(&graph, &files, 1), ["api.lua".to_string()].into());
+        assert!(targets(&graph, &files, 2).is_empty());
+        assert!(targets(&graph, &files, 3).is_empty());
+        assert_eq!(targets(&graph, &files, 4), ["api.lua".to_string()].into());
+        assert!(targets(&graph, &files, 5).is_empty());
     }
 
     #[test]

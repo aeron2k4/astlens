@@ -208,6 +208,7 @@ fn elide_bodies(
 fn placeholder(lang: Lang, body: &str, after: &str) -> String {
     let lines = body.lines().count().max(1);
     match lang {
+        Lang::Lua => format!("--[[ {lines} lines elided ]]"),
         Lang::Python => format!("...  # {lines} lines elided"),
         Lang::GdScript => format!("pass  # {lines} lines elided"),
         // A comment would also hide the `end` of `def f; x; end` and of
@@ -556,5 +557,39 @@ function outer() {
         assert_eq!(r.strategy, Strategy::Full);
         assert_eq!(r.text, src);
         assert_eq!(r.estimated_tokens, estimate_tokens(src));
+    }
+}
+
+#[cfg(test)]
+mod lua_tests {
+    use super::*;
+    use crate::ast::parser::parse_source;
+
+    #[test]
+    fn lua_elided_bodies_keep_end_and_table_syntax() {
+        for template in [
+            "function f() BODY end",
+            "local f = function() BODY end",
+            "local M = { f = function() BODY end }",
+        ] {
+            let source = template.replace("BODY", &"print('hello')\n".repeat(60));
+            let parsed = parse_source(Lang::Lua, &source).unwrap();
+            assert!(!parsed.has_errors);
+            let result = prune(
+                Lang::Lua,
+                &source,
+                &parsed.symbols,
+                &PruneOptions {
+                    max_tokens: 80,
+                    keep: Vec::new(),
+                },
+            );
+            assert_eq!(result.strategy, Strategy::ElidedBodies);
+            assert!(
+                !parse_source(Lang::Lua, &result.text).unwrap().has_errors,
+                "{}",
+                result.text
+            );
+        }
     }
 }

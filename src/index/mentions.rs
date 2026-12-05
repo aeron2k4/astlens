@@ -153,6 +153,7 @@ fn is_member_access(lang: Lang, before: &[u8]) -> bool {
     match before {
         [.., b'.', b'.'] => false,
         [.., b'.'] => true,
+        [.., b':'] if lang == Lang::Lua => true,
         [.., b'-', b'>'] => matches!(lang, Lang::C | Lang::Cpp),
         [rest @ .., b':', b':'] if matches!(lang, Lang::Rust | Lang::Cpp) => {
             let rest = rest.trim_ascii_end();
@@ -785,5 +786,22 @@ mod tests {
         assert_eq!(hash(""), 0x811c_9dc5);
         assert_eq!(hash("a"), 0xe40c_292c);
         assert_eq!(hash("foobar"), 0xbf9c_f968);
+    }
+}
+
+#[cfg(test)]
+mod lua_tests {
+    use super::*;
+    use crate::ast::parser::parse_source;
+
+    #[test]
+    fn lua_dot_and_colon_members_skip_strings_and_comments() {
+        let source = "M.run()\nM:stop()\nlocal x = [=[M.hidden()]=]\n-- M.ignored()\n";
+        let parsed = parse_source(Lang::Lua, source).unwrap();
+        let mentions = Mentions::of(&parsed, source);
+        assert!(mentions.contains(member_hash(hash("run"))));
+        assert!(mentions.contains(member_hash(hash("stop"))));
+        assert!(!mentions.contains(hash("hidden")));
+        assert!(!mentions.contains(hash("ignored")));
     }
 }

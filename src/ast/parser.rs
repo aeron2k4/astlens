@@ -45,10 +45,11 @@ pub enum Lang {
     CSharp,
     GdScript,
     Ruby,
+    Lua,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 12] = [
+    pub const ALL: [Lang; 13] = [
         Lang::Rust,
         Lang::Python,
         Lang::JavaScript,
@@ -61,6 +62,7 @@ impl Lang {
         Lang::CSharp,
         Lang::GdScript,
         Lang::Ruby,
+        Lang::Lua,
     ];
 
     pub fn from_path(path: &Path) -> Option<Lang> {
@@ -79,6 +81,7 @@ impl Lang {
             "java" => Lang::Java,
             "cs" => Lang::CSharp,
             "gd" => Lang::GdScript,
+            "lua" => Lang::Lua,
             "rb" | "rbw" | "rake" | "gemspec" | "ru" | "jbuilder" | "thor" => Lang::Ruby,
             _ => return None,
         })
@@ -100,6 +103,7 @@ impl Lang {
             Lang::CSharp => 9,
             Lang::GdScript => 10,
             Lang::Ruby => 11,
+            Lang::Lua => 12,
         }
     }
 
@@ -122,6 +126,7 @@ impl Lang {
             Lang::CSharp => "csharp",
             Lang::GdScript => "gdscript",
             Lang::Ruby => "ruby",
+            Lang::Lua => "lua",
         }
     }
 
@@ -139,6 +144,7 @@ impl Lang {
             Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
             Lang::GdScript => tree_sitter_gdscript::LANGUAGE.into(),
             Lang::Ruby => tree_sitter_ruby::LANGUAGE.into(),
+            Lang::Lua => tree_sitter_lua::LANGUAGE.into(),
         }
     }
 
@@ -155,6 +161,7 @@ impl Lang {
             Lang::CSharp => CSHARP_QUERY.to_string(),
             Lang::GdScript => GDSCRIPT_QUERY.to_string(),
             Lang::Ruby => RUBY_QUERY.to_string(),
+            Lang::Lua => LUA_QUERY.to_string(),
         }
     }
 
@@ -187,6 +194,15 @@ const GDSCRIPT_QUERY: &str = r#"
 (source (export_variable_statement name: (_) @name) @variable)
 (source (onready_variable_statement name: (_) @name) @variable)
 (class_body (variable_statement name: (_) @name) @variable)
+"#;
+
+const LUA_QUERY: &str = r#"
+(function_declaration name: (identifier) @name) @function
+(function_declaration name: [(dot_index_expression) (method_index_expression)] @name) @method
+(assignment_statement (variable_list . (identifier) @name .) (expression_list . (function_definition) .)) @function
+(assignment_statement (variable_list . (dot_index_expression) @name .) (expression_list . (function_definition) .)) @method
+(field name: (identifier) @name value: (function_definition)) @method
+(variable_declaration (assignment_statement (variable_list . (identifier) @name))) @variable
 "#;
 
 /// `class Foo::Bar` is named `Bar`, nested in no symbol. A constant assigned
@@ -798,9 +814,35 @@ fn extract_symbols(
                 def = Some((cap.node, kind));
             }
         }
-        let (Some((node, kind)), Some(name_node)) = (def, name_node) else {
+        let (Some((node, mut kind)), Some(name_node)) = (def, name_node) else {
             continue;
         };
+        if lang == Lang::Lua && !lua_symbol_supported(node, kind) {
+            continue;
+        }
+        let (name_node, scope) = if lang == Lang::Lua {
+            let leaf = name_node
+                .child_by_field_name("method")
+                .or_else(|| name_node.child_by_field_name("field"));
+            (
+                leaf.unwrap_or(name_node),
+                leaf.and_then(|_| name_node.child_by_field_name("table"))
+                    .map(|table| node_text(table, source).replace('.', "::")),
+            )
+        } else {
+            (name_node, None)
+        };
+        if lang == Lang::Lua && kind == SymbolKind::Variable {
+            let mut cursor = node.walk();
+            if node
+                .named_children(&mut cursor)
+                .find(|n| n.kind() == "assignment_statement")
+                .and_then(|n| n.named_child(0))
+                .is_some_and(|variables| node_text(variables, source).contains("<const>"))
+            {
+                kind = SymbolKind::Constant;
+            }
+        }
         let name = node_text(name_node, source).to_string();
         // `void (*cb)(int);` in a class is a field holding a pointer, which
         // the member patterns take for a function named `(*cb)`.
@@ -812,7 +854,15 @@ fn extract_symbols(
         {
             continue;
         }
-        let node = own_declarator(node, name_node);
+        let node = if lang == Lang::Lua
+            && node
+                .parent()
+                .is_some_and(|p| p.kind() == "variable_declaration")
+        {
+            node.parent().unwrap_or(node)
+        } else {
+            own_declarator(node, name_node)
+        };
         // GDScript's body begins at the line break after the colon.
         let body = find_body(node).map(|b| {
             let text = node_text(b, source);
@@ -826,8 +876,20 @@ fn extract_symbols(
                 kind,
                 // Only the scope of `class A::B` for now; nesting below
                 // puts the enclosing symbol in front of it.
-                parent: ruby_scope(lang, name_node, source),
-                signature: signature(node, body, source),
+                parent: scope.or_else(|| ruby_scope(lang, name_node, source)),
+                signature: if lang == Lang::Lua && kind.is_callable() {
+                    lua_callable(node)
+                        .and_then(|n| n.child_by_field_name("parameters"))
+                        .map(|params| {
+                            source[node.start_byte()..params.end_byte()]
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_else(|| signature(node, body, source))
+                } else {
+                    signature(node, body, source)
+                },
                 start_line: node.start_position().row + 1,
                 end_line: node.end_position().row + 1,
                 start_byte: declaration_start(node),
@@ -875,6 +937,100 @@ fn extract_symbols(
         symbols.push(sym);
     }
     Ok((symbols, timed_out.get()))
+}
+
+fn lua_callable(node: Node<'_>) -> Option<Node<'_>> {
+    if node.kind() == "function_declaration" {
+        return Some(node);
+    }
+    if let Some(value) = node.child_by_field_name("value") {
+        return Some(value);
+    }
+    let assignment = if node.kind() == "variable_declaration" {
+        node.named_child(0)?
+    } else {
+        node
+    };
+    let mut cursor = assignment.walk();
+    assignment
+        .named_children(&mut cursor)
+        .find(|n| n.kind() == "expression_list")?
+        .named_child(0)
+}
+
+/// Only single-name assignments have an unambiguous edit range in this model.
+fn lua_symbol_supported(node: Node<'_>, kind: SymbolKind) -> bool {
+    if node.kind() == "field" && node.child(0).is_some_and(|n| n.kind() == "[") {
+        return false;
+    }
+    if kind != SymbolKind::Variable {
+        return true;
+    }
+    let Some(assignment) = node.named_child(0) else {
+        return false;
+    };
+    let Some(variables) = assignment.named_child(0) else {
+        return false;
+    };
+    let mut cursor = variables.walk();
+    if variables
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() == "identifier")
+        .count()
+        != 1
+    {
+        return false;
+    }
+    let mut parent = node.parent();
+    while let Some(outer) = parent {
+        if outer.kind() == "block" {
+            return false;
+        }
+        parent = outer.parent();
+    }
+    true
+}
+
+/// Use grammar comment ranges, so long strings and mismatched `]=]` delimiters
+/// cannot be mistaken for documentation attached to the next definition.
+fn lua_attached_start(source: &str, mut start: usize) -> usize {
+    let mut parser = Parser::new();
+    if parser.set_language(&Lang::Lua.grammar()).is_err() {
+        return start;
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return start;
+    };
+    let mut comments = Vec::new();
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        if node.kind() == "comment" {
+            comments.push((node.start_byte(), node.end_byte()));
+        }
+        if cursor.goto_first_child() || cursor.goto_next_sibling() {
+            continue;
+        }
+        loop {
+            if !cursor.goto_parent() {
+                for (open, close) in comments.into_iter().rev() {
+                    if close <= start
+                        && source[close..start].trim().is_empty()
+                        && source[close..start].bytes().filter(|&b| b == b'\n').count() <= 1
+                    {
+                        let line = line_start(source, open);
+                        if source[line..open].trim().is_empty() {
+                            start = line;
+                        }
+                    }
+                }
+                return start;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
 }
 
 /// The scope written before the name of a Ruby `class Admin::User`, here
@@ -1000,6 +1156,26 @@ fn own_declarator<'t>(node: Node<'t>, name: Node<'t>) -> Node<'t> {
 
 /// Locate the block that holds a definition's implementation.
 fn find_body(node: Node<'_>) -> Option<Node<'_>> {
+    if matches!(
+        node.kind(),
+        "assignment_statement" | "variable_declaration" | "field"
+    ) {
+        let value = node.child_by_field_name("value").or_else(|| {
+            let assignment = if node.kind() == "variable_declaration" {
+                node.named_child(0)?
+            } else {
+                node
+            };
+            let mut cursor = assignment.walk();
+            assignment
+                .named_children(&mut cursor)
+                .find(|n| n.kind() == "expression_list")?
+                .named_child(0)
+        });
+        if let Some(value) = value.filter(|v| v.kind() == "function_definition") {
+            return value.child_by_field_name("body");
+        }
+    }
     if let Some(body) = node.child_by_field_name("body") {
         return Some(body);
     }
@@ -1111,7 +1287,13 @@ pub fn symbol_start(parsed: &ParsedFile, source: &str, sym: &Symbol) -> usize {
                 && s.end_byte >= sym.end_byte
                 && (s.start_byte, s.end_byte) != (sym.start_byte, sym.end_byte)
             {
-                Some(body_floor(source, s))
+                let floor = body_floor(source, s);
+                Some(if parsed.lang == Lang::Lua {
+                    lua_attached_start(source, floor)
+                        .max(next_line(source, s.start_byte).min(floor))
+                } else {
+                    floor
+                })
             } else {
                 None
             }
@@ -1200,6 +1382,9 @@ fn declaration_start(node: Node<'_>) -> usize {
 /// ends with: `*x = 1;`, `[a, b] = [b, a];`, or a call ending in `)` below a
 /// decorated definition.
 fn attached_start(lang: Lang, source: &str, mut start: usize) -> usize {
+    if lang == Lang::Lua {
+        return lua_attached_start(source, start);
+    }
     /// How far up a multi-line attribute's opening line is looked for.
     const MAX_ATTRIBUTE_LINES: usize = 30;
     let hash_comments = matches!(lang, Lang::Python | Lang::GdScript | Lang::Ruby);
@@ -2316,5 +2501,75 @@ macro_rules! m { () => {} }
     fn brackets_ignores_double_slash_comments() {
         assert!(brackets(Lang::Rust, "#[inline] // (open").1);
         assert!(brackets(Lang::Rust, "#[inline] // )close").1);
+    }
+}
+
+#[cfg(test)]
+mod lua_tests {
+    use super::*;
+
+    #[test]
+    fn lua_symbols_ranges_and_references() {
+        let source = "--[=[ module docs\nmore docs\n]=]\nlocal M = { run = function(x) return x end }\nlocal function helper(x)\n  local function inner() return x end\n  return inner()\nend\nfunction M:go(x) return helper(x) end\nM.stop = function() return helper(0) end\n-- helper ignored\nlocal text = [==[helper]==]\nhelper(1)\n";
+        let parsed = parse_source(Lang::Lua, source).unwrap();
+        assert!(!parsed.has_errors);
+        let names: Vec<_> = parsed
+            .symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.parent.as_deref()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("M", None),
+                ("run", Some("M")),
+                ("helper", None),
+                ("inner", Some("helper")),
+                ("go", Some("M")),
+                ("stop", Some("M")),
+                ("text", None)
+            ]
+        );
+        let m = &parsed.symbols[0];
+        assert_eq!(symbol_start(&parsed, source, m), 0);
+        let helper = &parsed.symbols[2];
+        assert_eq!(helper.signature, "local function helper(x)");
+        assert!(source[helper.start_byte..helper.end_byte].ends_with("end"));
+        let go = &parsed.symbols[4];
+        assert_eq!(go.kind, SymbolKind::Method);
+        assert_eq!(go.signature, "function M:go(x)");
+        let refs = identifier_occurrences(&parsed, source, "helper");
+        assert_eq!(refs.len(), 4);
+        assert_eq!(Lang::Lua.index(), 12);
+        assert_eq!(Lang::from_path(Path::new("x.LUA")), Some(Lang::Lua));
+        assert_eq!(Lang::from_path(Path::new("x.luau")), None);
+    }
+
+    #[test]
+    fn lua_broken_source_and_comment_boundaries() {
+        let broken =
+            parse_source(Lang::Lua, "local function good() end\nfunction broken(\n").unwrap();
+        assert!(broken.has_errors);
+        assert!(broken.symbols.iter().any(|s| s.name == "good"));
+        for prefix in [
+            "local s = [=[\n-- not docs\n]=]\n",
+            "print(1) -- trailing\n",
+        ] {
+            let source = format!("{prefix}function next() end\n");
+            let parsed = parse_source(Lang::Lua, &source).unwrap();
+            let sym = parsed.symbols.iter().find(|s| s.name == "next").unwrap();
+            assert_eq!(symbol_start(&parsed, &source, sym), prefix.len());
+        }
+        let source = "local a, b = 1, 2\nlocal f = function() end\nlocal VALUE <const> = 42\n";
+        let parsed = parse_source(Lang::Lua, source).unwrap();
+        assert_eq!(
+            parsed
+                .symbols
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            ["f", "VALUE"]
+        );
+        assert_eq!(parsed.symbols[0].kind, SymbolKind::Function);
     }
 }

@@ -605,6 +605,7 @@ fn is_private(lang: Lang, sym: &Symbol, enclosing: Option<&Symbol>) -> bool {
                 && !sig.starts_with("pub(self)");
             sym.kind != Macro && !in_trait && !public
         }
+        Lang::Lua => sym.signature.starts_with("local "),
         Lang::Go => sym.name.starts_with(|c: char| c.is_lowercase() || c == '_'),
         Lang::Python | Lang::GdScript => {
             sym.name.starts_with('_') && !(sym.name.starts_with("__") && sym.name.ends_with("__"))
@@ -928,5 +929,33 @@ mod tests {
         assert_eq!(names.len(), 3);
         assert_eq!(names.name(2), Some("loader"));
         assert_eq!(names.name(3), None);
+    }
+}
+
+#[cfg(test)]
+mod lua_tests {
+    use super::*;
+    use crate::ast::parser::parse_source;
+
+    #[test]
+    fn lua_local_visibility_and_members() {
+        let source = "local M = {}\nlocal function helper() end\nfunction exposed()\n local function inner() end\nend\nfunction M:run() end\nlocal VALUE <const> = 42\n";
+        let parsed = parse_source(Lang::Lua, source).unwrap();
+        let names = SymbolNames::new(&parsed, source);
+        let reaches: Vec<_> = (0..names.len())
+            .map(|i| (names.name(i).unwrap(), names.reach(i)))
+            .collect();
+        assert_eq!(
+            reaches,
+            [
+                ("M", Reach::Private),
+                ("helper", Reach::Private),
+                ("exposed", Reach::Public),
+                ("inner", Reach::Local),
+                ("run", Reach::Public),
+                ("VALUE", Reach::Private)
+            ]
+        );
+        assert_eq!(parsed.symbols.last().unwrap().kind, SymbolKind::Constant);
     }
 }
