@@ -32,14 +32,14 @@ done < <(jq -j '[.tool_name, .cwd] + (.tool_input | [.command, .workdir, .file_p
 
 # Same list as Lang::from_path, which ignores case: rs becomes [rR][sS]. Not
 # nocasematch, which would also make GREP count as grep.
-EXTS='rs|py|pyi|js|jsx|mjs|cjs|ts|mts|cts|tsx|go|c|h|cc|cpp|cxx|c\+\+|hh|hpp|hxx|h\+\+|inl|ipp|tcc|tpp|java|cs|gd|rb|rbw|rake|gemspec|ru|jbuilder|thor|lua|php|kt|kts|swift'
+EXTS='rs|py|pyi|js|jsx|mjs|cjs|ts|mts|cts|tsx|go|c|h|cc|cpp|cxx|c\+\+|hh|hpp|hxx|h\+\+|inl|ipp|tcc|tpp|java|cs|gd|rb|rbw|rake|gemspec|ru|jbuilder|thor|lua|php|kt|kts|swift|dart'
 for pair in aA bB cC dD eE fF gG hH iI jJ kK lL mM nN oO pP rR sS tT uU vV wW xX yY; do
   EXTS=${EXTS//${pair:0:1}/[$pair]}
 done
 CODE_EXT="\\.($EXTS)\$"
 # A glob or extension list naming a source extension: *.rs, *.{ts,tsx}, rs,py
 CODE_GLOB="(^|[.,{])($EXTS)([,}]|\$)"
-CODE_TYPES='^(rust|py|python|js|jsx|ts|tsx|typescript|go|c|cpp|java|cs|csharp|gdscript|ruby|lua|php|kotlin|swift)$'
+CODE_TYPES='^(rust|py|python|js|jsx|ts|tsx|typescript|go|c|cpp|java|cs|csharp|gdscript|ruby|lua|php|kotlin|swift|dart)$'
 
 # Quick checks that spare most commands the word-by-word parse.
 BOUND='[^[:alnum:]_.-]'
