@@ -12,7 +12,9 @@ Each entry ends with the commits that made it.
 - Hỗ trợ PHP (`.php`) cho symbols, namespaces, references, pruning và chỉnh sửa
   trong file xen HTML; đồng bộ guard shell/native (`864663f`, `a905a16`, `a25b292`).
 - Hỗ trợ Kotlin (`.kt`, `.kts`) cho symbols, references, đọc rút gọn và chỉnh sửa
-  an toàn; đồng bộ guard shell/native (`0fcb1b2`, `870109c`).
+  an toàn; đồng bộ guard shell/native (`0fcb1b2`, `870109c`, `9b02530`).
+- Hỗ trợ Swift (`.swift`) cho symbols, references, pruning, codebase map và chỉnh
+  sửa an toàn; đồng bộ guard shell/native (`7a0bbed`, `dc05d8c`, `967e25f`).
 
 ## 0.8.3 (2026-12-05)
 
