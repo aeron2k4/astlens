@@ -211,6 +211,7 @@ fn placeholder(lang: Lang, body: &str, after: &str) -> String {
         Lang::Lua => format!("--[[ {lines} lines elided ]]"),
         Lang::Python => format!("...  # {lines} lines elided"),
         Lang::GdScript => format!("pass  # {lines} lines elided"),
+        Lang::Php => format!("{{ /* {lines} lines elided */ }}"),
         // A comment would also hide the `end` of `def f; x; end` and of
         // `a\n  b; end`: it is written only when the line ends with the body.
         Lang::Ruby
@@ -557,6 +558,41 @@ function outer() {
         assert_eq!(r.strategy, Strategy::Full);
         assert_eq!(r.text, src);
         assert_eq!(r.estimated_tokens, estimate_tokens(src));
+    }
+}
+
+#[cfg(test)]
+mod php_tests {
+    use super::*;
+    use crate::ast::parser::Lang;
+
+    #[test]
+    fn php_elided_bodies_preserve_mixed_html_and_parse() {
+        let source = format!(
+            "<h1>Trang</h1><?php function answer() {{ {} }} ?><footer>Cuối</footer>",
+            "echo 1;\n".repeat(80)
+        );
+        let parsed = crate::ast::parser::parse_source(Lang::Php, &source).unwrap();
+        assert!(!parsed.has_errors);
+        let result = prune(
+            Lang::Php,
+            &source,
+            &parsed.symbols,
+            &PruneOptions {
+                max_tokens: 80,
+                keep: Vec::new(),
+            },
+        );
+        assert_eq!(result.strategy, Strategy::ElidedBodies);
+        assert!(result.text.contains("<h1>Trang</h1>"));
+        assert!(result.text.contains("<footer>Cuối</footer>"));
+        assert!(
+            !crate::ast::parser::parse_source(Lang::Php, &result.text)
+                .unwrap()
+                .has_errors,
+            "{}",
+            result.text
+        );
     }
 }
 

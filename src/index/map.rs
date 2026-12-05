@@ -721,6 +721,7 @@ fn family(lang: Option<Lang>) -> u32 {
         Some(Lang::Ruby) => 9,
         None => 10,
         Some(Lang::Lua) => 11,
+        Some(Lang::Php) => 12,
     }
 }
 
@@ -957,7 +958,7 @@ impl Scope {
                 | Lang::TypeScript
                 | Lang::Tsx,
             ) => Scope::File,
-            Some(Lang::Lua) => Scope::File,
+            Some(Lang::Lua) | Some(Lang::Php) => Scope::File,
             Some(Lang::Ruby) | None => Scope::Public,
         }
     }

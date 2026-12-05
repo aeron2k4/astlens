@@ -628,6 +628,13 @@ fn is_private(lang: Lang, sym: &Symbol, enclosing: Option<&Symbol>) -> bool {
         }
         // A Ruby method is made private by a `private` call before it or
         // around it, which its signature does not show: `ruby_private`.
+        Lang::Php => {
+            matches!(sym.kind, Function | Variable | Constant | Method)
+                && sym
+                    .signature
+                    .split(|c: char| !is_ident_char(c))
+                    .any(|w| w == "private" || w == "protected")
+        }
         Lang::JavaScript | Lang::TypeScript | Lang::Tsx | Lang::Ruby => false,
     }
 }
@@ -957,5 +964,38 @@ mod lua_tests {
             ]
         );
         assert_eq!(parsed.symbols.last().unwrap().kind, SymbolKind::Constant);
+    }
+}
+
+#[cfg(test)]
+mod php_tests {
+    use super::*;
+    use crate::ast::parser::{Lang, parse_source};
+
+    #[test]
+    fn php_private_and_protected_members_have_private_reach() {
+        let parsed = parse_source(Lang::Php, "<?php class Vault { private function seal() {} protected $key; public function open() {} }").unwrap();
+        let names = SymbolNames::of(&parsed.symbols, Some(Lang::Php), "<?php");
+        let reach: Vec<_> = parsed
+            .symbols
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.name.as_str(), names.reach(i)))
+            .collect();
+        assert!(
+            reach
+                .iter()
+                .any(|(name, r)| *name == "seal" && *r == Reach::Private)
+        );
+        assert!(
+            reach
+                .iter()
+                .any(|(name, r)| *name == "key" && *r == Reach::Private)
+        );
+        assert!(
+            reach
+                .iter()
+                .any(|(name, r)| *name == "open" && *r == Reach::Public)
+        );
     }
 }

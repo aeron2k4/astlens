@@ -154,8 +154,8 @@ fn is_member_access(lang: Lang, before: &[u8]) -> bool {
         [.., b'.', b'.'] => false,
         [.., b'.'] => true,
         [.., b':'] if lang == Lang::Lua => true,
-        [.., b'-', b'>'] => matches!(lang, Lang::C | Lang::Cpp),
-        [rest @ .., b':', b':'] if matches!(lang, Lang::Rust | Lang::Cpp) => {
+        [.., b'-', b'>'] => matches!(lang, Lang::C | Lang::Cpp | Lang::Php),
+        [rest @ .., b':', b':'] if matches!(lang, Lang::Rust | Lang::Cpp | Lang::Php) => {
             let rest = rest.trim_ascii_end();
             let ident_start = rest
                 .iter()
@@ -165,7 +165,7 @@ fn is_member_access(lang: Lang, before: &[u8]) -> bool {
             rest.ends_with(b">")
                 || match lang {
                     Lang::Rust => segment.first().is_some_and(u8::is_ascii_uppercase),
-                    Lang::Cpp => !segment.is_empty(),
+                    Lang::Cpp | Lang::Php => !segment.is_empty(),
                     _ => false,
                 }
         }
@@ -786,6 +786,22 @@ mod tests {
         assert_eq!(hash(""), 0x811c_9dc5);
         assert_eq!(hash("a"), 0xe40c_292c);
         assert_eq!(hash("foobar"), 0xbf9c_f968);
+    }
+}
+
+#[cfg(test)]
+mod php_tests {
+    use super::*;
+    use crate::ast::parser::{Lang, parse_source};
+
+    #[test]
+    fn php_member_calls_and_variables_are_mentions() {
+        let source = "<?php $obj->run(); Foo::make(); $value;";
+        let parsed = parse_source(Lang::Php, source).unwrap();
+        let mentions = Mentions::of(&parsed, source);
+        assert!(mentions.contains(member_hash(hash("run"))));
+        assert!(mentions.contains(member_hash(hash("make"))));
+        assert!(mentions.contains(hash("value")));
     }
 }
 

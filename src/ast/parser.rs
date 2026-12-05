@@ -46,10 +46,11 @@ pub enum Lang {
     GdScript,
     Ruby,
     Lua,
+    Php,
 }
 
 impl Lang {
-    pub const ALL: [Lang; 13] = [
+    pub const ALL: [Lang; 14] = [
         Lang::Rust,
         Lang::Python,
         Lang::JavaScript,
@@ -63,6 +64,7 @@ impl Lang {
         Lang::GdScript,
         Lang::Ruby,
         Lang::Lua,
+        Lang::Php,
     ];
 
     pub fn from_path(path: &Path) -> Option<Lang> {
@@ -82,6 +84,7 @@ impl Lang {
             "cs" => Lang::CSharp,
             "gd" => Lang::GdScript,
             "lua" => Lang::Lua,
+            "php" => Lang::Php,
             "rb" | "rbw" | "rake" | "gemspec" | "ru" | "jbuilder" | "thor" => Lang::Ruby,
             _ => return None,
         })
@@ -104,6 +107,7 @@ impl Lang {
             Lang::GdScript => 10,
             Lang::Ruby => 11,
             Lang::Lua => 12,
+            Lang::Php => 13,
         }
     }
 
@@ -127,6 +131,7 @@ impl Lang {
             Lang::GdScript => "gdscript",
             Lang::Ruby => "ruby",
             Lang::Lua => "lua",
+            Lang::Php => "php",
         }
     }
 
@@ -145,6 +150,7 @@ impl Lang {
             Lang::GdScript => tree_sitter_gdscript::LANGUAGE.into(),
             Lang::Ruby => tree_sitter_ruby::LANGUAGE.into(),
             Lang::Lua => tree_sitter_lua::LANGUAGE.into(),
+            Lang::Php => tree_sitter_php::LANGUAGE_PHP.into(),
         }
     }
 
@@ -162,6 +168,7 @@ impl Lang {
             Lang::GdScript => GDSCRIPT_QUERY.to_string(),
             Lang::Ruby => RUBY_QUERY.to_string(),
             Lang::Lua => LUA_QUERY.to_string(),
+            Lang::Php => PHP_QUERY.to_string(),
         }
     }
 
@@ -194,6 +201,17 @@ const GDSCRIPT_QUERY: &str = r#"
 (source (export_variable_statement name: (_) @name) @variable)
 (source (onready_variable_statement name: (_) @name) @variable)
 (class_body (variable_statement name: (_) @name) @variable)
+"#;
+
+const PHP_QUERY: &str = r#"
+(namespace_definition name: (namespace_name) @name) @namespace
+(function_definition name: (name) @name) @function
+(class_declaration name: (name) @name) @class
+(interface_declaration name: (name) @name) @interface
+(trait_declaration name: (name) @name) @trait
+(method_declaration name: (name) @name) @method
+(property_declaration (property_element name: (variable_name) @name)) @variable
+(const_declaration (const_element (name) @name)) @constant
 "#;
 
 const LUA_QUERY: &str = r#"
@@ -489,6 +507,7 @@ impl SymbolKind {
             "trait" => SymbolKind::Trait,
             "impl" => SymbolKind::Impl,
             "module" => SymbolKind::Module,
+            "namespace" => SymbolKind::Module,
             "constant" => SymbolKind::Constant,
             "type" => SymbolKind::Type,
             "macro" => SymbolKind::Macro,
@@ -843,7 +862,13 @@ fn extract_symbols(
                 kind = SymbolKind::Constant;
             }
         }
-        let name = node_text(name_node, source).to_string();
+        let name = if lang == Lang::Php && name_node.kind() == "variable_name" {
+            node_text(name_node, source)
+                .trim_start_matches('$')
+                .to_string()
+        } else {
+            node_text(name_node, source).to_string()
+        };
         // `void (*cb)(int);` in a class is a field holding a pointer, which
         // the member patterns take for a function named `(*cb)`.
         if name.is_empty()
@@ -851,13 +876,17 @@ fn extract_symbols(
             || name_node.kind() == "parenthesized_declarator"
             || is_local_declaration(lang, node)
             || is_ruby_inner_constant(lang, node)
+            || (lang == Lang::Php
+                && name_node.kind() == "variable_name"
+                && !matches!(node.kind(), "property_declaration" | "property_element"))
         {
             continue;
         }
-        let node = if lang == Lang::Lua
-            && node
-                .parent()
-                .is_some_and(|p| p.kind() == "variable_declaration")
+        let node = if (lang == Lang::Php && node.kind() == "property_element")
+            || (lang == Lang::Lua
+                && node
+                    .parent()
+                    .is_some_and(|p| p.kind() == "variable_declaration"))
         {
             node.parent().unwrap_or(node)
         } else {
@@ -876,7 +905,13 @@ fn extract_symbols(
                 kind,
                 // Only the scope of `class A::B` for now; nesting below
                 // puts the enclosing symbol in front of it.
-                parent: scope.or_else(|| ruby_scope(lang, name_node, source)),
+                parent: scope
+                    .or_else(|| ruby_scope(lang, name_node, source))
+                    .or_else(|| {
+                        (lang == Lang::Php && kind != SymbolKind::Module)
+                            .then(|| php_scope(node, source))
+                            .flatten()
+                    }),
                 signature: if lang == Lang::Lua && kind.is_callable() {
                     lua_callable(node)
                         .and_then(|n| n.child_by_field_name("parameters"))
@@ -937,6 +972,38 @@ fn extract_symbols(
         symbols.push(sym);
     }
     Ok((symbols, timed_out.get()))
+}
+
+fn php_scope(node: Node<'_>, source: &str) -> Option<String> {
+    let mut ancestor = node.parent();
+    while let Some(outer) = ancestor {
+        if outer.kind() == "namespace_definition" {
+            return None;
+        }
+        if matches!(
+            outer.kind(),
+            "class_declaration"
+                | "interface_declaration"
+                | "trait_declaration"
+                | "function_definition"
+                | "method_declaration"
+        ) {
+            return None;
+        }
+        if outer.kind() == "program" {
+            let mut cursor = outer.walk();
+            let namespace = outer
+                .named_children(&mut cursor)
+                .take_while(|n| n.start_byte() < node.start_byte())
+                .filter(|n| n.kind() == "namespace_definition")
+                .last()?;
+            return namespace
+                .child_by_field_name("name")
+                .map(|n| node_text(n, source).replace('\\', "::"));
+        }
+        ancestor = outer.parent();
+    }
+    None
 }
 
 fn lua_callable(node: Node<'_>) -> Option<Node<'_>> {
@@ -2571,5 +2638,48 @@ mod lua_tests {
             ["f", "VALUE"]
         );
         assert_eq!(parsed.symbols[0].kind, SymbolKind::Function);
+    }
+}
+
+#[cfg(test)]
+mod php_tests {
+    use super::*;
+
+    #[test]
+    fn php_symbols_namespaces_and_members() {
+        let src = "<?php namespace Acme\\Shop; function make() {} #[Example] class Cart { public const LIMIT = 3; public $items; private $secret; protected function add() {} public function list() {} } interface Store {} trait Logs {} ?>";
+        let parsed = parse_source(Lang::Php, src).unwrap();
+        assert!(!parsed.has_errors);
+        let values: Vec<_> = parsed
+            .symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind, s.parent.as_deref()))
+            .collect();
+        assert!(values.contains(&("Acme\\Shop", SymbolKind::Module, None)));
+        assert!(values.contains(&("make", SymbolKind::Function, Some("Acme::Shop"))));
+        assert!(values.contains(&("Cart", SymbolKind::Class, Some("Acme::Shop"))));
+        assert!(values.contains(&("LIMIT", SymbolKind::Constant, Some("Acme::Shop::Cart"))));
+        assert!(values.contains(&("items", SymbolKind::Variable, Some("Acme::Shop::Cart"))));
+        assert!(values.contains(&("add", SymbolKind::Method, Some("Acme::Shop::Cart"))));
+        assert!(values.contains(&("Store", SymbolKind::Interface, Some("Acme::Shop"))));
+        assert!(values.contains(&("Logs", SymbolKind::Trait, Some("Acme::Shop"))));
+    }
+
+    #[test]
+    fn php_broken_and_mixed_html_source_survive() {
+        let src = "<h1>before</h1><?php function good() {} function broken( { ?>tail";
+        let parsed = parse_source(Lang::Php, src).unwrap();
+        assert!(parsed.has_errors);
+        assert!(parsed.symbols.iter().any(|s| s.name == "good"));
+    }
+
+    #[test]
+    fn php_identifiers_skip_comments_and_strings() {
+        let src = "<?php $obj->run(); // run\n echo 'run'; $obj->field; Foo::make();";
+        let parsed = parse_source(Lang::Php, src).unwrap();
+        let refs = identifier_occurrences(&parsed, src, "run");
+        assert_eq!(refs.len(), 1);
+        assert!(identifier_occurrences(&parsed, src, "field").len() == 1);
+        assert!(identifier_occurrences(&parsed, src, "make").len() == 1);
     }
 }
