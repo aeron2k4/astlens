@@ -18,6 +18,17 @@ Each entry ends with the commits that made it.
 - Hỗ trợ Dart (`.dart`) cho symbols, references, pruning, codebase map và chỉnh
   sửa an toàn; đồng bộ guard shell/native (`d003736`, `fc48f7c`, `3c92962`).
 
+### Fixed
+
+- Tách phạm vi property và constant khai báo chung của PHP/Swift để chỉnh sửa
+  symbol không làm mất khai báo bên cạnh; chuẩn hóa namespace PHP, bổ sung
+  Swift `init`/`deinit`/`subscript`, ownership của Kotlin companion object và
+  references cho identifier có backtick (`ccf75c3`).
+- Chỉ nhận modifier `private` ở đầu khai báo PHP, giữ khả năng tìm protected
+  member qua file và không xem namespace function là type member; nối graph
+  Kotlin–Java và chia sẻ private symbol giữa các Dart part đã xác thực quan hệ
+  hai chiều với library (`aad5e74`).
+
 ## 0.8.3 (2026-12-05)
 
 ### Fixed
