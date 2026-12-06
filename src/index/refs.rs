@@ -68,6 +68,15 @@ fn owner_of(source: &str, start: usize) -> Owner<'_> {
         return Owner::Unknown;
     };
     let rest = rest.trim_end_matches([' ', '\t']);
+    if let Some(rest) = rest.strip_suffix('`')
+        && let Some((_, ident)) = rest.rsplit_once('`')
+    {
+        return if is_path {
+            Owner::Path(ident)
+        } else {
+            Owner::Member(ident)
+        };
+    }
     let ident_start = rest
         .char_indices()
         .rev()
@@ -285,10 +294,13 @@ pub fn find_references(
                     Some(s) if def_kind.is_some() && same(&s.name) => s.parent.clone(),
                     other => other.map(|s| s.qualified_name()),
                 };
-                let found = owner_of(&file.source, o.start_byte);
+                let escaped = matches!(file.parsed.lang, Lang::Kotlin | Lang::Swift)
+                    && file.source[..o.start_byte].ends_with('`');
+                let access_start = o.start_byte - usize::from(escaped);
+                let found = owner_of(&file.source, access_start);
                 // Ruby calls a method on `self` by its bare name, and has no
                 // fields: `x.name` is always a call, parentheses or not.
-                let bare = found == Owner::Unknown && !after_access(&file.source, o.start_byte);
+                let bare = found == Owner::Unknown && !after_access(&file.source, access_start);
                 // A bare Ruby name may be a local or parameter, which no
                 // syntax tells from a call but its own binding does.
                 let local = ruby
@@ -315,8 +327,10 @@ pub fn find_references(
                     }
                     Some(owner) => classify(found, owner, enclosing.as_deref()),
                 };
-                let call = is_call(&file.source, o.start_byte + word.len())
-                    || (ruby && ruby_access_call(&file.source, o.start_byte, word));
+                let call = is_call(
+                    &file.source,
+                    o.start_byte + word.len() + usize::from(escaped),
+                ) || (ruby && ruby_access_call(&file.source, o.start_byte, word));
                 if ownership == Ownership::Foreign {
                     return None;
                 }
@@ -331,7 +345,7 @@ pub fn find_references(
                     },
                     ownership,
                     call,
-                    member: after_access(&file.source, o.start_byte),
+                    member: after_access(&file.source, access_start),
                     def_kind,
                 })
             })
@@ -672,6 +686,75 @@ mod tests {
         // A constant path is not a call.
         let got = lines("Shop::Total");
         assert!(got.contains(&("co.rb".into(), 9)), "{got:?}");
+    }
+
+    #[test]
+    fn escaped_identifiers_match_names_and_filter_foreign_owners() {
+        for (extension, source, query, expected_name) in [
+            (
+                "kt",
+                "class Handler {\n    fun `when`() {}\n}\nclass Other {\n    fun `when`() { this.`when`() }\n}\nfun caller() {\n    Handler.`when`()\n    obj.`when`()\n    `when`()\n}\n",
+                "Handler::when",
+                "when",
+            ),
+            (
+                "swift",
+                "class Handler {\n    func `repeat`() {}\n}\nclass Other {\n    func `repeat`() { self.`repeat`() }\n}\nfunc caller() {\n    Handler.`repeat`()\n    obj.`repeat`()\n    `repeat`()\n}\n",
+                "Handler::repeat",
+                "repeat",
+            ),
+            (
+                "kt",
+                "class Handler {\n    fun `has space`() {}\n}\nclass Other {\n    fun `has space`() { this.`has space`() }\n}\nfun caller() {\n    Handler.`has space`()\n    obj.`has space`()\n    `has space`()\n}\n",
+                "Handler::has space",
+                "has space",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(format!("app.{extension}")), source).unwrap();
+            let cache = ParseCache::default();
+            let parsed = parser::parse_source(
+                Lang::from_path(Path::new(&format!("app.{extension}"))).unwrap(),
+                source,
+            )
+            .unwrap();
+            assert!(!parsed.has_errors, "{extension}");
+            let hits = find_references(
+                dir.path(),
+                dir.path(),
+                &cache,
+                query,
+                &RefOptions::default(),
+            );
+            assert_eq!(hits.total, 3, "{extension}: {query}: {:?}", hits.hits);
+            assert_eq!(hits.iter().map(|h| h.line).collect::<Vec<_>>(), [8, 9, 10]);
+            for hit in hits.iter() {
+                let line = source.lines().nth(hit.line - 1).unwrap();
+                assert!(line[hit.column..].starts_with(expected_name));
+                assert!(!line[..hit.column].ends_with("Other.`"));
+            }
+            let with_definitions = find_references(
+                dir.path(),
+                dir.path(),
+                &cache,
+                query,
+                &RefOptions {
+                    include_definitions: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(with_definitions.total, 4, "{extension}: {query}");
+            if expected_name.contains(' ') {
+                let prefixes = find_references(
+                    dir.path(),
+                    dir.path(),
+                    &cache,
+                    "has",
+                    &RefOptions::default(),
+                );
+                assert_eq!(prefixes.total, 0);
+            }
+        }
     }
 
     #[test]

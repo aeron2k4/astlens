@@ -690,6 +690,18 @@ mod swift_tests {
                 "struct Counter {{ var count: Int {{ return 1 }}; func answer() -> Int {{ {} return count\n}} }}",
                 "print(1)\n".repeat(100)
             ),
+            format!(
+                "class Counter {{ init() {{ {} }} }}",
+                "print(1)\n".repeat(100)
+            ),
+            format!(
+                "class Counter {{ deinit {{ {} }} }}",
+                "print(1)\n".repeat(100)
+            ),
+            format!(
+                "struct Counter {{ subscript(i: Int) -> Int {{ {} return i\n}} }}",
+                "print(1)\n".repeat(100)
+            ),
         ] {
             let parsed = crate::ast::parser::parse_source(Lang::Swift, &source).unwrap();
             assert!(!parsed.has_errors);

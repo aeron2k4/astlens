@@ -254,6 +254,9 @@ const SWIFT_QUERY: &str = r#"
 (protocol_declaration name: (type_identifier) @name) @interface
 (function_declaration name: (simple_identifier) @name) @function
 (protocol_function_declaration name: (simple_identifier) @name) @function
+(init_declaration "init" @name) @function
+(deinit_declaration "deinit" @name) @function
+(subscript_declaration "subscript" @name) @function
 (property_declaration name: (pattern bound_identifier: (simple_identifier) @name)) @variable
 (typealias_declaration name: (type_identifier) @name) @type
 "#;
@@ -261,6 +264,7 @@ const SWIFT_QUERY: &str = r#"
 const KOTLIN_QUERY: &str = r#"
 (class_declaration name: (identifier) @name) @class
 (object_declaration name: (identifier) @name) @class
+(companion_object) @class
 (function_declaration name: (identifier) @name) @function
 (property_declaration (variable_declaration (identifier) @name)) @variable
 (type_alias (identifier) @name) @type
@@ -768,7 +772,7 @@ pub fn parse_source(lang: Lang, source: &str) -> Result<ParsedFile, ParseError> 
         symbols,
         has_errors: root.has_error(),
         incomplete,
-        idents: collect_idents(lang, root),
+        idents: collect_idents(lang, root, source),
     })
 }
 
@@ -777,7 +781,7 @@ pub fn parse_source(lang: Lang, source: &str) -> Result<ParsedFile, ParseError> 
 /// a definition declares, and Ruby's `constant` for a class, module or
 /// constant name), in source order. Comments and string literals are not
 /// identifiers, so they never appear here.
-fn collect_idents(lang: Lang, root: Node<'_>) -> Vec<u32> {
+fn collect_idents(lang: Lang, root: Node<'_>, source: &str) -> Vec<u32> {
     let mut out = Vec::new();
     let mut cursor = root.walk();
     'walk: loop {
@@ -786,7 +790,13 @@ fn collect_idents(lang: Lang, root: Node<'_>) -> Vec<u32> {
             && (node.kind().ends_with("identifier")
                 || node.kind() == "name"
                 || (lang == Lang::Ruby && node.kind() == "constant"))
-            && let Ok(start) = u32::try_from(node.start_byte())
+            && let Ok(start) = u32::try_from(
+                node.start_byte()
+                    + usize::from(
+                        matches!(lang, Lang::Kotlin | Lang::Swift)
+                            && node_text(node, source).starts_with('`'),
+                    ),
+            )
         {
             out.push(start);
         }
@@ -833,9 +843,14 @@ pub fn identifier_occurrences(parsed: &ParsedFile, source: &str, name: &str) -> 
         let Some(rest) = source.get(start..) else {
             continue;
         };
-        let whole_token = rest
-            .strip_prefix(name)
-            .is_some_and(|after| !after.starts_with(is_ident_char));
+        let escaped = matches!(parsed.lang, Lang::Kotlin | Lang::Swift)
+            && source.as_bytes().get(start.wrapping_sub(1)) == Some(&b'`');
+        let whole_token = if escaped {
+            rest.split_once('`').is_some_and(|(token, _)| token == name)
+        } else {
+            rest.strip_prefix(name)
+                .is_some_and(|after| !after.starts_with(is_ident_char))
+        };
         if !whole_token {
             continue;
         }
@@ -896,7 +911,14 @@ fn extract_symbols(
                 def = Some((cap.node, kind));
             }
         }
-        let (Some((node, mut kind)), Some(name_node)) = (def, name_node) else {
+        let Some((node, mut kind)) = def else {
+            continue;
+        };
+        let name_node = name_node.or_else(|| {
+            (lang == Lang::Kotlin && node.kind() == "companion_object")
+                .then(|| node.child_by_field_name("name").unwrap_or(node))
+        });
+        let Some(name_node) = name_node else {
             continue;
         };
         if lang == Lang::Kotlin && kind == SymbolKind::Class {
@@ -957,7 +979,17 @@ fn extract_symbols(
         } else {
             name_node
         };
-        let name = if lang == Lang::Php && name_node.kind() == "variable_name" {
+        let name = if lang == Lang::Kotlin && name_node.kind() == "companion_object" {
+            "Companion".to_string()
+        } else if matches!(lang, Lang::Kotlin | Lang::Swift) {
+            let text = node_text(name_node, source);
+            text.strip_prefix('`')
+                .and_then(|s| s.strip_suffix('`'))
+                .unwrap_or(text)
+                .to_string()
+        } else if lang == Lang::Php && kind == SymbolKind::Module {
+            node_text(name_node, source).replace('\\', "::")
+        } else if lang == Lang::Php && name_node.kind() == "variable_name" {
             node_text(name_node, source)
                 .trim_start_matches('$')
                 .to_string()
@@ -979,11 +1011,29 @@ fn extract_symbols(
         }
         let node = if lang == Lang::Dart && kind == SymbolKind::Variable {
             dart_variable_node(node)
-        } else if (lang == Lang::Php && node.kind() == "property_element")
-            || (lang == Lang::Lua
-                && node
-                    .parent()
-                    .is_some_and(|p| p.kind() == "variable_declaration"))
+        } else if lang == Lang::Php
+            && matches!(node.kind(), "property_declaration" | "const_declaration")
+        {
+            let element_kind = if node.kind() == "property_declaration" {
+                "property_element"
+            } else {
+                "const_element"
+            };
+            let mut cursor = node.walk();
+            if node
+                .named_children(&mut cursor)
+                .filter(|n| n.kind() == element_kind)
+                .count()
+                > 1
+            {
+                name_node.parent().unwrap_or(node)
+            } else {
+                node
+            }
+        } else if lang == Lang::Lua
+            && node
+                .parent()
+                .is_some_and(|p| p.kind() == "variable_declaration")
         {
             node.parent().unwrap_or(node)
         } else {
@@ -1003,6 +1053,7 @@ fn extract_symbols(
             let skipped = text.len() - text.trim_start().len();
             (b.start_byte() + skipped, b.end_byte())
         });
+        let piece = swift_property_piece(lang, node, name_node);
         found.push((
             m.pattern_index,
             Symbol {
@@ -1017,7 +1068,12 @@ fn extract_symbols(
                             .then(|| php_scope(node, source))
                             .flatten()
                     }),
-                signature: if lang == Lang::Lua && kind.is_callable() {
+                signature: if let Some((start, end)) = piece {
+                    source[start..end]
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else if lang == Lang::Lua && kind.is_callable() {
                     lua_callable(node)
                         .and_then(|n| n.child_by_field_name("parameters"))
                         .map(|params| {
@@ -1030,10 +1086,14 @@ fn extract_symbols(
                 } else {
                     signature(node, body, source)
                 },
-                start_line: node.start_position().row + 1,
-                end_line: node.end_position().row + 1,
-                start_byte: declaration_start(node),
-                end_byte: definition_end(node),
+                start_line: piece.map_or(node.start_position().row + 1, |(start, _)| {
+                    line_number(source, start)
+                }),
+                end_line: piece.map_or(node.end_position().row + 1, |(_, end)| {
+                    line_number(source, end)
+                }),
+                start_byte: piece.map_or_else(|| declaration_start(node), |(start, _)| start),
+                end_byte: piece.map_or_else(|| definition_end(node), |(_, end)| end),
                 body,
                 depth: 0,
             },
@@ -1098,6 +1158,27 @@ fn dart_variable_node(node: Node<'_>) -> Node<'_> {
         .parent()
         .filter(|p| p.kind() == "member_declaration")
         .unwrap_or(declaration)
+}
+
+/// A comma-separated Swift property owns its pattern, type and initializer,
+/// but never the shared `var`/`let` prefix or another property's value.
+fn swift_property_piece(lang: Lang, node: Node<'_>, name: Node<'_>) -> Option<(usize, usize)> {
+    if lang != Lang::Swift || node.kind() != "property_declaration" {
+        return None;
+    }
+    let mut cursor = node.walk();
+    if node.children_by_field_name("name", &mut cursor).count() < 2 {
+        return None;
+    }
+    let pattern = name.parent()?;
+    let mut last = pattern;
+    while let Some(next) = last.next_sibling() {
+        if next.kind() == "," {
+            break;
+        }
+        last = next;
+    }
+    Some((pattern.start_byte(), last.end_byte()))
 }
 
 fn php_scope(node: Node<'_>, source: &str) -> Option<String> {
@@ -1369,6 +1450,12 @@ fn find_body(node: Node<'_>) -> Option<Node<'_>> {
             return value.child_by_field_name("body");
         }
     }
+    if node.kind() == "subscript_declaration" {
+        let mut cursor = node.walk();
+        return node
+            .named_children(&mut cursor)
+            .find(|n| n.kind() == "computed_property");
+    }
     if let Some(body) = node.child_by_field_name("computed_value") {
         return Some(body);
     }
@@ -1377,7 +1464,7 @@ fn find_body(node: Node<'_>) -> Option<Node<'_>> {
     }
     if matches!(
         node.kind(),
-        "function_declaration" | "class_declaration" | "object_declaration"
+        "function_declaration" | "class_declaration" | "object_declaration" | "companion_object"
     ) {
         let mut cursor = node.walk();
         if let Some(body) = node
@@ -2796,7 +2883,7 @@ mod php_tests {
             .iter()
             .map(|s| (s.name.as_str(), s.kind, s.parent.as_deref()))
             .collect();
-        assert!(values.contains(&("Acme\\Shop", SymbolKind::Module, None)));
+        assert!(values.contains(&("Acme::Shop", SymbolKind::Module, None)));
         assert!(values.contains(&("make", SymbolKind::Function, Some("Acme::Shop"))));
         assert!(values.contains(&("Cart", SymbolKind::Class, Some("Acme::Shop"))));
         assert!(values.contains(&("LIMIT", SymbolKind::Constant, Some("Acme::Shop::Cart"))));
@@ -3010,5 +3097,171 @@ mod dart_tests {
             source[field.start_byte..field.end_byte].trim(),
             "final int _key = 1;"
         );
+    }
+}
+
+#[cfg(test)]
+mod review_shape_tests {
+    use super::*;
+
+    #[test]
+    fn grouped_properties_and_constants_have_distinct_ranges() {
+        for (lang, source, expected) in [
+            (
+                Lang::Php,
+                "<?php class C { public int $x = 1, $y = 2; const A = 1, B = 2; }",
+                vec![
+                    ("x", "$x = 1"),
+                    ("y", "$y = 2"),
+                    ("A", "A = 1"),
+                    ("B", "B = 2"),
+                ],
+            ),
+            (
+                Lang::Swift,
+                "class C { var x: Int = 1, y = 2\n}",
+                vec![("x", "x: Int = 1"), ("y", "y = 2")],
+            ),
+        ] {
+            let parsed = parse_source(lang, source).unwrap();
+            assert!(!parsed.has_errors);
+            for (name, text) in expected {
+                let sym = parsed.symbols.iter().find(|s| s.name == name).unwrap();
+                assert_eq!(sym.parent.as_deref(), Some("C"));
+                assert_eq!(
+                    &source[symbol_start(&parsed, source, sym)..sym.end_byte],
+                    text
+                );
+                let replaced = format!(
+                    "{}{}{}",
+                    &source[..sym.start_byte],
+                    text.replace('1', "3").replace('2', "4"),
+                    &source[sym.end_byte..]
+                );
+                let updated = parse_source(lang, &replaced).unwrap();
+                assert!(!updated.has_errors, "{replaced}");
+                assert_eq!(names(&updated), names(&parsed));
+            }
+        }
+    }
+
+    fn names(parsed: &ParsedFile) -> Vec<String> {
+        parsed.symbols.iter().map(Symbol::qualified_name).collect()
+    }
+
+    #[test]
+    fn php_namespace_styles_have_identical_ownership() {
+        let semicolon =
+            "<?php namespace Acme\\Shop; class Cart { function add() {} } function make() {}";
+        let bracketed =
+            "<?php namespace Acme\\Shop { class Cart { function add() {} } function make() {} }";
+        let a = parse_source(Lang::Php, semicolon).unwrap();
+        let b = parse_source(Lang::Php, bracketed).unwrap();
+        assert!(!a.has_errors && !b.has_errors);
+        assert_eq!(names(&a), names(&b));
+        assert_eq!(
+            names(&a),
+            [
+                "Acme::Shop",
+                "Acme::Shop::Cart",
+                "Acme::Shop::Cart::add",
+                "Acme::Shop::make"
+            ]
+        );
+    }
+
+    #[test]
+    fn swift_special_members_have_stable_names_and_bodies() {
+        let source = "class C { init() { work() }\n deinit { work() }\n subscript(i: Int) -> Int { return i }\n}";
+        let parsed = parse_source(Lang::Swift, source).unwrap();
+        assert!(!parsed.has_errors);
+        assert_eq!(
+            names(&parsed),
+            ["C", "C::init", "C::deinit", "C::subscript"]
+        );
+        for sym in parsed.symbols.iter().skip(1) {
+            assert_eq!(sym.kind, SymbolKind::Method);
+            let (start, end) = sym.body.unwrap();
+            assert!(source[start..end].starts_with('{'));
+            assert!(!sym.signature.contains("work()"));
+        }
+    }
+
+    #[test]
+    fn kotlin_companions_own_their_members() {
+        let source = "class C {\n companion object {\n fun make() {}\n }\n}\nclass D {\n companion object Factory {\n fun build() {}\n }\n}\n";
+        let parsed = parse_source(Lang::Kotlin, source).unwrap();
+        assert!(!parsed.has_errors);
+        assert_eq!(
+            names(&parsed),
+            [
+                "C",
+                "C::Companion",
+                "C::Companion::make",
+                "D",
+                "D::Factory",
+                "D::Factory::build"
+            ]
+        );
+        for sym in parsed
+            .symbols
+            .iter()
+            .filter(|s| matches!(s.name.as_str(), "Companion" | "Factory"))
+        {
+            assert_eq!(sym.kind, SymbolKind::Class);
+            assert!(sym.body.is_some());
+        }
+        for sym in parsed
+            .symbols
+            .iter()
+            .filter(|s| matches!(s.name.as_str(), "make" | "build"))
+        {
+            assert_eq!(sym.kind, SymbolKind::Method);
+        }
+    }
+
+    #[test]
+    fn escaped_names_and_occurrences_use_content_offsets() {
+        for (lang, source, name) in [
+            (
+                Lang::Kotlin,
+                "class `Owner` {\n fun `when`() {}\n}\nfun caller() { value.`when`() }",
+                "when",
+            ),
+            (
+                Lang::Swift,
+                "class `Owner` { func `repeat`() {} }\nfunc caller() { value.`repeat`() }",
+                "repeat",
+            ),
+            (
+                Lang::Kotlin,
+                "class `Owner` {\n fun `has space`() {}\n}\nfun caller() { value.`has space`() }",
+                "has space",
+            ),
+        ] {
+            let parsed = parse_source(lang, source).unwrap();
+            assert!(!parsed.has_errors);
+            assert!(
+                parsed
+                    .symbols
+                    .iter()
+                    .any(|s| s.name == name && s.parent.as_deref() == Some("Owner"))
+            );
+            let occurrences = identifier_occurrences(&parsed, source, name);
+            assert_eq!(occurrences.len(), 2, "{lang:?}: {name}");
+            for occurrence in occurrences {
+                assert_eq!(
+                    &source[occurrence.start_byte - 1..occurrence.start_byte],
+                    "`"
+                );
+                assert_eq!(
+                    &source[occurrence.start_byte..occurrence.start_byte + name.len()],
+                    name
+                );
+            }
+            if name.contains(' ') {
+                assert!(identifier_occurrences(&parsed, source, "has").is_empty());
+            }
+        }
     }
 }

@@ -311,10 +311,14 @@ pub fn is_token(name: &str) -> bool {
     !name.is_empty() && name.chars().all(is_ident_char)
 }
 
-/// The identifier token starting at byte `start` of `source`: the longest run
-/// of identifier characters there, or `None` when there is none.
+/// The identifier token starting at byte `start` of `source`: escaped
+/// identifier contents, or the longest run of identifier characters there.
 pub(crate) fn token_at(source: &str, start: usize) -> Option<&str> {
     let rest = source.get(start..)?;
+    if source.get(..start)?.ends_with('`') {
+        let end = rest.find(['`', '\n', '\r'])?;
+        return (end > 0 && rest.as_bytes()[end] == b'`').then(|| &rest[..end]);
+    }
     let end = rest
         .char_indices()
         .find(|&(_, c)| !is_ident_char(c))
@@ -842,5 +846,52 @@ mod dart_tests {
         assert_eq!(mentions.count(hash("run")), 2);
         assert!(!mentions.contains(member_hash(hash("run"))));
         assert!(!mentions.contains(hash("ghost")));
+    }
+}
+
+#[cfg(test)]
+mod escaped_identifier_tests {
+    use super::*;
+    use crate::ast::parser::parse_source;
+
+    #[test]
+    fn escaped_identifier_mentions_keep_the_whole_name() {
+        for (lang, source, name) in [
+            (
+                Lang::Kotlin,
+                "fun `when`() {}\nfun caller() { obj.`when`(); `when`() }",
+                "when",
+            ),
+            (
+                Lang::Swift,
+                "func `repeat`() {}\nfunc caller() { obj.`repeat`(); `repeat`() }",
+                "repeat",
+            ),
+            (
+                Lang::Kotlin,
+                "fun `has space`() {}\nfun caller() { obj.`has space`(); `has space`() }",
+                "has space",
+            ),
+        ] {
+            let parsed = parse_source(lang, source).unwrap();
+            assert!(!parsed.has_errors, "{lang:?}");
+            let mentions = Mentions::of(&parsed, source);
+            assert_eq!(mentions.count(hash(name)), 3, "{lang:?}: {name}");
+            assert!(
+                !mentions.contains(member_hash(hash(name))),
+                "{lang:?}: {name}"
+            );
+            if name.contains(' ') {
+                assert!(!mentions.contains(hash("has")));
+            }
+        }
+    }
+
+    #[test]
+    fn token_at_reads_exact_escaped_extent() {
+        assert_eq!(token_at("`has space`", 1), Some("has space"));
+        assert_eq!(token_at("`has-dash`", 1), Some("has-dash"));
+        assert_eq!(token_at("`name`", 1), Some("name"));
+        assert_eq!(token_at("plain()", 0), Some("plain"));
     }
 }

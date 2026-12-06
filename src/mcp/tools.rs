@@ -3271,6 +3271,40 @@ mod tests {
     }
 
     #[test]
+    fn grouped_members_never_silently_delete_siblings() {
+        let (dir, ws) = workspace();
+        for (file, source, edits) in [
+            (
+                "group.php",
+                "<?php class C { public int $x = 1, $y = 2; const A = 1, B = 2; }",
+                vec![
+                    ("C::x", "$x = 1", "$x = 3"),
+                    ("C::y", "$y = 2", "$y = 4"),
+                    ("C::A", "A = 1", "A = 3"),
+                    ("C::B", "B = 2", "B = 4"),
+                ],
+            ),
+            (
+                "group.swift",
+                "class C { var x = 1, y = 2\n}",
+                vec![("C::x", "x = 1", "x = 3"), ("C::y", "y = 2", "y = 4")],
+            ),
+        ] {
+            let path = dir.path().join(file);
+            for (name, before, replacement) in edits {
+                fs::write(&path, source).unwrap();
+                ws.replace_symbol(file, name, None, replacement).unwrap();
+                let updated = fs::read_to_string(&path).unwrap();
+                assert_eq!(updated, source.replacen(before, replacement, 1));
+                fs::write(&path, source).unwrap();
+                let error = ws.replace_symbol(file, name, None, "").unwrap_err();
+                assert!(error.to_string().contains("syntax errors"), "{error}");
+                assert_eq!(fs::read_to_string(&path).unwrap(), source);
+            }
+        }
+    }
+
+    #[test]
     fn replace_lines_deletes_a_stray_brace() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("C0143p.java");
