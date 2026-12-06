@@ -761,6 +761,88 @@ pub fn first_syntax_error(lang: Lang, source: &str) -> Option<SyntaxError> {
 /// input: 2 MB of `[` would take most of an hour.
 const QUERY_BUDGET: Duration = Duration::from_secs(10);
 
+#[derive(Debug, Default)]
+pub(crate) struct DartDirectives {
+    pub(crate) library: Option<String>,
+    pub(crate) parts: Vec<String>,
+    /// The boolean distinguishes a URI from a library name.
+    pub(crate) part_of: Option<(String, bool)>,
+}
+
+/// Read only top-level AST directives; comments and string contents cannot
+/// introduce a library relationship. Unsupported string escapes are skipped.
+pub(crate) fn dart_directives(source: &str) -> DartDirectives {
+    let mut result = DartDirectives::default();
+    let mut parser = Parser::new();
+    if parser.set_language(&Lang::Dart.grammar()).is_err() {
+        return result;
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return result;
+    };
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    for node in root.named_children(&mut cursor).filter(|n| !n.has_error()) {
+        let mut cursor = node.walk();
+        match node.kind() {
+            "library_name" => {
+                result.library = node
+                    .named_children(&mut cursor)
+                    .find(|n| n.kind() == "dotted_identifier_list")
+                    .and_then(|n| dart_library_name(n, source));
+            }
+            "part_directive" => {
+                if let Some(uri) = node
+                    .child_by_field_name("uri")
+                    .and_then(|n| dart_uri(n, source))
+                {
+                    result.parts.push(uri);
+                }
+            }
+            "part_of_directive" => {
+                result.part_of = node
+                    .named_children(&mut cursor)
+                    .find_map(|n| match n.kind() {
+                        "uri" => dart_uri(n, source).map(|value| (value, true)),
+                        "dotted_identifier_list" => {
+                            dart_library_name(n, source).map(|value| (value, false))
+                        }
+                        _ => None,
+                    });
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+fn dart_library_name(node: Node<'_>, source: &str) -> Option<String> {
+    let mut cursor = node.walk();
+    let pieces: Vec<_> = node
+        .named_children(&mut cursor)
+        .filter(|n| !n.is_extra())
+        .map(|n| node_text(n, source))
+        .collect();
+    (!pieces.is_empty()).then(|| pieces.join("."))
+}
+
+fn dart_uri(node: Node<'_>, source: &str) -> Option<String> {
+    let text = node_text(node, source);
+    let (text, raw) = text
+        .strip_prefix('r')
+        .or_else(|| text.strip_prefix('R'))
+        .map_or((text, false), |text| (text, true));
+    let quote = text.chars().next()?;
+    if !matches!(quote, '\'' | '"') || text.starts_with(&quote.to_string().repeat(3)) {
+        return None;
+    }
+    let value = text.strip_prefix(quote)?.strip_suffix(quote)?;
+    if value.contains(['\n', '\r', quote]) || (!raw && value.contains(['$', '\\'])) {
+        return None;
+    }
+    Some(value.to_string())
+}
+
 pub fn parse_source(lang: Lang, source: &str) -> Result<ParsedFile, ParseError> {
     let mut parser = Parser::new();
     parser.set_language(&lang.grammar())?;
@@ -3263,5 +3345,46 @@ mod review_shape_tests {
                 assert!(identifier_occurrences(&parsed, source, "has").is_empty());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod dart_directive_tests {
+    use super::*;
+
+    #[test]
+    fn directives_use_ast_nodes_and_ignore_comments_and_strings() {
+        let source = "/* library fake; part 'fake.dart'; */\nlibrary foo /* gap */ . bar;\npart 'one.dart';\npart r'two.dart';\n// part 'comment.dart';\nconst text = \"part 'string.dart';\";\n";
+        let directives = dart_directives(source);
+        assert_eq!(directives.library.as_deref(), Some("foo.bar"));
+        assert_eq!(directives.parts, ["one.dart", "two.dart"]);
+        assert_eq!(directives.part_of, None);
+        assert_eq!(
+            dart_directives("part of foo.bar;").part_of,
+            Some(("foo.bar".into(), false))
+        );
+        assert_eq!(
+            dart_directives("part of 'root.dart';").part_of,
+            Some(("root.dart".into(), true))
+        );
+        assert_eq!(
+            dart_directives("// part of fake;\nconst text = 'part of fake;';").part_of,
+            None
+        );
+    }
+
+    #[test]
+    fn directives_skip_dynamic_escaped_and_invalid_uris() {
+        for source in [
+            "part '$name.dart';",
+            "part 'a\\nb.dart';",
+            "part 'broken.dart'",
+            "part of '$name.dart';",
+        ] {
+            let directives = dart_directives(source);
+            assert!(directives.parts.is_empty(), "{source}: {directives:?}");
+            assert!(directives.part_of.is_none(), "{source}: {directives:?}");
+        }
+        assert_eq!(dart_directives("library;").library, None);
     }
 }

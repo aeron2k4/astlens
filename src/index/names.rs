@@ -11,7 +11,9 @@
 
 use memchr::memmem::Finder;
 
-use crate::ast::parser::{Lang, ParsedFile, Symbol, SymbolKind, is_ident_char};
+use crate::ast::parser::{
+    DartDirectives, Lang, ParsedFile, Symbol, SymbolKind, dart_directives, is_ident_char,
+};
 use crate::index::mentions::{self, Mentions};
 
 /// No parent.
@@ -57,6 +59,8 @@ pub struct SymbolNames {
     incomplete: bool,
     mentions: Mentions,
     lang: Option<Lang>,
+    /// Dart's AST-derived library and part directives, when this is a Dart file.
+    dart: Option<DartDirectives>,
 }
 
 impl SymbolNames {
@@ -64,6 +68,9 @@ impl SymbolNames {
         let mut names = Self::of(&parsed.symbols, Some(parsed.lang), source);
         names.incomplete = parsed.incomplete;
         names.mentions = Mentions::of(parsed, source);
+        if parsed.lang == Lang::Dart {
+            names.dart = Some(dart_directives(source));
+        }
         if parsed.lang == Lang::Go {
             names.package = parsed
                 .idents
@@ -166,6 +173,7 @@ impl SymbolNames {
             incomplete: false,
             mentions: Mentions::default(),
             lang,
+            dart: None,
         }
     }
 
@@ -234,6 +242,27 @@ impl SymbolNames {
         Some(self.slice(s.name, s.name_len))
     }
 
+    /// The named library declared by a Dart file, if any.
+    pub(crate) fn dart_library(&self) -> Option<&str> {
+        self.dart.as_ref()?.library.as_deref()
+    }
+
+    /// Part URIs declared by a Dart library file.
+    pub(crate) fn dart_parts(&self) -> &[String] {
+        self.dart
+            .as_ref()
+            .map_or(&[], |directives| directives.parts.as_slice())
+    }
+
+    /// A Dart part's owner, with `true` for a URI and `false` for a library name.
+    pub(crate) fn dart_part_of(&self) -> Option<(&str, bool)> {
+        self.dart
+            .as_ref()?
+            .part_of
+            .as_ref()
+            .map(|(owner, uri)| (owner.as_str(), *uri))
+    }
+
     /// Approximate heap size, for the memory budget.
     pub fn weight(&self) -> usize {
         const OVERHEAD: usize = 64;
@@ -242,6 +271,15 @@ impl SymbolNames {
             + self.syms.len() * size_of::<NameRef>()
             + self.traits.len() * size_of::<(u32, u32)>()
             + self.mentions.weight()
+            + self.dart.as_ref().map_or(0, |directives| {
+                directives.library.as_ref().map_or(0, String::capacity)
+                    + directives.parts.capacity() * size_of::<String>()
+                    + directives.parts.iter().map(String::capacity).sum::<usize>()
+                    + directives
+                        .part_of
+                        .as_ref()
+                        .map_or(0, |(part, _)| part.capacity())
+            })
     }
 
     pub fn len(&self) -> usize {
@@ -633,12 +671,11 @@ fn is_private(lang: Lang, sym: &Symbol, enclosing: Option<&Symbol>) -> bool {
         }
         // A Ruby method is made private by a `private` call before it or
         // around it, which its signature does not show: `ruby_private`.
+        // Protected members can be used by subclasses in other files.
+        // Stop at the declaration name: initializer strings are no modifiers.
         Lang::Php => {
             matches!(sym.kind, Function | Variable | Constant | Method)
-                && sym
-                    .signature
-                    .split(|c: char| !is_ident_char(c))
-                    .any(|w| w == "private" || w == "protected")
+                && modifiers().any(|w| w == "private")
         }
         Lang::JavaScript | Lang::TypeScript | Lang::Tsx | Lang::Ruby => false,
     }
@@ -978,30 +1015,22 @@ mod php_tests {
     use crate::ast::parser::{Lang, parse_source};
 
     #[test]
-    fn php_private_and_protected_members_have_private_reach() {
-        let parsed = parse_source(Lang::Php, "<?php class Vault { private function seal() {} protected $key; public function open() {} }").unwrap();
-        let names = SymbolNames::of(&parsed.symbols, Some(Lang::Php), "<?php");
-        let reach: Vec<_> = parsed
-            .symbols
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.name.as_str(), names.reach(i)))
-            .collect();
-        assert!(
-            reach
-                .iter()
-                .any(|(name, r)| *name == "seal" && *r == Reach::Private)
-        );
-        assert!(
-            reach
-                .iter()
-                .any(|(name, r)| *name == "key" && *r == Reach::Private)
-        );
-        assert!(
-            reach
-                .iter()
-                .any(|(name, r)| *name == "open" && *r == Reach::Public)
-        );
+    fn php_only_private_modifiers_limit_reach() {
+        let source = "<?php class Vault { private function seal() {} protected $key; public function open() {} public const MODE = 'private'; public const ACCESS = 'protected'; private const SECRET = 'public'; }";
+        let parsed = parse_source(Lang::Php, source).unwrap();
+        assert!(!parsed.has_errors);
+        let names = SymbolNames::new(&parsed, source);
+        for (name, expected) in [
+            ("seal", Reach::Private),
+            ("key", Reach::Public),
+            ("open", Reach::Public),
+            ("MODE", Reach::Public),
+            ("ACCESS", Reach::Public),
+            ("SECRET", Reach::Private),
+        ] {
+            let index = parsed.symbols.iter().position(|s| s.name == name).unwrap();
+            assert_eq!(names.reach(index), expected, "{name}");
+        }
     }
 }
 

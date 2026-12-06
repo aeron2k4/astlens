@@ -402,10 +402,11 @@ fn name_key(n: &SymbolNames, s: usize, types: &[u32], module: u32) -> Option<(u3
     if matches!(kind, SymbolKind::Struct | SymbolKind::Enum) && n.lang() == Some(Lang::C) {
         return Some((mentions::tag_hash(name), NO_OWNER));
     }
-    let owner = n
+    // PHP namespaces contain free functions, but are not receiver types.
+    let parent = n
         .parent(s)
-        .and_then(owner_token)
-        .map_or(module, mentions::hash);
+        .filter(|_| !(n.lang() == Some(Lang::Php) && kind == SymbolKind::Function));
+    let owner = parent.and_then(owner_token).map_or(module, mentions::hash);
     let owner = match n.trait_of(s) {
         Some(t) if types.binary_search(&owner).is_err() => t,
         _ => owner,
@@ -706,8 +707,8 @@ fn is_public(scope: u32) -> bool {
 
 /// The languages whose files can mention each other's definitions: C and
 /// C++ include each other's headers, JavaScript and TypeScript import each
-/// other's modules, and the rest keep to themselves. A Go file mentioning
-/// `p` does not call a JavaScript `function p`.
+/// other's modules, Java and Kotlin interoperate, and the rest keep to
+/// themselves. A Go file mentioning `p` does not call a JavaScript `function p`.
 fn family(lang: Option<Lang>) -> u32 {
     match lang {
         Some(Lang::Rust) => 1,
@@ -715,16 +716,102 @@ fn family(lang: Option<Lang>) -> u32 {
         Some(Lang::Go) => 3,
         Some(Lang::Python) => 4,
         Some(Lang::JavaScript | Lang::TypeScript | Lang::Tsx) => 5,
-        Some(Lang::Java) => 6,
+        Some(Lang::Java | Lang::Kotlin) => 6,
         Some(Lang::CSharp) => 7,
         Some(Lang::GdScript) => 8,
         Some(Lang::Ruby) => 9,
         None => 10,
         Some(Lang::Lua) => 11,
         Some(Lang::Php) => 12,
-        Some(Lang::Kotlin) => 13,
         Some(Lang::Swift) => 14,
         Some(Lang::Dart) => 15,
+    }
+}
+
+/// Resolve a local Dart directive URI against its source file. Package and
+/// absolute URIs need package configuration, so cannot establish a library here.
+fn dart_part_path(from: &str, uri: &str) -> Option<String> {
+    if uri.is_empty() || uri.starts_with('/') || uri.contains([':', '?', '#', '%', '\\']) {
+        return None;
+    }
+    let mut components: Vec<&str> = from
+        .rsplit_once('/')
+        .map_or(Vec::new(), |(dir, _)| dir.split('/').collect());
+    for component in uri.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                components.pop()?;
+            }
+            _ => components.push(component),
+        }
+    }
+    (!components.is_empty()).then(|| components.join("/"))
+}
+
+/// Assign a separate scope to every validated Dart library. A part belongs
+/// only when the library lists it and its own directive names that library.
+/// Ambiguous parts claimed by several libraries remain file-private.
+fn dart_library_scopes(
+    units: &mut [Unit],
+    paths: &[String],
+    libraries: &[Option<&str>],
+    parts: &[&[String]],
+    part_of: &[Option<(&str, bool)>],
+) {
+    let by_path: HashMap<&str, usize> = paths
+        .iter()
+        .enumerate()
+        .map(|(f, path)| (path.as_str(), f))
+        .collect();
+    let mut claimed = vec![Vec::new(); paths.len()];
+    for (root, unit) in units.iter().enumerate() {
+        if unit.lang != Some(Lang::Dart) || part_of[root].is_some() {
+            continue;
+        }
+        for uri in parts[root] {
+            let Some(path) = dart_part_path(&paths[root], uri) else {
+                continue;
+            };
+            let Some(&part) = by_path.get(path.as_str()) else {
+                continue;
+            };
+            if part == root || units[part].lang != Some(Lang::Dart) {
+                continue;
+            }
+            let Some((owner, is_uri)) = part_of[part] else {
+                continue;
+            };
+            let matches = if is_uri {
+                dart_part_path(&paths[part], owner).as_ref() == Some(&paths[root])
+            } else {
+                libraries[root] == Some(owner)
+            };
+            if matches && !claimed[part].contains(&root) {
+                claimed[part].push(root);
+            }
+        }
+    }
+    let mut members: Vec<Vec<String>> = vec![Vec::new(); paths.len()];
+    for (part, roots) in claimed.iter().enumerate() {
+        if let [root] = roots.as_slice() {
+            members[*root].push(paths[part].clone());
+        }
+    }
+    for (root, mut files) in members.into_iter().enumerate() {
+        if files.is_empty() {
+            continue;
+        }
+        files.push(paths[root].clone());
+        files.sort_unstable();
+        let private_key = (mentions::hash(&paths[root]) ^ units[root].public_key.rotate_left(16))
+            .clamp(PUBLIC_END, FILE_ONLY - 1);
+        let files: Arc<[String]> = files.into();
+        for path in files.iter() {
+            let file = by_path[path.as_str()];
+            units[file].scope = Scope::Library(Arc::clone(&files));
+            units[file].private_key = private_key;
+        }
     }
 }
 
@@ -800,6 +887,8 @@ impl Unit {
         let private_key = match &scope {
             Scope::Public => public_key,
             Scope::File => FILE_ONLY,
+            Scope::Library(files) => (mentions::hash(&files[0]) ^ public_key.rotate_left(16))
+                .clamp(PUBLIC_END, FILE_ONLY - 1),
             Scope::Within { prefix, nested } => {
                 (mentions::hash(prefix) ^ u32::from(*nested) ^ public_key.rotate_left(16))
                     .clamp(PUBLIC_END, FILE_ONLY - 1)
@@ -916,6 +1005,9 @@ enum Scope {
     /// include a C or C++ header (see [`include_root`]). With `nested` false,
     /// only the files right in it: a Go package.
     Within { prefix: String, nested: bool },
+    /// Exactly the files of a Dart library, validated from both its `part`
+    /// directives and each part's matching `part of` directive.
+    Library(Arc<[String]>),
 }
 
 impl Scope {
@@ -972,6 +1064,9 @@ impl Scope {
         match self {
             Scope::Public => true,
             Scope::File => false,
+            Scope::Library(files) => files
+                .binary_search_by(|file| file.as_str().cmp(path))
+                .is_ok(),
             Scope::Within { prefix, nested } => path
                 .strip_prefix(prefix.as_str())
                 .is_some_and(|rest| *nested || !rest.contains('/')),
@@ -989,11 +1084,17 @@ impl Graph {
         tests: &TestCode,
         focus: &[u32],
     ) -> Self {
-        let units: Vec<Unit> = names
+        let mut units: Vec<Unit> = names
             .iter()
             .zip(paths)
             .map(|(n, path)| Unit::of(n, path))
             .collect();
+        if names.iter().any(|n| !n.dart_parts().is_empty()) {
+            let libraries: Vec<_> = names.iter().map(|n| n.dart_library()).collect();
+            let parts: Vec<_> = names.iter().map(|n| n.dart_parts()).collect();
+            let part_of: Vec<_> = names.iter().map(|n| n.dart_part_of()).collect();
+            dart_library_scopes(&mut units, paths, &libraries, &parts, &part_of);
+        }
         let units_ref = &units;
         let type_list = type_names(names);
         let types = &type_list;
@@ -2105,6 +2206,221 @@ mod tests {
         assert!(targets(&graph, &files, 2).is_empty());
         assert!(targets(&graph, &files, 3).is_empty());
         // As with Java/Kotlin, a method edge still requires its owner name.
+        assert!(targets(&graph, &files, 4).is_empty());
+    }
+
+    #[test]
+    fn dart_private_edges_follow_validated_parts_of_one_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            (
+                "lib/main.dart",
+                "library example;\npart 'src/one.dart';\npart 'src/two.dart';\nvoid _root() {}\nvoid main() { _one(); _two(); }\n",
+            ),
+            (
+                "lib/src/one.dart",
+                "part of '../main.dart';\nvoid _one() { _root(); _two(); }\n",
+            ),
+            (
+                "lib/src/two.dart",
+                "part of example;\nvoid _two() { _root(); _one(); }\n",
+            ),
+            (
+                "lib/unrelated.dart",
+                "void caller() { _root(); _one(); _two(); }\n",
+            ),
+            (
+                "lib/orphan.dart",
+                "part of example;\nvoid orphan() { _root(); _one(); _two(); }\n",
+            ),
+            (
+                "lib/other.dart",
+                "library another;\nvoid other() { _root(); _one(); _two(); }\n",
+            ),
+            ("other.py", "_root()\n_one()\n_two()\n"),
+        ];
+        let (graph, _) = graph_of(dir.path(), &files);
+        assert_eq!(
+            targets(&graph, &files, 0),
+            [
+                "lib/src/one.dart".to_string(),
+                "lib/src/two.dart".to_string()
+            ]
+            .into()
+        );
+        assert_eq!(
+            targets(&graph, &files, 1),
+            ["lib/main.dart".to_string(), "lib/src/two.dart".to_string()].into()
+        );
+        assert_eq!(
+            targets(&graph, &files, 2),
+            ["lib/main.dart".to_string(), "lib/src/one.dart".to_string()].into()
+        );
+        for f in 3..files.len() {
+            assert!(targets(&graph, &files, f).is_empty(), "{}", files[f].0);
+        }
+    }
+
+    #[test]
+    fn dart_mismatched_and_fake_parts_do_not_expand_private_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            (
+                "main.dart",
+                "library real;\npart 'wrong.dart';\npart 'ordinary.dart';\n// part 'comment.dart';\nconst text = \"part 'string.dart';\";\nvoid _secret() {}\n",
+            ),
+            (
+                "wrong.dart",
+                "part of another;\nvoid wrong() { _secret(); }\n",
+            ),
+            ("ordinary.dart", "void ordinary() { _secret(); }\n"),
+            (
+                "comment.dart",
+                "part of real;\nvoid comment() { _secret(); }\n",
+            ),
+            (
+                "string.dart",
+                "part of real;\nvoid string() { _secret(); }\n",
+            ),
+            (
+                "another.dart",
+                "library another;\nvoid unrelated() { _secret(); }\n",
+            ),
+        ];
+        let (graph, _) = graph_of(dir.path(), &files);
+        for f in 1..files.len() {
+            assert!(targets(&graph, &files, f).is_empty(), "{}", files[f].0);
+        }
+    }
+
+    #[test]
+    fn dart_parts_cannot_merge_libraries_with_the_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            (
+                "first.dart",
+                "library same;\npart 'shared.dart';\npart 'first_part.dart';\nvoid _first() {}\n",
+            ),
+            (
+                "second.dart",
+                "library same;\npart 'shared.dart';\npart 'second_part.dart';\nvoid _second() {}\n",
+            ),
+            (
+                "shared.dart",
+                "part of same;\nvoid shared() { _first(); _second(); }\n",
+            ),
+            (
+                "first_part.dart",
+                "part of 'first.dart';\nvoid firstPart() { _first(); _second(); }\n",
+            ),
+            (
+                "second_part.dart",
+                "part of 'second.dart';\nvoid secondPart() { _first(); _second(); }\n",
+            ),
+        ];
+        let (graph, _) = graph_of(dir.path(), &files);
+        assert!(targets(&graph, &files, 2).is_empty());
+        assert_eq!(
+            targets(&graph, &files, 3),
+            ["first.dart".to_string()].into()
+        );
+        assert_eq!(
+            targets(&graph, &files, 4),
+            ["second.dart".to_string()].into()
+        );
+    }
+
+    #[test]
+    fn dart_relative_part_paths_stay_local_to_the_library() {
+        assert_eq!(
+            dart_part_path("lib/main.dart", "./src/../part.dart"),
+            Some("lib/part.dart".into())
+        );
+        assert_eq!(
+            dart_part_path("lib/src/part.dart", "../main.dart"),
+            Some("lib/main.dart".into())
+        );
+        for uri in [
+            "",
+            "../outside.dart",
+            "/absolute.dart",
+            "package:app/part.dart",
+            "file:///part.dart",
+            "part.dart?query",
+            "part.dart#fragment",
+            "%70art.dart",
+            "src\\part.dart",
+        ] {
+            assert_eq!(dart_part_path("main.dart", uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn kotlin_and_java_share_public_edges_but_keep_private_members_confined() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            (
+                "Api.java",
+                "public class JavaApi { public static void javaWork() {} private static void javaSecret() {} }\n",
+            ),
+            (
+                "Api.kt",
+                "class KotlinApi { fun kotlinWork() {} private fun kotlinSecret() {} }\nprivate fun kotlinLocal() {}\n",
+            ),
+            ("Use.kt", "fun useJava() { JavaApi.javaWork() }\n"),
+            (
+                "Use.java",
+                "class Use { void useKotlin() { new KotlinApi().kotlinWork(); } }\n",
+            ),
+            ("Private.kt", "fun hiddenJava() { JavaApi.javaSecret() }\n"),
+            (
+                "Private.java",
+                "class Private { void hiddenKotlin() { new KotlinApi().kotlinSecret(); kotlinLocal(); } }\n",
+            ),
+            (
+                "Other.cs",
+                "class Other { void Run() { JavaApi.javaWork(); new KotlinApi().kotlinWork(); } }\n",
+            ),
+            ("Bare.kt", "fun bare() { javaWork() }\n"),
+        ];
+        let (graph, _) = graph_of(dir.path(), &files);
+        let named_targets = |file: usize, name: &str| {
+            graph.named(mentions::hash(name)).any(|id| {
+                let refs = graph.ref_start[id] as usize..graph.ref_start[id + 1] as usize;
+                refs.into_iter().any(|r| graph.ref_file[r] == file as u32)
+            })
+        };
+        assert_eq!(targets(&graph, &files, 2), ["Api.java".to_string()].into());
+        assert_eq!(targets(&graph, &files, 3), ["Api.kt".to_string()].into());
+        assert!(named_targets(2, "javaWork"));
+        assert!(named_targets(3, "kotlinWork"));
+        assert!(!named_targets(4, "javaSecret"));
+        assert!(!named_targets(5, "kotlinSecret"));
+        assert!(!named_targets(5, "kotlinLocal"));
+        assert!(targets(&graph, &files, 6).is_empty());
+        assert!(targets(&graph, &files, 7).is_empty());
+    }
+
+    #[test]
+    fn php_namespace_functions_are_not_type_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            (
+                "lib.php",
+                "<?php namespace Lib; function work() {} class Service { public static function run() {} }\n",
+            ),
+            ("direct.php", "<?php \\Lib\\work();\n"),
+            (
+                "alias.php",
+                "<?php use function Lib\\work as task; task();\n",
+            ),
+            ("bare.php", "<?php run();\n"),
+            ("other.py", "work()\n"),
+        ];
+        let (graph, _) = graph_of(dir.path(), &files);
+        assert_eq!(targets(&graph, &files, 1), ["lib.php".to_string()].into());
+        assert_eq!(targets(&graph, &files, 2), ["lib.php".to_string()].into());
+        assert!(targets(&graph, &files, 3).is_empty());
         assert!(targets(&graph, &files, 4).is_empty());
     }
 
