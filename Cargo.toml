@@ -23,8 +23,8 @@ memchr = "2.8.3"
 regex = "1.13.1"
 rmcp = { version = "3.9.0", features = ["server", "transport-io", "macros"] }
 schemars = "1.2.3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha1_smol = "1.0.1"
 sha2 = "0.11"
 streaming-iterator = "0.1.9"

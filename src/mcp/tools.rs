@@ -1686,22 +1686,14 @@ fn first_break(text: &str) -> Option<&'static str> {
     })
 }
 
-/// Where `old`, written with `\n` line breaks, occurs in `hay`: the start and
-/// length of each occurrence, none overlapping another. A line break of `old`
-/// matches `\n` and `\r\n` alike, so text is found whatever breaks the file
-/// uses there, also in a file that mixes them.
+/// Where a nonempty `old`, written with `\n` line breaks, occurs in `hay`.
+/// Include overlapping matches: every matching start makes an edit ambiguous.
+/// A line break of `old` matches `\n` and `\r\n` alike.
 fn find_text(hay: &str, old: &str) -> Vec<(usize, usize)> {
     let mut parts = old.split('\n');
     let first = parts.next().unwrap_or_default();
     let rest: Vec<&str> = parts.collect();
-    if rest.is_empty() {
-        return hay
-            .match_indices(first)
-            .map(|(at, found)| (at, found.len()))
-            .collect();
-    }
-    // The end of `old` in `hay` when it starts at `at`, after its first line.
-    let end_from = |at: usize| {
+    let match_at = |at: usize| {
         let mut pos = at + first.len();
         for part in &rest {
             let after = &hay[pos..];
@@ -1717,35 +1709,26 @@ fn find_text(hay: &str, old: &str) -> Vec<(usize, usize)> {
             }
             pos += part.len();
         }
-        Some(pos)
+        Some((at, pos - at))
     };
-    // `old` starting with a break starts wherever a break does.
-    let starts: Vec<usize> = if first.is_empty() {
-        hay.match_indices('\n')
+
+    // A leading break starts wherever a break does, including at the CR.
+    let Some(first_char) = first.chars().next() else {
+        return hay
+            .match_indices('\n')
             .map(|(at, _)| at - usize::from(hay[..at].ends_with('\r')))
-            .collect()
-    } else {
-        // Every start of the first line, overlapping ones too: in `aaa\nb`,
-        // `aa\nb` starts at the second `a`.
-        let step = first.chars().next().map_or(1, char::len_utf8);
-        let mut starts = Vec::new();
-        let mut from = 0;
-        while let Some(at) = hay[from..].find(first).map(|i| from + i) {
-            starts.push(at);
-            from = at + step;
-        }
-        starts
+            .filter_map(match_at)
+            .collect();
     };
+
     let mut found = Vec::new();
-    let mut free = 0;
-    for at in starts {
-        if at < free {
-            continue;
+    let mut from = 0;
+    while let Some(at) = hay[from..].find(first).map(|i| from + i) {
+        if let Some(hit) = match_at(at) {
+            found.push(hit);
         }
-        if let Some(end) = end_from(at) {
-            found.push((at, end - at));
-            free = end;
-        }
+        // Advance one character, not the length of the match.
+        from = at + first_char.len_utf8();
     }
     found
 }
@@ -3611,6 +3594,24 @@ mod tests {
             assert!(ws.replace_text("src/lib.rs", &edits).is_err(), "{edits:?}");
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn replace_text_refuses_overlapping_matches_without_writing() {
+        let (dir, ws) = workspace();
+        let path = dir.path().join("overlap.txt");
+        for (source, old, lines) in [("aéééb", "éé", "1, 1"), ("a\r\na\na", "a\na", "1, 2")] {
+            fs::write(&path, source).unwrap();
+            let err = ws
+                .replace_text("overlap.txt", &[text_edit(old, "new")])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("occurs 2 times in overlap.txt, at lines {lines}")),
+                "{err}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        }
     }
 
     #[test]
