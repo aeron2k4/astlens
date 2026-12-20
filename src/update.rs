@@ -89,8 +89,10 @@ fn is_sha256(hash: &str) -> bool {
 }
 
 pub fn run(check_only: bool) -> Result<()> {
-    let exe = current_exe()?;
-    remove_stale_copies(&exe);
+    run_at(&current_exe()?, check_only, latest_tag)
+}
+
+fn run_at(exe: &Path, check_only: bool, latest_tag: impl FnOnce() -> Result<String>) -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
 
     let Some(asset) = current_asset() else {
@@ -103,7 +105,7 @@ pub fn run(check_only: bool) -> Result<()> {
 
     // A binary cargo or a package manager owns is reported, never written:
     // their records name a version this download would make wrong.
-    let owner = install::owner(&exe);
+    let owner = install::owner(exe);
     if owner != install::Owner::Script && owner != install::Owner::User {
         let tag = latest_tag()?;
         if !is_newer(&tag, current) {
@@ -121,6 +123,11 @@ pub fn run(check_only: bool) -> Result<()> {
                 exe.display()
             ),
         }
+    }
+
+    #[cfg(any(windows, test))]
+    if !check_only {
+        remove_stale_copies(exe);
     }
 
     let tag = latest_tag()?;
@@ -143,10 +150,10 @@ pub fn run(check_only: bool) -> Result<()> {
     if actual != expected {
         bail!("checksum mismatch for {asset}: expected {expected}, downloaded {actual}");
     }
-    install_download(&exe, &download)
+    install_download(exe, &download)
         .with_context(|| format!("cannot replace {}", exe.display()))?;
     println!("Updated v{current} -> v{}", version_of(&tag));
-    install::report_other_copy(&exe);
+    install::report_other_copy(exe);
     Ok(())
 }
 
@@ -281,18 +288,30 @@ fn backup_path(target: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Remove the copies `replace_file` left on Windows, whose process is gone.
+/// Remove regular files with the exact backup naming format used on Windows.
+#[cfg(any(windows, test))]
 fn remove_stale_copies(exe: &Path) {
     let (Some(dir), Some(name)) = (exe.parent(), exe.file_name()) else {
         return;
     };
-    let prefix = format!("{}.old-", name.to_string_lossy());
+    let mut prefix = name.to_os_string();
+    prefix.push(".old-");
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let left = entry.file_name();
-        if left.to_string_lossy().starts_with(&prefix) {
+        let Some(pid) = left
+            .as_encoded_bytes()
+            .strip_prefix(prefix.as_encoded_bytes())
+        else {
+            continue;
+        };
+        let exact_pid = pid
+            .first()
+            .is_some_and(|first| (b'1'..=b'9').contains(first))
+            && std::str::from_utf8(pid).is_ok_and(|pid| pid.parse::<u32>().is_ok());
+        if exact_pid && entry.file_type().is_ok_and(|kind| kind.is_file()) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -550,19 +569,50 @@ mod tests {
     }
 
     #[test]
+    fn check_only_does_not_remove_backups() {
+        if current_asset().is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("astlens");
+        fs::write(&exe, b"new").unwrap();
+        let backup = backup_path(&exe);
+        fs::write(&backup, b"old").unwrap();
+
+        for tag in [env!("CARGO_PKG_VERSION"), "v999.0.0"] {
+            run_at(&exe, true, || Ok(tag.into())).unwrap();
+            assert_eq!(fs::read(&backup).unwrap(), b"old");
+        }
+    }
+
+    #[test]
     fn stale_copies_of_a_replaced_binary_go_on_the_next_run() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("astlens");
         fs::write(&exe, b"new").unwrap();
         let stale = dir.path().join("astlens.old-1234");
         fs::write(&stale, b"old").unwrap();
-        let other = dir.path().join("astlens2");
-        fs::write(&other, b"kept").unwrap();
+        let unrelated = [
+            "astlens2",
+            "astlens.old-notes",
+            "astlens.old-1234.zip",
+            "astlens.old-0",
+            "astlens.old-01234",
+            "astlens.old-4294967296",
+        ];
+        for name in unrelated {
+            fs::write(dir.path().join(name), b"kept").unwrap();
+        }
+        let folder = dir.path().join("astlens.old-4321");
+        fs::create_dir(&folder).unwrap();
 
         remove_stale_copies(&exe);
         assert!(!stale.exists());
         assert!(exe.exists());
-        assert!(other.exists());
+        assert!(folder.is_dir());
+        for name in unrelated {
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), b"kept");
+        }
     }
 
     #[test]
