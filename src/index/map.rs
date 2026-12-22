@@ -147,12 +147,28 @@ fn key_field(hasher: &mut Sha256, field: &[u8]) {
     hasher.update(field);
 }
 
+/// The selected corpus includes files omitted on a current read/parse failure.
+/// Each is attempted anew next time; any recovery changes this fingerprint.
+fn input_key(paths: &[PathBuf], loaded: &[Option<VerifiedNames>]) -> [u8; 32] {
+    let mut key = Sha256::new();
+    key.update((paths.len() as u64).to_le_bytes());
+    for (path, result) in paths.iter().zip(loaded) {
+        key_field(&mut key, path.as_os_str().as_encoded_bytes());
+        if let Some((_, digest)) = result {
+            key.update([1]);
+            key.update(digest);
+        } else {
+            key.update([0]);
+        }
+    }
+    key.finalize().into()
+}
+
 fn rank_key(
     root: &Path,
     dir: &Path,
     max_files: usize,
-    paths: &[PathBuf],
-    digests: &[[u8; 32]],
+    inputs: &[u8; 32],
     focus: &Focus,
     notes: &str,
 ) -> Option<[u8; 32]> {
@@ -167,11 +183,7 @@ fn rank_key(
         dir.canonicalize().ok()?.as_os_str().as_encoded_bytes(),
     );
     key.update((max_files as u64).to_le_bytes());
-    key.update((paths.len() as u64).to_le_bytes());
-    for (path, digest) in paths.iter().zip(digests) {
-        key_field(&mut key, path.as_os_str().as_encoded_bytes());
-        key.update(digest);
-    }
+    key.update(inputs);
     key.update((focus.files.len() as u64).to_le_bytes());
     for &file in &focus.files {
         key.update((file as u64).to_le_bytes());
@@ -286,7 +298,8 @@ pub fn codebase_map(root: &Path, dir: &Path, cache: &ParseCache, opts: &MapOptio
             })
             .collect()
     });
-    let complete = loaded.iter().all(Option::is_some);
+    let failed = loaded.iter().filter(|result| result.is_none()).count();
+    let inputs = input_key(&files, &loaded);
     let (paths, loaded): (Vec<_>, Vec<_>) = files
         .into_iter()
         .zip(loaded)
@@ -294,6 +307,12 @@ pub fn codebase_map(root: &Path, dir: &Path, cache: &ParseCache, opts: &MapOptio
         .unzip();
     let (names, digests): (Vec<_>, Vec<_>) = loaded.into_iter().unzip();
     let mut notes = String::new();
+    if failed > 0 {
+        let _ = writeln!(
+            notes,
+            "… {failed} selected files could not be read or parsed; their symbols are missing"
+        );
+    }
     let incomplete = incomplete.into_inner();
     if incomplete > 0 {
         let _ = writeln!(
@@ -308,10 +327,11 @@ pub fn codebase_map(root: &Path, dir: &Path, cache: &ParseCache, opts: &MapOptio
 
     let slashed: Vec<String> = paths.iter().map(|p| slash_path(p)).collect();
     let focus = Focus::resolve(&opts.focus, &slashed);
-    // Never reuse a ranking from failed or incomplete parses. A fresh map
-    // remains available even if the cache cannot safely prove a match.
-    let key = if complete && incomplete == 0 && opts.max_tokens <= CACHED_TOKEN_LIMIT {
-        rank_key(root, dir, opts.max_files, &paths, &digests, &focus, &notes)
+    // Never reuse a ranking from incomplete parses, which can differ across
+    // attempts even for identical bytes. Failed files are omitted and retried
+    // on every request; their current disposition is part of the input key.
+    let key = if incomplete == 0 && opts.max_tokens <= CACHED_TOKEN_LIMIT {
+        rank_key(root, dir, opts.max_files, &inputs, &focus, &notes)
     } else {
         None
     };
@@ -2274,7 +2294,7 @@ mod tests {
     }
 
     #[test]
-    fn ranking_cache_bypasses_failed_inputs_and_small_budgets() {
+    fn ranking_cache_retries_failed_inputs_and_skips_small_budgets() {
         let dir = fixture();
         let root = dir.path();
         let bad = root.join("broken.rs");
@@ -2282,13 +2302,17 @@ mod tests {
         let cache = ParseCache::default();
         let options = opts(900);
         let initial = codebase_map(root, root, &cache, &options);
+        assert!(
+            initial.contains("1 selected files could not be read or parsed"),
+            "{initial}"
+        );
         assert_eq!(initial, codebase_map(root, root, &cache, &options));
-        assert_eq!(cache.map_stats(), (0, 2));
+        assert_eq!(cache.map_stats(), (1, 1));
         fs::write(&bad, "pub fn recovered() {}\n").unwrap();
         let recovered = codebase_map(root, root, &cache, &options);
         assert_eq!(recovered, map(root, &options));
         assert_eq!(recovered, codebase_map(root, root, &cache, &options));
-        assert_eq!(cache.map_stats(), (1, 3));
+        assert_eq!(cache.map_stats(), (2, 2));
         let small = ParseCache::default().with_max_bytes(256);
         let uncached = codebase_map(root, root, &small, &options);
         assert_eq!(uncached, recovered);
