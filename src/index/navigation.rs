@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tree_sitter::Node;
 
-use super::{files_under, slash_path, text};
+use super::{files_under, slash_path, text, worktree::WorktreeRoot};
 use crate::ast::parser::{self, Lang, Symbol, SymbolKind};
 
 const MAX_FILES: usize = 2_000;
@@ -281,14 +281,61 @@ fn eligible(symbol: &Symbol) -> bool {
         && symbol.qualified_name().len() <= MAX_NAME_BYTES
 }
 
-/// Read only canonical regular files under the selected scope. Refuse aliases
-/// found by the scan; a caller's explicit path is canonicalized by Workspace.
-fn read_source(root: &Path, scope: &Path, path: &Path) -> Result<String> {
-    let canonical = path.canonicalize()?;
-    if canonical != path || !canonical.starts_with(root) || !canonical.starts_with(scope) {
-        bail!("call graph file is outside the selected scope or is a symlink alias");
+/// Check the same opened descriptor before/after reading. This catches normal
+/// concurrent edits (including Unix writes that restore mtime), not a global
+/// snapshot of every file: the graph is still explicitly best-effort.
+fn unchanged(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    if before.len() != after.len()
+        || before
+            .modified()
+            .ok()
+            .zip(after.modified().ok())
+            .is_none_or(|(a, b)| a != b)
+    {
+        return false;
     }
-    text::read_text(&canonical).map_err(|_| anyhow::anyhow!("cannot read bounded UTF-8 source"))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if before.ctime() != after.ctime() || before.ctime_nsec() != after.ctime_nsec() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Read an already anchored regular file. Never follow workspace symlink
+/// components, even if an entry is swapped between listing and opening.
+/// Reserve the size plus the overflow-detection byte before decoding, so
+/// invalid UTF-8 or concurrently growing files count against the scan budget.
+fn read_source(
+    tree: &WorktreeRoot,
+    root: &Path,
+    scope: &Path,
+    path: &Path,
+    bytes_used: &mut usize,
+) -> Result<String> {
+    if !path.starts_with(scope) {
+        bail!("call graph file is outside the selected scope");
+    }
+    let relative = path.strip_prefix(root)?;
+    let file = tree
+        .open(relative)
+        .context("cannot open confined call graph file")?;
+    let before = file.metadata()?;
+    let len = before.len();
+    let reservation = len.saturating_add(1);
+    let remaining = MAX_SOURCE_BYTES.saturating_sub(*bytes_used) as u64;
+    if len > text::MAX_FILE_BYTES || reservation > remaining {
+        bail!("call graph source file exceeds the remaining byte budget");
+    }
+    *bytes_used += reservation as usize;
+    let source = text::read_text_file(file.try_clone()?, len)
+        .map_err(|_| anyhow::anyhow!("cannot read bounded UTF-8 source snapshot"))?;
+    if source.len() as u64 != len || !unchanged(&before, &file.metadata()?) {
+        bail!("call graph source changed during read");
+    }
+    Ok(source)
 }
 
 #[derive(Default)]
@@ -316,7 +363,6 @@ impl Scan {
         if display.len() > MAX_PATH_BYTES || !path.starts_with(scope) {
             bail!("path too long or outside scope");
         }
-        self.source_bytes += source.len();
         let (tree, symbols, incomplete) = parser::navigation_tree(
             lang,
             source,
@@ -404,8 +450,12 @@ pub fn call_graph(
     let target_family =
         family(lang).context("call graph supports Rust, JavaScript, TypeScript/TSX and Go")?;
     let deadline = Instant::now() + MAX_WORK;
-    let source = read_source(root, scope, target)?;
+    if root.canonicalize()? != root {
+        bail!("workspace root changed before the call graph scan");
+    }
+    let tree = WorktreeRoot::new(root).context("cannot anchor call graph workspace root")?;
     let mut scan = Scan::default();
+    let source = read_source(&tree, root, scope, target, &mut scan.source_bytes)?;
     let target_ids = scan.file(root, scope, target, lang, &source, deadline)?;
     if scan.truncated {
         bail!("target file exceeds the call graph analysis budget");
@@ -475,14 +525,10 @@ pub fn call_graph(
         else {
             continue;
         };
-        let Ok(source) = read_source(root, scope, &path) else {
+        let Ok(source) = read_source(&tree, root, scope, &path, &mut scan.source_bytes) else {
             scan.skipped += 1;
             continue;
         };
-        if scan.source_bytes.saturating_add(source.len()) > MAX_SOURCE_BYTES {
-            scan.truncated = true;
-            break;
-        }
         if scan
             .file(root, scope, &path, lang, &source, deadline)
             .is_err()
@@ -832,6 +878,35 @@ mod tests {
         let out = call_graph(&root, &scope, &target, &options).unwrap();
         assert!(out.contains("scan truncated"), "{out}");
         assert!(call_graph(&root, &scope, &root.join("outside.rs"), &opts("forbidden")).is_err());
+    }
+
+    #[test]
+    fn bounded_reads_account_for_failed_utf8_and_reject_over_budget() {
+        let dir = fixture(&[("good.rs", "fn good() {}")]);
+        let root = dir.path().canonicalize().unwrap();
+        let tree = WorktreeRoot::new(&root).unwrap();
+        let bad = root.join("bad.rs");
+        fs::write(&bad, [0xff, 0xfc]).unwrap();
+        let mut used = 0;
+        assert!(read_source(&tree, &root, &root, &bad, &mut used).is_err());
+        assert_eq!(used, 3);
+        let good = root.join("good.rs");
+        let source = read_source(&tree, &root, &root, &good, &mut used).unwrap();
+        assert_eq!(source, "fn good() {}");
+        assert_eq!(used, 3 + source.len() + 1);
+        used = MAX_SOURCE_BYTES - 1;
+        assert!(read_source(&tree, &root, &root, &good, &mut used).is_err());
+        assert_eq!(used, MAX_SOURCE_BYTES - 1);
+    }
+
+    #[test]
+    fn descriptor_metadata_detects_changed_size() {
+        let dir = fixture(&[("main.rs", "fn good() {}")]);
+        let path = dir.path().join("main.rs");
+        let file = fs::File::open(&path).unwrap();
+        let before = file.metadata().unwrap();
+        fs::write(&path, "fn changed() { longer(); }").unwrap();
+        assert!(!unchanged(&before, &file.metadata().unwrap()));
     }
 
     #[cfg(unix)]
