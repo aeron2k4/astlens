@@ -6,6 +6,7 @@ pub mod map;
 pub mod mentions;
 pub mod names;
 pub mod refs;
+pub(crate) mod stamp;
 pub mod store_format;
 pub mod text;
 pub(crate) mod worktree;
@@ -504,5 +505,57 @@ mod tests {
         assert_eq!(ext_hits.len(), 1);
         assert_eq!(ext_hits[0].path, slash_path(&ext_file));
         assert_eq!(ext_hits[0].name, "dep_parse");
+    }
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::*;
+
+    #[test]
+    fn searches_see_same_size_rewrite_with_restored_mtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("source.rs");
+        std::fs::write(&path, "fn old_name() {}\nfn call() { old_name(); }\n").unwrap();
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let cache = ParseCache::default();
+        let search = SearchOptions::default();
+        let reference = refs::RefOptions {
+            include_definitions: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            search_symbols(&root, &root, &cache, "old_name", &search).total,
+            1
+        );
+        assert!(!refs::find_references(&root, &root, &cache, "old_name", &reference).is_empty());
+        assert!(cache.get(&path).unwrap().source.contains("old_name"));
+
+        // Rewrite without changing file size, then deliberately restore mtime.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, "fn new_name() {}\nfn call() { new_name(); }\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before
+        );
+
+        assert!(cache.get(&path).unwrap().source.contains("new_name"));
+        assert_eq!(
+            search_symbols(&root, &root, &cache, "old_name", &search).total,
+            0
+        );
+        assert_eq!(
+            search_symbols(&root, &root, &cache, "new_name", &search).total,
+            1
+        );
+        assert!(refs::find_references(&root, &root, &cache, "old_name", &reference).is_empty());
+        assert!(!refs::find_references(&root, &root, &cache, "new_name", &reference).is_empty());
     }
 }

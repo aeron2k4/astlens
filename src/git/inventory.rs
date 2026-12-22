@@ -74,6 +74,7 @@ mod linux {
     use super::*;
     use rustix::fd::OwnedFd;
     use rustix::fs::inotify::{self, CreateFlags, Reader, WatchFlags};
+    use rustix::fs::{Mode, OFlags};
     use rustix::io::Errno;
     use sha2::{Digest, Sha256};
     use std::collections::HashSet;
@@ -341,11 +342,19 @@ mod linux {
             _ => return None,
         }
         let mut bytes = Vec::new();
-        File::open(path)
-            .ok()?
-            .take(MAX_RULE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
+        let file = File::from(
+            rustix::fs::open(
+                path,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?,
+        );
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_RULE_BYTES {
+            return None;
+        }
+        file.take(MAX_RULE_BYTES + 1).read_to_end(&mut bytes).ok()?;
         (bytes.len() as u64 <= MAX_RULE_BYTES).then(|| Some(Sha256::digest(bytes).into()))
     }
 }

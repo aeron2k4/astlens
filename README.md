@@ -33,6 +33,14 @@ whole tree takes 179 ms, `find_references` 281 ms and `codebase_map` 3.5 s.
 The server walks 20,000 files by default; raise `ASTLENS_MAX_FILES` for a tree
 that large.
 
+Capped walks keep a deterministic path-ordered prefix. On supported local
+Linux filesystems, unchanged directory inventories may be reused briefly
+across tool calls, invalidated by inotify events and reconciled every five
+seconds. Unsupported filesystems, watch failures, gitdir indirections and
+uncertain ignore rules fall back to a fresh scan. This is a path-list
+optimization, not a transactional filesystem snapshot; source content is
+validated separately by the parse cache.
+
 Full results for Go, CPython, tokio, the Linux kernel and VS Code are in
 [`BENCHMARKS.md`](BENCHMARKS.md).
 
