@@ -1311,7 +1311,7 @@ impl Workspace {
         }
         // One more than asked for, to tell a tree of exactly `limit` files
         // from a longer one.
-        let mut files = git::list_files(&base, limit.saturating_add(1));
+        let mut files = self.cache.list_inventory(&base, limit.saturating_add(1));
         let more = files.len() > limit;
         files.truncate(limit);
         let mut out = String::new();

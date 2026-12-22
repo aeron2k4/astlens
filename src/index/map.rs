@@ -26,9 +26,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::cache::{CachedFile, ParseCache};
+#[cfg(test)]
+use super::files_under;
 use super::mentions::{self, Mentions};
 use super::names::{Reach, SymbolNames};
-use super::{DEFAULT_MAX_FILES, files_under, par_ranges, slash_path};
+use super::{DEFAULT_MAX_FILES, files_under_cached, par_ranges, slash_path};
 use crate::ast::parser::{Lang, Symbol, SymbolKind, is_ident_char};
 use crate::ast::pruner::estimate_tokens;
 
@@ -93,7 +95,7 @@ pub fn codebase_map(root: &Path, dir: &Path, cache: &ParseCache, opts: &MapOptio
         p => p,
     };
     let listed = opts.max_files.saturating_mul(LISTED_PER_MAPPED);
-    let (files, unlisted) = files_under(root, dir, listed);
+    let (files, unlisted) = files_under_cached(root, dir, listed, cache);
     let files: Vec<PathBuf> = files
         .into_iter()
         .filter(|p| Lang::from_path(p).is_some())

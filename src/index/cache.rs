@@ -395,6 +395,7 @@ impl PendingWrites {
 }
 
 pub struct ParseCache {
+    inventory: crate::git::inventory::FileInventory,
     entries: RwLock<HashMap<PathBuf, Entry>>,
     clock: AtomicU64,
     max_entries: usize,
@@ -419,6 +420,7 @@ impl Default for ParseCache {
 impl ParseCache {
     pub fn new(max_entries: usize, max_file_bytes: u64) -> Self {
         ParseCache {
+            inventory: crate::git::inventory::FileInventory::default(),
             entries: RwLock::new(HashMap::new()),
             clock: AtomicU64::new(0),
             max_entries: max_entries.max(1),
@@ -462,6 +464,15 @@ impl ParseCache {
     pub fn with_store(mut self, store: PersistentStore) -> Self {
         self.store = Some(store);
         self
+    }
+
+    /// List paths with conservative file inventory reuse, independent of parse data.
+    pub fn list_inventory(&self, dir: &Path, limit: usize) -> Vec<PathBuf> {
+        self.inventory.list(dir, limit)
+    }
+
+    pub fn inventory_stats(&self) -> crate::git::inventory::InventoryStats {
+        self.inventory.stats()
     }
 
     pub fn stats(&self) -> CacheStats {

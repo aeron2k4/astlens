@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail};
 use ignore::{DirEntry, WalkBuilder};
 use serde::Serialize;
 
+pub mod inventory;
+
 const MAX_BLOB_BYTES: usize = 2 * 1024 * 1024;
 
 /// List files under `root`, honouring `.gitignore`, `.ignore` and git

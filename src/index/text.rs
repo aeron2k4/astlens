@@ -8,7 +8,8 @@ use serde::Serialize;
 
 use super::cache::ParseCache;
 use super::{
-    DEFAULT_MAX_FILES, MAX_EXCERPT_CHARS, enclosing_symbol, files_under, line_excerpt, slash_path,
+    DEFAULT_MAX_FILES, MAX_EXCERPT_CHARS, enclosing_symbol, files_under_cached, line_excerpt,
+    slash_path,
 };
 use crate::ast::parser::Lang;
 
@@ -80,7 +81,7 @@ pub fn search_text(
     re: &Regex,
     opts: &TextOptions,
 ) -> TextHits {
-    let (mut files, truncated) = files_under(root, dir, opts.max_files);
+    let (mut files, truncated) = files_under_cached(root, dir, opts.max_files, cache);
     files.sort();
     let mut hits = Vec::new();
     let mut total = 0;

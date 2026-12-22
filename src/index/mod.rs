@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as SeqOrdering};
 use serde::Serialize;
 
 use crate::ast::parser::{Lang, Symbol, SymbolKind};
+#[cfg(test)]
 use crate::git;
 use cache::ParseCache;
 use names::Query;
@@ -162,12 +163,33 @@ pub(crate) fn line_excerpt(source: &str, byte: usize) -> String {
 /// They are relative to `root` when `dir` is inside it, and absolute when
 /// not, so `root.join` gives each file's path either way. A `dir` that is a
 /// file gives that file alone, even when it is hidden or ignored.
+#[cfg(test)]
 fn files_under(root: &Path, dir: &Path, max_files: usize) -> (Vec<PathBuf>, bool) {
+    files_under_impl(root, dir, max_files, git::list_files)
+}
+
+pub(super) fn files_under_cached(
+    root: &Path,
+    dir: &Path,
+    max_files: usize,
+    cache: &ParseCache,
+) -> (Vec<PathBuf>, bool) {
+    files_under_impl(root, dir, max_files, |path, limit| {
+        cache.list_inventory(path, limit)
+    })
+}
+
+fn files_under_impl(
+    root: &Path,
+    dir: &Path,
+    max_files: usize,
+    list: impl FnOnce(&Path, usize) -> Vec<PathBuf>,
+) -> (Vec<PathBuf>, bool) {
     let prefix = dir.strip_prefix(root).unwrap_or(dir);
     if dir.is_file() {
         return (vec![prefix.to_path_buf()], false);
     }
-    let mut files = git::list_files(dir, max_files.saturating_add(1));
+    let mut files = list(dir, max_files.saturating_add(1));
     let truncated = files.len() > max_files;
     files.truncate(max_files);
     let files = files.into_iter().map(|p| prefix.join(p)).collect();
@@ -233,7 +255,7 @@ pub fn search_symbols(
         };
     }
     let query = Query::new(query);
-    let (files, truncated) = files_under(root, dir, opts.max_files);
+    let (files, truncated) = files_under_cached(root, dir, opts.max_files, cache);
     let files: Vec<PathBuf> = files
         .into_iter()
         .filter(|p| Lang::from_path(p).is_some())
