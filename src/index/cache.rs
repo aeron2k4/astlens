@@ -579,7 +579,7 @@ impl ParseCache {
             return Ok(Arc::clone(&entry.names));
         }
         let (stamp, bytes) = self.read_source(path, observed)?;
-        Ok(self.names_from_read(path, stamp, bytes)?.0)
+        Ok(self.names_from_read(path, stamp, bytes, false)?.0)
     }
 
     /// Map rank reuse requires content identity, not just metadata: external
@@ -591,7 +591,7 @@ impl ParseCache {
         source: std::fs::File,
     ) -> Result<(Arc<SymbolNames>, [u8; 32]), CacheError> {
         let (stamp, bytes) = self.read_open_source(path, source)?;
-        self.names_from_read(path, stamp, bytes)
+        self.names_from_read(path, stamp, bytes, true)
     }
 
     fn names_from_read(
@@ -599,12 +599,15 @@ impl ParseCache {
         path: &Path,
         stamp: FileStamp,
         bytes: Vec<u8>,
+        retry_incomplete: bool,
     ) -> Result<(Arc<SymbolNames>, [u8; 32]), CacheError> {
         let digest = content_digest(&bytes);
         let cached = self.names.read().ok().and_then(|names| {
             names
                 .get(path)
-                .filter(|entry| entry.digest == digest && !entry.names.incomplete())
+                .filter(|entry| {
+                    entry.digest == digest && (!retry_incomplete || !entry.names.incomplete())
+                })
                 .map(|entry| (entry.stamp, Arc::clone(&entry.names)))
         });
         if let Some((old, names)) = cached {
@@ -618,7 +621,7 @@ impl ParseCache {
             self.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
             return Ok((names, digest));
         }
-        let file = self.file_from_read(path, stamp, bytes)?;
+        let file = self.file_from_read(path, stamp, bytes, retry_incomplete)?;
         Ok((self.remember_names(path, stamp, &file, digest), digest))
     }
 
@@ -630,7 +633,7 @@ impl ParseCache {
         source: std::fs::File,
     ) -> Result<Arc<CachedFile>, CacheError> {
         let (stamp, bytes) = self.read_open_source(path, source)?;
-        self.file_from_read(path, stamp, bytes)
+        self.file_from_read(path, stamp, bytes, true)
     }
 
     fn remember_names(
@@ -680,7 +683,7 @@ impl ParseCache {
             return Ok(Arc::clone(&entry.file));
         }
         let (stamp, bytes) = self.read_source(path, observed)?;
-        self.file_from_read(path, stamp, bytes)
+        self.file_from_read(path, stamp, bytes, false)
     }
 
     fn read_source(
@@ -756,12 +759,14 @@ impl ParseCache {
         path: &Path,
         stamp: FileStamp,
         bytes: Vec<u8>,
+        retry_incomplete: bool,
     ) -> Result<Arc<CachedFile>, CacheError> {
         let cached = self.entries.read().ok().and_then(|entries| {
             entries
                 .get(path)
                 .filter(|entry| {
-                    !entry.file.parsed.incomplete && entry.file.source.as_bytes() == bytes
+                    (!retry_incomplete || !entry.file.parsed.incomplete)
+                        && entry.file.source.as_bytes() == bytes
                 })
                 .map(|entry| {
                     entry.last_used.store(self.tick(), Ordering::Relaxed);
@@ -939,6 +944,40 @@ mod tests {
             &changed_names,
             &cache.symbol_names(&path).unwrap()
         ));
+    }
+
+    #[test]
+    fn byte_verified_ordinary_reads_reuse_incomplete_parses_but_maps_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+        let source = "fn a() {}";
+        fs::write(&path, source).unwrap();
+        let cache = ParseCache::default();
+        drop(cache.get(&path).unwrap());
+        // Seed a timeout without depending on machine timing.
+        {
+            let mut entries = cache.entries.write().unwrap();
+            Arc::get_mut(&mut entries.get_mut(&path).unwrap().file)
+                .unwrap()
+                .parsed
+                .incomplete = true;
+        }
+        let stamp = stat(&path).unwrap();
+        let bytes = source.as_bytes().to_vec();
+        let file = cache
+            .file_from_read(&path, stamp, bytes.clone(), false)
+            .unwrap();
+        assert!(file.parsed.incomplete);
+        let (names, _) = cache
+            .names_from_read(&path, stamp, bytes.clone(), false)
+            .unwrap();
+        assert!(names.incomplete());
+        let (again, _) = cache.names_from_read(&path, stamp, bytes, false).unwrap();
+        assert!(Arc::ptr_eq(&names, &again));
+        let (retried, _) = cache
+            .verified_symbol_names(&path, fs::File::open(&path).unwrap())
+            .unwrap();
+        assert!(!retried.incomplete());
     }
 
     #[test]
