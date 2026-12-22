@@ -8,6 +8,7 @@ pub mod names;
 pub mod refs;
 pub mod store_format;
 pub mod text;
+pub(crate) mod worktree;
 
 use std::ops::Deref;
 use std::path::{Path, PathBuf};

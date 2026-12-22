@@ -51,6 +51,12 @@ tree-sitter-swift = "0.7.4"
 tree-sitter-typescript = "0.23.2"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+
 [dev-dependencies]
 tempfile = "3.27.0"
 

@@ -2,12 +2,14 @@
 //! removed, instead of raw hunks.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use anyhow::Result;
 use serde::Serialize;
 
-use super::text;
+use super::{text, worktree::WorktreeRoot};
 use crate::ast::parser::{self, Lang, ParsedFile, SymbolKind};
 use crate::git;
 
@@ -48,6 +50,9 @@ pub struct FileChanges {
     pub other_lines: usize,
     /// False when the language is unsupported or a side could not be read.
     pub parsed: bool,
+    /// The working-tree read was skipped for an unsafe path or an unavailable count.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skipped_worktree: bool,
 }
 
 /// Where the two sides of the comparison come from.
@@ -63,64 +68,112 @@ pub struct DiffSpec<'a> {
 /// the working tree (or index), one entry per changed file, sorted by path.
 /// Untracked files count as added when comparing the working tree.
 pub fn changed_symbols(root: &Path, spec: DiffSpec<'_>) -> Result<Vec<FileChanges>> {
-    let mut diffs = git::diff(root, spec.base, spec.staged)?;
+    let diffs = git::diff(root, spec.base, spec.staged)?;
+    // Stage-only and historical comparisons use Git blobs, not worktree paths.
+    let worktree = (!spec.staged).then(|| WorktreeRoot::new(root)).flatten();
+    let mut out: Vec<FileChanges> = diffs
+        .iter()
+        .map(|d| file_changes(root, spec, d, worktree.as_ref(), None))
+        .collect::<Result<_>>()?;
     if !spec.staged {
         for path in git::untracked(root)? {
-            let lines = count_lines(&root.join(&path));
-            diffs.push(git::FileDiff {
+            let Some(mut file) = worktree
+                .as_ref()
+                .and_then(|tree| tree.open(Path::new(&path)))
+            else {
+                out.push(skipped_untracked(path));
+                continue;
+            };
+            let Some(lines) = count_lines(&mut file) else {
+                out.push(skipped_untracked(path));
+                continue;
+            };
+            if file.seek(SeekFrom::Start(0)).is_err() {
+                out.push(skipped_untracked(path));
+                continue;
+            }
+            let diff = git::FileDiff {
                 path,
                 old: Vec::new(),
                 new: vec![(1, lines)],
                 added: true,
                 deleted: false,
-            });
+            };
+            // The same handle is used for the line count and parsing, so a
+            // rename between the two cannot substitute a different file.
+            out.push(file_changes(
+                root,
+                spec,
+                &diff,
+                worktree.as_ref(),
+                Some(file),
+            )?);
         }
     }
-    let mut out: Vec<FileChanges> = diffs
-        .iter()
-        .map(|d| file_changes(root, spec, d))
-        .collect::<Result<_>>()?;
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
 
-/// The lines of the file at `path`, counted in pieces so that a large
-/// untracked file, such as a data set, is never held in memory. 0 for a file
-/// that cannot be read or is binary.
-fn count_lines(path: &Path) -> usize {
-    use std::io::Read as _;
+fn skipped_untracked(path: String) -> FileChanges {
+    FileChanges {
+        path,
+        symbols: Vec::new(),
+        other_lines: 0,
+        parsed: false,
+        skipped_worktree: true,
+    }
+}
 
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return 0;
-    };
+// Bound line counting as well as parsing, including sparse or concurrently
+// growing untracked files. Files exceeding this budget have an unknown count.
+const MAX_COUNT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Count a regular, already opened file in bounded pieces. A binary file has
+/// zero text lines; a failed or oversized read has an unknown count.
+fn count_lines(file: &mut File) -> Option<usize> {
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_COUNT_BYTES {
+        return None;
+    }
     let mut buf = vec![0u8; 64 * 1024];
     let (mut lines, mut first, mut ends_in_break) = (0, true, true);
+    let mut bounded = file.take(MAX_COUNT_BYTES + 1);
     loop {
-        let n = match file.read(&mut buf) {
+        let n = match bounded.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return 0,
+            Err(_) => return None,
         };
+        if bounded.limit() == 0 {
+            return None;
+        }
         let chunk = &buf[..n];
         // The same sniff as a text search: a NUL near the start is a binary.
         if std::mem::take(&mut first) && chunk[..n.min(text::BINARY_SNIFF_BYTES)].contains(&0) {
-            return 0;
+            return Some(0);
         }
         lines += memchr::memchr_iter(b'\n', chunk).count();
         ends_in_break = chunk.ends_with(b"\n");
     }
     // A last line without a line break is a line too.
-    lines + usize::from(!ends_in_break)
+    Some(lines + usize::from(!ends_in_break))
 }
 
-fn file_changes(root: &Path, spec: DiffSpec<'_>, diff: &git::FileDiff) -> Result<FileChanges> {
+fn file_changes(
+    root: &Path,
+    spec: DiffSpec<'_>,
+    diff: &git::FileDiff,
+    worktree: Option<&WorktreeRoot>,
+    untracked: Option<File>,
+) -> Result<FileChanges> {
     let changed_lines: usize = diff.old.iter().chain(&diff.new).map(|&(_, n)| n).sum();
     let unparsed = FileChanges {
         path: diff.path.clone(),
         symbols: Vec::new(),
         other_lines: changed_lines,
         parsed: false,
+        skipped_worktree: false,
     };
     let path = Path::new(&diff.path);
     if Lang::from_path(path).is_none() {
@@ -136,7 +189,13 @@ fn file_changes(root: &Path, spec: DiffSpec<'_>, diff: &git::FileDiff) -> Result
     } else if spec.staged {
         git::show(root, "", &diff.path)?
     } else {
-        text::read_text(&root.join(&diff.path)).ok()
+        let Some(file) = untracked.or_else(|| worktree.and_then(|tree| tree.open(path))) else {
+            return Ok(FileChanges {
+                skipped_worktree: true,
+                ..unparsed
+            });
+        };
+        text::read_text_file(file, text::MAX_FILE_BYTES).ok()
     };
     let (Some(old), Some(new)) = (old, new) else {
         return Ok(unparsed);
@@ -255,6 +314,7 @@ fn file_changes(root: &Path, spec: DiffSpec<'_>, diff: &git::FileDiff) -> Result
         symbols,
         other_lines: old_other + new_other,
         parsed: true,
+        skipped_worktree: false,
     })
 }
 
@@ -335,11 +395,21 @@ mod tests {
         let long = "line\n".repeat(40_000);
         for text in ["", "a", "a\n", "a\n\nb", "a\r\nb\r\n", long.as_str()] {
             fs::write(&path, text).unwrap();
-            assert_eq!(count_lines(&path), text.lines().count(), "{text:?}");
+            assert_eq!(
+                count_lines(&mut File::open(&path).unwrap()),
+                Some(text.lines().count()),
+                "{text:?}"
+            );
         }
         fs::write(&path, b"\x7fELF\0\0\n\n\n").unwrap();
-        assert_eq!(count_lines(&path), 0);
-        assert_eq!(count_lines(&dir.path().join("missing")), 0);
+        assert_eq!(count_lines(&mut File::open(&path).unwrap()), Some(0));
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_COUNT_BYTES + 1)
+            .unwrap();
+        assert_eq!(count_lines(&mut File::open(&path).unwrap()), None);
     }
 
     fn summary(files: &[FileChanges]) -> Vec<(String, String, String, usize)> {
@@ -356,6 +426,79 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_worktree_symlinks_but_preserves_staged_blob_reads() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let outside = dir.path().join("outside.rs");
+        fs::write(&outside, "fn external_secret() {}\n").unwrap();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join("src/tracked.rs"), "fn original() {}\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "init"]);
+        fs::write(root.join("src/tracked.rs"), "fn staged_only() {}\n").unwrap();
+        git(&root, &["add", "src/tracked.rs"]);
+        fs::remove_file(root.join("src/tracked.rs")).unwrap();
+        symlink(&outside, root.join("src/tracked.rs")).unwrap();
+        symlink(&outside, root.join("leak.rs")).unwrap();
+        fs::write(root.join("legit.rs"), "fn valid_untracked() {}\n").unwrap();
+        symlink(root.join("legit.rs"), root.join("alias.rs")).unwrap();
+        let big = File::create(root.join("huge.rs")).unwrap();
+        big.set_len(MAX_COUNT_BYTES + 1).unwrap();
+        drop(big);
+
+        let files = changed_symbols(
+            &root,
+            DiffSpec {
+                base: "HEAD",
+                staged: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            files
+                .iter()
+                .any(|f| f.path == "src/tracked.rs" && f.skipped_worktree)
+        );
+        for name in ["leak.rs", "alias.rs", "huge.rs"] {
+            let file = files.iter().find(|f| f.path == name).unwrap();
+            assert!(file.skipped_worktree && !file.parsed);
+            assert!(file.symbols.is_empty());
+        }
+        let all = summary(&files);
+        assert!(all.iter().any(|s| s.2 == "valid_untracked"));
+        assert!(!all.iter().any(|s| s.2 == "external_secret"));
+        assert!(!all.iter().any(|s| s.0 == "alias.rs"));
+
+        let staged = changed_symbols(
+            &root,
+            DiffSpec {
+                base: "HEAD",
+                staged: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(staged.len(), 1);
+        assert!(staged[0].parsed && !staged[0].skipped_worktree);
+        assert!(summary(&staged).iter().any(|s| s.2 == "staged_only"));
+        assert!(!summary(&staged).iter().any(|s| s.2 == "external_secret"));
+
+        // Verify the MCP Workspace formatter marks paths skipped rather than
+        // reporting zero fake line counts or hiding them.
+        let ws = crate::mcp::Workspace::new(&root).unwrap();
+        let result = ws.changed_symbols("HEAD", false).unwrap();
+        for name in ["leak.rs", "alias.rs", "huge.rs"] {
+            assert!(
+                result.contains(&format!("{name} (not parsed): working-tree read skipped")),
+                "{result}"
+            );
+        }
+        assert!(!result.contains("external_secret"), "{result}");
     }
 
     #[test]
