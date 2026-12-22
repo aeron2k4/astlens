@@ -3,6 +3,14 @@
 All notable changes to astlens. Versions follow [Semantic Versioning](https://semver.org/).
 Each entry ends with the commits that made it.
 
+## 0.9.1 (2026-12-22)
+
+### Fixed
+
+- Refuse working-tree symlinks and paths outside the selected workspace in changed-symbol reports, including untracked files. Bound line counting and preserve Git blob reads for staged changes.
+- Keep `update --check` read-only; reject overlapping exact-text replacements and preserve mixed line endings (PR #6).
+- Update serde_json, serde and pin-project-lite to supported versions (PR #6).
+
 ## 0.9.0 (2026-12-06)
 
 ### Added

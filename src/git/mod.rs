@@ -279,6 +279,7 @@ pub fn diff(root: &Path, base: &str, staged: bool) -> Result<Vec<FileDiff>> {
         "--dst-prefix=b/",
         "--no-color",
         "--no-ext-diff",
+        "--no-textconv",
         "--no-renames",
         "--unified=0",
         "--relative",

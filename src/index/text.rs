@@ -232,13 +232,12 @@ pub(super) enum Unread {
     Other,
 }
 
-pub(super) fn read_text(path: &Path) -> Result<String, Unread> {
+#[cfg(test)]
+fn read_text(path: &Path) -> Result<String, Unread> {
     read_text_bounded(path, MAX_FILE_BYTES)
 }
 
 fn read_text_bounded(path: &Path, max_bytes: u64) -> Result<String, Unread> {
-    use std::io::Read as _;
-
     let meta = std::fs::metadata(path).map_err(|_| Unread::Other)?;
     if !meta.is_file() {
         return Err(Unread::Other);
@@ -247,6 +246,12 @@ fn read_text_bounded(path: &Path, max_bytes: u64) -> Result<String, Unread> {
         return Err(Unread::Oversized);
     }
     let file = std::fs::File::open(path).map_err(|_| Unread::Other)?;
+    read_text_file(file, max_bytes)
+}
+
+/// Read a file that was already opened and checked by the caller.
+pub(super) fn read_text_file(file: std::fs::File, max_bytes: u64) -> Result<String, Unread> {
+    use std::io::Read as _;
     let meta = file.metadata().map_err(|_| Unread::Other)?;
     if !meta.is_file() {
         return Err(Unread::Other);

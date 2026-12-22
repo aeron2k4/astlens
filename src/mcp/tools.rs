@@ -1381,6 +1381,13 @@ impl Workspace {
         for f in &files {
             let shown = self.display_in(&root, &dir_path.join(&f.path));
             if !f.parsed {
+                if f.skipped_worktree {
+                    let _ = writeln!(
+                        out,
+                        "{shown} (not parsed): working-tree read skipped (unsafe path, unreadable or oversized)"
+                    );
+                    continue;
+                }
                 let _ = writeln!(out, "{shown} (not parsed): {} changed lines", f.other_lines);
                 continue;
             }
