@@ -3,6 +3,18 @@
 All notable changes to astlens. Versions follow [Semantic Versioning](https://semver.org/).
 Each entry ends with the commits that made it.
 
+## 0.10.0 (2026-12-22)
+
+### Changed
+
+- Walk capped file lists once while preserving deterministic ordering and ignore rules.
+- Reuse bounded, watched path inventories on supported local Linux filesystems; rescan when freshness is uncertain.
+- Cache map ranks by verified contents, scope, limits and focus; retry omitted reads and report incomplete results.
+- Validate source identity for parse-cache reuse, including same-length edits restoring mtime on ordinary Unix filesystems.
+- Add a real MCP stdio benchmark with mutation probes, median/p95 and restart timings. See BENCHMARKS.md for measured warm improvements and restart tradeoffs.
+
+Call graphs and guarded multi-file editing remain future milestones.
+
 ## 0.9.1 (2026-12-22)
 
 ### Fixed

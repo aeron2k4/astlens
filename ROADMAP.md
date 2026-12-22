@@ -2,7 +2,7 @@
 
 Astlens is a local-first AST-aware MCP server for coding agents. The priorities are safe code edits, lower token use, and responsive navigation on large workspaces. The server remains a single Rust binary, with no required network service, account, embeddings, or LLM.
 
-This roadmap replaces the v0.8.0 handoff. The released version is v0.9.0; Lua, PHP, Kotlin, Swift and Dart are already supported. Work is staged in small, independently reviewable changes. A milestone is not complete until its acceptance checks pass.
+This roadmap replaces the v0.8.0 handoff. Version v0.9.1 is published on crates.io; Lua, PHP, Kotlin, Swift and Dart are already supported. Work is staged in small, independently reviewable changes. A milestone is not complete until its acceptance checks pass.
 
 ## v0.9.1 — patch and workspace safety
 
