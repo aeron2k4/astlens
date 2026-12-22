@@ -3,48 +3,56 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail};
-use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
+use ignore::{DirEntry, WalkBuilder};
 use serde::Serialize;
+
+pub mod inventory;
 
 const MAX_BLOB_BYTES: usize = 2 * 1024 * 1024;
 
 /// List files under `root`, honouring `.gitignore`, `.ignore` and git
-/// excludes. Paths are relative to `root` and sorted. Stops after `limit`.
-///
-/// The tree is walked on all cores. When it holds more than `limit` files,
-/// which of them a parallel walk reaches first varies from run to run, so it
-/// is walked again in order: the result is always the first `limit` files.
+/// excludes. Paths are relative to `root`, ordered by path components.
+/// Walk once in that order and stop at the limit, rather than cutting a
+/// parallel walk at an arbitrary point and walking the same tree again.
 pub fn list_files(root: &Path, limit: usize) -> Vec<PathBuf> {
-    if let Some(mut files) = list_all_in_parallel(root, limit) {
-        files.sort_by_cached_key(|p| sort_key(p));
-        return files;
-    }
-    let mut files: Vec<PathBuf> = walker(root)
-        .sort_by_file_path(|a, b| a.cmp(b))
-        .build()
-        .filter_map(|entry| file_path(root, entry))
-        .take(limit)
-        .collect();
-    files.sort_by_cached_key(|p| sort_key(p));
-    files
+    ordered_walk(root, limit, |_| {}).0
 }
 
-/// A key whose byte order is the order of `Path::cmp`, component by
-/// component, for the clean relative paths a walk gives: the bytes, with each
-/// separator as the lowest. Comparing those is several times faster than
-/// splitting both paths into components at every comparison.
-fn sort_key(path: &Path) -> Vec<u8> {
-    let mut key = path.as_os_str().as_encoded_bytes().to_vec();
-    for c in &mut key {
-        if *c == b'/' || *c == std::path::MAIN_SEPARATOR as u8 {
-            *c = 0;
+/// Walk in deterministic depth-first path order. An observer records reached
+/// directories for inventory validation. Errors must not seed an inventory.
+fn ordered_walk(
+    root: &Path,
+    limit: usize,
+    mut observe: impl FnMut(&DirEntry),
+) -> (Vec<PathBuf>, bool) {
+    let mut files = Vec::new();
+    let mut reliable = true;
+    if limit == 0 {
+        return (files, reliable);
+    }
+    for entry in walker(root).sort_by_file_path(|a, b| a.cmp(b)).build() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                tracing::debug!(%err, "skipping unreadable entry");
+                reliable = false;
+                continue;
+            }
+        };
+        reliable &= entry.error().is_none();
+        observe(&entry);
+        if entry.file_type().is_some_and(|t| t.is_file())
+            && let Ok(path) = entry.path().strip_prefix(root)
+        {
+            files.push(path.to_path_buf());
+            if files.len() == limit {
+                break;
+            }
         }
     }
-    key
+    (files, reliable)
 }
 
 fn walker(root: &Path) -> WalkBuilder {
@@ -57,84 +65,6 @@ fn walker(root: &Path) -> WalkBuilder {
         // Respect .gitignore even outside a git repository.
         .require_git(false);
     builder
-}
-
-/// The path relative to `root` of a walked entry that is a file.
-fn file_path(root: &Path, entry: Result<DirEntry, ignore::Error>) -> Option<PathBuf> {
-    let entry = entry
-        .inspect_err(|err| tracing::debug!(%err, "skipping unreadable entry"))
-        .ok()?;
-    if !entry.file_type().is_some_and(|t| t.is_file()) {
-        return None;
-    }
-    entry.path().strip_prefix(root).ok().map(Path::to_path_buf)
-}
-
-/// Every file under `root`, unsorted, or `None` once there are more than
-/// `limit`.
-fn list_all_in_parallel(root: &Path, limit: usize) -> Option<Vec<PathBuf>> {
-    let shared = Collected {
-        root,
-        limit,
-        count: AtomicUsize::new(0),
-        files: Mutex::new(Vec::new()),
-    };
-    walker(root).build_parallel().visit(&mut &shared);
-    if shared.count.into_inner() > limit {
-        return None;
-    }
-    Some(
-        shared
-            .files
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner),
-    )
-}
-
-struct Collected<'a> {
-    root: &'a Path,
-    limit: usize,
-    count: AtomicUsize,
-    files: Mutex<Vec<PathBuf>>,
-}
-
-impl<'s> ParallelVisitorBuilder<'s> for &'s Collected<'s> {
-    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
-        Box::new(Collector {
-            shared: self,
-            local: Vec::new(),
-        })
-    }
-}
-
-/// One walker thread's files, handed over when the thread is done.
-struct Collector<'s> {
-    shared: &'s Collected<'s>,
-    local: Vec<PathBuf>,
-}
-
-impl ParallelVisitor for Collector<'_> {
-    fn visit(&mut self, entry: Result<DirEntry, ignore::Error>) -> WalkState {
-        let Some(path) = file_path(self.shared.root, entry) else {
-            return WalkState::Continue;
-        };
-        if self.shared.count.fetch_add(1, Ordering::Relaxed) >= self.shared.limit {
-            return WalkState::Quit;
-        }
-        self.local.push(path);
-        WalkState::Continue
-    }
-}
-
-impl Drop for Collector<'_> {
-    fn drop(&mut self) {
-        let mut files = self
-            .shared
-            .files
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        files.append(&mut self.local);
-    }
 }
 
 /// Git blob object id of `content`, identical to `git hash-object`.
@@ -579,8 +509,7 @@ mod tests {
         expected.sort();
         assert_eq!(all, expected);
         assert_eq!(all[..2], [PathBuf::from("a/b/c"), PathBuf::from("a/z")]);
-        // Past the limit the walk is redone in order, not cut where the
-        // parallel threads happened to be.
+        // A capped walk keeps the ordered prefix, independent of file creation order.
         for limit in 1..all.len() {
             assert_eq!(list_files(root, limit), all[..limit], "limit {limit}");
         }

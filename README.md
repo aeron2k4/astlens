@@ -12,7 +12,7 @@ C#, GDScript, Ruby, Lua (`.lua`), PHP (`.php`), Kotlin (`.kt`, `.kts`), Swift
 
 ## Performance
 
-On the Go 1.27.3 standard library (8,236 source files, 82 MB), with a warm cache:
+Historical baseline: on the Go 1.27.3 standard library (8,236 source files, 82 MB), with a warm cache:
 
 - `search_symbols`: 15 ms; after a restart, 96 ms from the on-disk store
   versus 2.4 s cold.
@@ -28,10 +28,23 @@ On the Go 1.27.3 standard library (8,236 source files, 82 MB), with a warm cache
 - The server answers `initialize` in ~3 ms. After searches over the whole
   corpus it holds ~240 MB resident with the on-disk store (~410 MB without).
 
-On the Linux kernel (66,075 files, 1 GB), a warm `search_symbols` over the
+Historical baseline: on the Linux kernel (66,075 files, 1 GB), a warm `search_symbols` over the
 whole tree takes 179 ms, `find_references` 281 ms and `codebase_map` 3.5 s.
 The server walks 20,000 files by default; raise `ASTLENS_MAX_FILES` for a tree
 that large.
+
+Capped walks keep a deterministic path-ordered prefix. On supported local
+Linux filesystems, unchanged directory inventories may be reused briefly
+across tool calls, invalidated by inotify events and reconciled every five
+seconds. Unsupported filesystems, watch failures, gitdir indirections and
+uncertain ignore rules fall back to a fresh scan. This is a path-list
+optimization, not a transactional filesystem snapshot; source content is
+validated separately by the parse cache.
+
+Development MCP measurements for the v0.10 cache work on Go 1.27.5
+showed warm p50 search 15.05 → 6.03 ms, references 13.14 → 4.97 ms,
+and map 247.62 → 19.63 ms. First search after restart slowed from
+116.31 to 170.11 ms. See the benchmark methodology and limitations below.
 
 Full results for Go, CPython, tokio, the Linux kernel and VS Code are in
 [`BENCHMARKS.md`](BENCHMARKS.md).

@@ -8,7 +8,8 @@ use serde::Serialize;
 use super::cache::ParseCache;
 use super::mentions;
 use super::{
-    DEFAULT_MAX_FILES, Found, enclosing_symbol, files_under, line_excerpt, par_flat_map, slash_path,
+    DEFAULT_MAX_FILES, Found, enclosing_symbol, files_under_cached, line_excerpt, par_flat_map,
+    slash_path,
 };
 use crate::ast::parser::{self, Lang, SymbolKind};
 
@@ -218,7 +219,7 @@ pub fn find_references(
         .strip_suffix('=')
         .filter(|w| w.ends_with(parser::is_ident_char))
         .unwrap_or(name);
-    let (files, truncated) = files_under(root, dir, opts.max_files);
+    let (files, truncated) = files_under_cached(root, dir, opts.max_files, cache);
     let files: Vec<_> = files
         .into_iter()
         .filter(|p| Lang::from_path(p).is_some())

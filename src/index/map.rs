@@ -18,17 +18,22 @@
 //! shallowest of them, which hold the core of most projects, rather than
 //! from the first ones in path order.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-use super::cache::{CachedFile, ParseCache};
+use sha2::{Digest, Sha256};
+
+use super::cache::{CachedFile, ParseCache, content_digest};
+#[cfg(test)]
+use super::files_under;
 use super::mentions::{self, Mentions};
 use super::names::{Reach, SymbolNames};
-use super::{DEFAULT_MAX_FILES, files_under, par_ranges, slash_path};
+use super::worktree::WorktreeRoot;
+use super::{DEFAULT_MAX_FILES, files_under_cached, par_ranges, slash_path};
 use crate::ast::parser::{Lang, Symbol, SymbolKind, is_ident_char};
 use crate::ast::pruner::estimate_tokens;
 
@@ -65,6 +70,135 @@ const MIN_LINE_TOKENS: usize = 3;
 /// Files listed per file mapped, to pick the shallowest source files of a
 /// tree too large to map whole.
 const LISTED_PER_MAPPED: usize = 8;
+/// MCP caps map requests at 100,000 tokens. Keep the candidate prefix needed
+/// for any such request; larger direct library requests can build uncached.
+const CACHED_TOKEN_LIMIT: usize = 100_000;
+const MAX_RANK_ENTRIES: usize = 4;
+
+type RankEntry = ([u8; 32], Arc<RankPlan>);
+type VerifiedNames = (Arc<SymbolNames>, [u8; 32]);
+
+#[derive(Default)]
+pub(crate) struct RankCache {
+    entries: Mutex<VecDeque<RankEntry>>,
+    hits: AtomicU64,
+    builds: AtomicU64,
+}
+
+struct RankPlan {
+    ranks: Vec<f64>,
+    candidates: Vec<Candidate>,
+    notes: String,
+}
+
+impl RankPlan {
+    fn weight(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.ranks.capacity() * std::mem::size_of::<f64>()
+            + self.candidates.capacity() * std::mem::size_of::<Candidate>()
+            + self.notes.capacity()
+    }
+}
+
+impl RankCache {
+    pub(crate) fn stats(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.builds.load(Ordering::Relaxed),
+        )
+    }
+
+    fn get(&self, key: &[u8; 32]) -> Option<Arc<RankPlan>> {
+        let mut entries = self.entries.lock().ok()?;
+        let at = entries.iter().position(|(k, _)| k == key)?;
+        let entry = entries.remove(at)?;
+        let plan = Arc::clone(&entry.1);
+        entries.push_back(entry);
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Some(plan)
+    }
+
+    fn put(&self, key: [u8; 32], plan: Arc<RankPlan>, budget: usize) {
+        let weight = plan.weight();
+        if weight > budget {
+            return;
+        }
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        if let Some(at) = entries.iter().position(|(k, _)| *k == key) {
+            entries.remove(at);
+        }
+        let mut used: usize = entries.iter().map(|(_, plan)| plan.weight()).sum();
+        while !entries.is_empty()
+            && (used.saturating_add(weight) > budget || entries.len() >= MAX_RANK_ENTRIES)
+        {
+            used -= entries.pop_front().expect("nonempty").1.weight();
+        }
+        entries.push_back((key, plan));
+    }
+}
+
+/// Length-prefix variable fields so different path/focus combinations cannot
+/// collide through concatenation. Raw normalized focus order is preserved by
+/// Focus::resolve; reordering can change its unmatched-focus notes.
+fn key_field(hasher: &mut Sha256, field: &[u8]) {
+    hasher.update((field.len() as u64).to_le_bytes());
+    hasher.update(field);
+}
+
+/// The selected corpus includes files omitted on a current read/parse failure.
+/// Each is attempted anew next time; any recovery changes this fingerprint.
+fn input_key(paths: &[PathBuf], loaded: &[Option<VerifiedNames>]) -> [u8; 32] {
+    let mut key = Sha256::new();
+    key.update((paths.len() as u64).to_le_bytes());
+    for (path, result) in paths.iter().zip(loaded) {
+        key_field(&mut key, path.as_os_str().as_encoded_bytes());
+        if let Some((_, digest)) = result {
+            key.update([1]);
+            key.update(digest);
+        } else {
+            key.update([0]);
+        }
+    }
+    key.finalize().into()
+}
+
+fn rank_key(
+    root: &Path,
+    dir: &Path,
+    max_files: usize,
+    inputs: &[u8; 32],
+    focus: &Focus,
+    notes: &str,
+) -> Option<[u8; 32]> {
+    let mut key = Sha256::new();
+    key_field(&mut key, b"astlens-map-rank-v1");
+    key_field(
+        &mut key,
+        root.canonicalize().ok()?.as_os_str().as_encoded_bytes(),
+    );
+    key_field(
+        &mut key,
+        dir.canonicalize().ok()?.as_os_str().as_encoded_bytes(),
+    );
+    key.update((max_files as u64).to_le_bytes());
+    key.update(inputs);
+    key.update((focus.files.len() as u64).to_le_bytes());
+    for &file in &focus.files {
+        key.update((file as u64).to_le_bytes());
+    }
+    key.update((focus.idents.len() as u64).to_le_bytes());
+    for ident in &focus.idents {
+        key.update(ident.to_le_bytes());
+    }
+    key.update((focus.unmatched.len() as u64).to_le_bytes());
+    for raw in &focus.unmatched {
+        key_field(&mut key, raw.as_bytes());
+    }
+    key_field(&mut key, notes.as_bytes());
+    Some(key.finalize().into())
+}
 
 #[derive(Debug, Clone)]
 pub struct MapOptions {
@@ -85,6 +219,34 @@ impl Default for MapOptions {
     }
 }
 
+/// Pin a directory handle for map source reads. Workspace maps are always
+/// anchored at the registered workspace root; a read-only library scope
+/// outside it has its own resolved directory.
+struct MapAccess<'a> {
+    base: &'a Path,
+    anchor: WorktreeRoot,
+}
+
+impl<'a> MapAccess<'a> {
+    fn new(root: &'a Path, dir: &'a Path) -> Option<Self> {
+        let base = if dir.starts_with(root) {
+            root
+        } else if dir.is_file() {
+            dir.parent()?
+        } else {
+            dir
+        };
+        Some(Self {
+            base,
+            anchor: WorktreeRoot::new(base)?,
+        })
+    }
+
+    fn open(&self, path: &Path) -> Option<std::fs::File> {
+        self.anchor.open(path.strip_prefix(self.base).ok()?)
+    }
+}
+
 /// The map of the supported files under `dir`; see the module docs.
 pub fn codebase_map(root: &Path, dir: &Path, cache: &ParseCache, opts: &MapOptions) -> String {
     let prefix = dir.strip_prefix(root).unwrap_or(dir).to_path_buf();
@@ -93,7 +255,7 @@ pub fn codebase_map(root: &Path, dir: &Path, cache: &ParseCache, opts: &MapOptio
         p => p,
     };
     let listed = opts.max_files.saturating_mul(LISTED_PER_MAPPED);
-    let (files, unlisted) = files_under(root, dir, listed);
+    let (files, unlisted) = files_under_cached(root, dir, listed, cache);
     let files: Vec<PathBuf> = files
         .into_iter()
         .filter(|p| Lang::from_path(p).is_some())
@@ -112,29 +274,45 @@ pub fn codebase_map(root: &Path, dir: &Path, cache: &ParseCache, opts: &MapOptio
         String::new()
     };
 
+    let Some(access) = MapAccess::new(root, dir) else {
+        return format!("cannot open map scope {shown_dir}\n");
+    };
     let incomplete = AtomicUsize::new(0);
-    let loaded: Vec<Option<Arc<SymbolNames>>> = par_ranges(files.len(), 32, |range| {
+    let loaded: Vec<Option<VerifiedNames>> = par_ranges(files.len(), 32, |range| {
         range
-            .map(|i| match cache.symbol_names(&root.join(&files[i])) {
-                Ok(names) => {
-                    if names.incomplete() {
-                        incomplete.fetch_add(1, Ordering::Relaxed);
+            .map(|i| {
+                let path = root.join(&files[i]);
+                let source = access.open(&path)?;
+                match cache.verified_symbol_names(&path, source) {
+                    Ok((names, digest)) => {
+                        if names.incomplete() {
+                            incomplete.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Some((names, digest))
                     }
-                    Some(names)
-                }
-                Err(err) => {
-                    tracing::debug!(%err, "skipping file in codebase map");
-                    None
+                    Err(err) => {
+                        tracing::debug!(%err, "skipping file in codebase map");
+                        None
+                    }
                 }
             })
             .collect()
     });
-    let (paths, names): (Vec<PathBuf>, Vec<Arc<SymbolNames>>) = files
+    let failed = loaded.iter().filter(|result| result.is_none()).count();
+    let inputs = input_key(&files, &loaded);
+    let (paths, loaded): (Vec<_>, Vec<_>) = files
         .into_iter()
         .zip(loaded)
         .filter_map(|(path, names)| names.map(|n| (path, n)))
         .unzip();
+    let (names, digests): (Vec<_>, Vec<_>) = loaded.into_iter().unzip();
     let mut notes = String::new();
+    if failed > 0 {
+        let _ = writeln!(
+            notes,
+            "… {failed} selected files could not be read or parsed; their symbols are missing"
+        );
+    }
     let incomplete = incomplete.into_inner();
     if incomplete > 0 {
         let _ = writeln!(
@@ -149,8 +327,63 @@ pub fn codebase_map(root: &Path, dir: &Path, cache: &ParseCache, opts: &MapOptio
 
     let slashed: Vec<String> = paths.iter().map(|p| slash_path(p)).collect();
     let focus = Focus::resolve(&opts.focus, &slashed);
-    let tests = TestCode::new(&slashed);
-    let graph = Graph::build(&names, &slashed, &tests, &focus.idents);
+    // Never reuse a ranking from incomplete parses, which can differ across
+    // attempts even for identical bytes. Failed files are omitted and retried
+    // on every request; their current disposition is part of the input key.
+    let key = if incomplete == 0 && opts.max_tokens <= CACHED_TOKEN_LIMIT {
+        rank_key(root, dir, opts.max_files, &inputs, &focus, &notes)
+    } else {
+        None
+    };
+    let plan = key
+        .as_ref()
+        .and_then(|key| cache.map_cache().get(key))
+        .unwrap_or_else(|| {
+            cache.map_cache().builds.fetch_add(1, Ordering::Relaxed);
+            let plan = Arc::new(build_rank_plan(
+                &names,
+                &slashed,
+                &focus,
+                notes,
+                if key.is_some() {
+                    CACHED_TOKEN_LIMIT
+                } else {
+                    opts.max_tokens
+                },
+            ));
+            if let Some(key) = key {
+                cache
+                    .map_cache()
+                    .put(key, Arc::clone(&plan), cache.map_cache_budget());
+            }
+            plan
+        });
+
+    let groups: Vec<String> = paths.iter().map(|p| group_of(p, &prefix)).collect();
+    let map = Renderer {
+        root,
+        cache,
+        slashed: &slashed,
+        groups: &groups,
+        ranks: &plan.ranks,
+        has_symbols: names.iter().map(|n| !n.is_empty()).collect(),
+        shown_dir: &shown_dir,
+        notes: &plan.notes,
+        digests: &digests,
+        access: &access,
+    };
+    map.fit(&paths, &plan.candidates, opts.max_tokens)
+}
+
+fn build_rank_plan(
+    names: &[Arc<SymbolNames>],
+    slashed: &[String],
+    focus: &Focus,
+    mut notes: String,
+    max_tokens: usize,
+) -> RankPlan {
+    let tests = TestCode::new(slashed);
+    let graph = Graph::build(names, slashed, &tests, &focus.idents);
     let mut focus_files = focus.files.clone();
     for &h in &focus.idents {
         for id in graph.named(h) {
@@ -167,20 +400,31 @@ pub fn codebase_map(root: &Path, dir: &Path, cache: &ParseCache, opts: &MapOptio
     }
     let personal = personalization(names.len(), &focus_files);
     let ranks = graph.rank(&personal);
-    let candidates = graph.score_symbols(&names, &ranks, &tests, &focus_files);
+    let mut candidates = graph.score_symbols(names, &ranks, &tests, &focus_files);
+    let order = |a: &Candidate, b: &Candidate| candidate_order(slashed, a, b);
+    let most = (max_tokens / MIN_LINE_TOKENS + 1).min(candidates.len());
+    if candidates.len() > most && most > 0 {
+        candidates.select_nth_unstable_by(most - 1, order);
+    }
+    candidates.truncate(most);
+    candidates.sort_by(order);
+    candidates.shrink_to_fit();
+    RankPlan {
+        ranks,
+        candidates,
+        notes,
+    }
+}
 
-    let groups: Vec<String> = paths.iter().map(|p| group_of(p, &prefix)).collect();
-    let map = Renderer {
-        root,
-        cache,
-        slashed: &slashed,
-        groups: &groups,
-        ranks: &ranks,
-        has_symbols: names.iter().map(|n| !n.is_empty()).collect(),
-        shown_dir: &shown_dir,
-        notes: &notes,
-    };
-    map.fit(&paths, candidates, opts.max_tokens)
+/// The symbol index breaks an otherwise unspecified tie between definitions
+/// on the same line, so a wider cached candidate prefix renders identically
+/// to one scored directly for a smaller budget.
+fn candidate_order(slashed: &[String], a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
+    b.score
+        .total_cmp(&a.score)
+        .then_with(|| slashed[a.file as usize].cmp(&slashed[b.file as usize]))
+        .then(a.line.cmp(&b.line))
+        .then(a.symbol.cmp(&b.symbol))
 }
 
 /// At most `keep` of the sorted `files` under `prefix`, still sorted: the
@@ -1723,6 +1967,8 @@ struct Renderer<'a> {
     has_symbols: Vec<bool>,
     shown_dir: &'a str,
     notes: &'a str,
+    digests: &'a [[u8; 32]],
+    access: &'a MapAccess<'a>,
 }
 
 /// A candidate checked against its parsed file.
@@ -1734,19 +1980,9 @@ struct Picked {
 
 impl Renderer<'_> {
     /// The most symbols, best first, whose rendering fits `max_tokens`.
-    fn fit(&self, paths: &[PathBuf], mut candidates: Vec<Candidate>, max_tokens: usize) -> String {
-        let order = |a: &Candidate, b: &Candidate| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| self.slashed[a.file as usize].cmp(&self.slashed[b.file as usize]))
-                .then(a.line.cmp(&b.line))
-        };
+    fn fit(&self, paths: &[PathBuf], candidates: &[Candidate], max_tokens: usize) -> String {
         let most = (max_tokens / MIN_LINE_TOKENS + 1).min(candidates.len());
-        if candidates.len() > most && most > 0 {
-            candidates.select_nth_unstable_by(most - 1, order);
-        }
-        candidates.truncate(most);
-        candidates.sort_by(order);
+        let candidates = &candidates[..most];
 
         // Only the files of the best candidates are read, for signatures.
         let mut wanted: Vec<u32> = candidates.iter().map(|c| c.file).collect();
@@ -1755,9 +1991,11 @@ impl Renderer<'_> {
         let read: Vec<Option<Arc<CachedFile>>> = par_ranges(wanted.len(), 8, |range| {
             range
                 .map(|i| {
-                    self.cache
-                        .get(&self.root.join(&paths[wanted[i] as usize]))
-                        .ok()
+                    let path = self.root.join(&paths[wanted[i] as usize]);
+                    let source = self.access.open(&path)?;
+                    self.cache.get_verified(&path, source).ok().filter(|file| {
+                        content_digest(file.source.as_bytes()) == self.digests[wanted[i] as usize]
+                    })
                 })
                 .collect()
         });
@@ -1962,6 +2200,164 @@ mod tests {
     fn map(dir: &Path, opts: &MapOptions) -> String {
         let cache = ParseCache::default();
         codebase_map(dir, dir, &cache, opts)
+    }
+
+    #[test]
+    fn ranking_cache_reuses_normalized_focus_across_budgets() {
+        let dir = fixture();
+        let root = dir.path();
+        let cache = ParseCache::default();
+        let mut options = opts(220);
+        options.focus = vec![" ./pkg/core.py/ ".into(), "ConnectionPool".into()];
+        let first = codebase_map(root, root, &cache, &options);
+        assert_eq!(cache.map_stats(), (0, 1));
+        assert_eq!(first, map(root, &options));
+        options.max_tokens = 900;
+        options.focus[0] = "pkg/core.py".into();
+        let wider = codebase_map(root, root, &cache, &options);
+        assert_eq!(cache.map_stats(), (1, 1));
+        assert_eq!(wider, map(root, &options));
+        options.focus = vec!["render_report".into()];
+        let different = codebase_map(root, root, &cache, &options);
+        assert_eq!(cache.map_stats(), (1, 2));
+        assert_eq!(different, map(root, &options));
+    }
+
+    #[test]
+    fn ranking_cache_detects_preserved_size_and_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("source.rs");
+        let before = "pub fn alpha() {}\n";
+        let after = "pub fn bravo() {}\n";
+        assert_eq!(before.len(), after.len());
+        write(root, "source.rs", before);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let cache = ParseCache::default();
+        // Even a previously populated metadata-only parse/name cache is
+        // verified against actual contents before a map can reuse it.
+        cache.symbol_names(&path).unwrap();
+        let opts = opts(200);
+        let initial = codebase_map(root, root, &cache, &opts);
+        assert!(initial.contains("alpha"), "{initial}");
+        assert_eq!(cache.map_stats(), (0, 1));
+        fs::write(&path, after).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        let changed = codebase_map(root, root, &cache, &opts);
+        assert!(changed.contains("bravo"), "{changed}");
+        assert!(!changed.contains("alpha"), "{changed}");
+        assert_eq!(changed, map(root, &opts));
+        assert_eq!(cache.map_stats(), (0, 2));
+        assert_eq!(changed, codebase_map(root, root, &cache, &opts));
+        assert_eq!(cache.map_stats(), (1, 2));
+    }
+
+    #[test]
+    fn ranking_cache_separates_scopes_limits_and_file_sets() {
+        let dir = fixture();
+        let root = dir.path();
+        let cache = ParseCache::default();
+        let mut options = opts(2000);
+        let initial = codebase_map(root, root, &cache, &options);
+        let scope = root.join("tools");
+        let scoped = codebase_map(root, &scope, &cache, &options);
+        assert_eq!(
+            scoped,
+            codebase_map(root, &scope, &ParseCache::default(), &options)
+        );
+        assert_ne!(initial, scoped);
+        options.max_files = 1;
+        let limited = codebase_map(root, root, &cache, &options);
+        assert!(limited.contains("mapped the 1 shallowest"), "{limited}");
+        assert_eq!(cache.map_stats(), (0, 3));
+        options.max_files = DEFAULT_MAX_FILES;
+        assert_eq!(initial, codebase_map(root, root, &cache, &options));
+        assert_eq!(cache.map_stats(), (1, 3));
+        write(root, "tools/fresh.py", "def fresh(): pass\n");
+        let added = codebase_map(root, root, &cache, &options);
+        assert_eq!(added, map(root, &options));
+        assert_ne!(initial, added);
+        assert_eq!(cache.map_stats(), (1, 4));
+        fs::rename(root.join("tools/fresh.py"), root.join("tools/moved.py")).unwrap();
+        let renamed = codebase_map(root, root, &cache, &options);
+        assert_eq!(renamed, map(root, &options));
+        assert_ne!(added, renamed);
+        assert_eq!(cache.map_stats(), (1, 5));
+        fs::remove_file(root.join("tools/moved.py")).unwrap();
+        assert_eq!(initial, codebase_map(root, root, &cache, &options));
+    }
+
+    #[test]
+    fn ranking_cache_retries_failed_inputs_and_skips_small_budgets() {
+        let dir = fixture();
+        let root = dir.path();
+        let bad = root.join("broken.rs");
+        fs::write(&bad, [0xff, 0xff]).unwrap();
+        let cache = ParseCache::default();
+        let options = opts(900);
+        let initial = codebase_map(root, root, &cache, &options);
+        assert!(
+            initial.contains("1 selected files could not be read or parsed"),
+            "{initial}"
+        );
+        assert_eq!(initial, codebase_map(root, root, &cache, &options));
+        assert_eq!(cache.map_stats(), (1, 1));
+        fs::write(&bad, "pub fn recovered() {}\n").unwrap();
+        let recovered = codebase_map(root, root, &cache, &options);
+        assert_eq!(recovered, map(root, &options));
+        assert_eq!(recovered, codebase_map(root, root, &cache, &options));
+        assert_eq!(cache.map_stats(), (2, 2));
+        let small = ParseCache::default().with_max_bytes(256);
+        let uncached = codebase_map(root, root, &small, &options);
+        assert_eq!(uncached, recovered);
+        assert_eq!(uncached, codebase_map(root, root, &small, &options));
+        assert_eq!(small.map_stats(), (0, 2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_map_scope_refuses_symlink_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let outside = dir.path().join("outside.rs");
+        fs::create_dir(&root).unwrap();
+        fs::write(&outside, "pub fn private_target() {}\n").unwrap();
+        let alias = root.join("alias.rs");
+        std::os::unix::fs::symlink(&outside, &alias).unwrap();
+        let out = codebase_map(&root, &alias, &ParseCache::default(), &opts(500));
+        assert!(out.contains("no symbols"), "{out}");
+        assert!(!out.contains("private_target"), "{out}");
+    }
+
+    #[test]
+    fn ranking_cache_evicts_old_entries_with_bounded_count() {
+        let cache = RankCache::default();
+        let plan = || {
+            Arc::new(RankPlan {
+                ranks: vec![1.0],
+                candidates: vec![],
+                notes: String::new(),
+            })
+        };
+        for id in 0..MAX_RANK_ENTRIES as u8 {
+            cache.put([id; 32], plan(), usize::MAX);
+        }
+        assert!(cache.get(&[0; 32]).is_some());
+        cache.put([9; 32], plan(), usize::MAX);
+        assert!(cache.get(&[1; 32]).is_none());
+        assert!(cache.get(&[0; 32]).is_some());
+        assert_eq!(cache.entries.lock().unwrap().len(), MAX_RANK_ENTRIES);
+        let budget = plan().weight();
+        cache.put([10; 32], plan(), budget);
+        assert_eq!(cache.entries.lock().unwrap().len(), 1);
+        cache.put([11; 32], plan(), 0);
+        assert!(cache.get(&[11; 32]).is_none());
     }
 
     fn opts(max_tokens: usize) -> MapOptions {
