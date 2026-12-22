@@ -3,7 +3,7 @@
 All notable changes to astlens. Versions follow [Semantic Versioning](https://semver.org/).
 Each entry ends with the commits that made it.
 
-## 0.9.1 (unreleased)
+## 0.9.1 (2026-12-22)
 
 ### Fixed
 
