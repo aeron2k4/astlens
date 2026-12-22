@@ -24,9 +24,11 @@ use std::time::{Duration, SystemTime};
 use heed::types::Bytes;
 use heed::{Database, Env, EnvOpenOptions};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::ast::parser::{self, Lang, ParseError, ParsedFile};
 use crate::git;
+use crate::index::map::RankCache;
 use crate::index::names::SymbolNames;
 use crate::index::store_format;
 
@@ -367,6 +369,7 @@ struct NamesEntry {
     len: u64,
     weight: usize,
     names: Arc<SymbolNames>,
+    digest: [u8; 32],
 }
 
 /// Default memory budget for cached files: enough for the 82 MB Go standard
@@ -409,6 +412,7 @@ pub struct ParseCache {
     names: RwLock<HashMap<PathBuf, NamesEntry>>,
     /// Sum of the weights of `names`; changed only under its write lock.
     names_bytes: AtomicU64,
+    map_cache: RankCache,
 }
 
 impl Default for ParseCache {
@@ -432,6 +436,7 @@ impl ParseCache {
             counters: Counters::default(),
             names: RwLock::new(HashMap::new()),
             names_bytes: AtomicU64::new(0),
+            map_cache: RankCache::default(),
         }
     }
 
@@ -473,6 +478,19 @@ impl ParseCache {
 
     pub fn inventory_stats(&self) -> crate::git::inventory::InventoryStats {
         self.inventory.stats()
+    }
+
+    /// (hits, builds) of the bounded map ranking cache.
+    pub fn map_stats(&self) -> (u64, u64) {
+        self.map_cache.stats()
+    }
+
+    pub(crate) fn map_cache(&self) -> &RankCache {
+        &self.map_cache
+    }
+
+    pub(crate) fn map_cache_budget(&self) -> usize {
+        (self.max_bytes / 16).min(32 << 20)
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -562,6 +580,50 @@ impl ParseCache {
             return Ok(Arc::clone(&entry.names));
         }
         let file = self.get(path)?;
+        let digest = content_digest(file.source.as_bytes());
+        Ok(self.remember_names(path, len, mtime, &file, digest))
+    }
+
+    /// Map rank reuse requires content identity, not just size and mtime:
+    /// external edits may preserve both, even on a filesystem with precise times.
+    pub(crate) fn verified_symbol_names(
+        &self,
+        path: &Path,
+        source: std::fs::File,
+    ) -> Result<(Arc<SymbolNames>, [u8; 32]), CacheError> {
+        let (len, mtime, bytes) = self.read_open_source(path, source)?;
+        let digest = content_digest(&bytes);
+        if let Ok(names) = self.names.read()
+            && let Some(entry) = names.get(path)
+            && entry.digest == digest
+            && !entry.names.incomplete()
+        {
+            self.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok((Arc::clone(&entry.names), digest));
+        }
+        let file = self.file_from_read(path, len, mtime, bytes, true)?;
+        Ok((self.remember_names(path, len, mtime, &file, digest), digest))
+    }
+
+    /// Re-read a file selected for map rendering so candidates are not paired
+    /// with another version of the source.
+    pub(crate) fn get_verified(
+        &self,
+        path: &Path,
+        source: std::fs::File,
+    ) -> Result<Arc<CachedFile>, CacheError> {
+        let (len, mtime, bytes) = self.read_open_source(path, source)?;
+        self.file_from_read(path, len, mtime, bytes, true)
+    }
+
+    fn remember_names(
+        &self,
+        path: &Path,
+        len: u64,
+        mtime: SystemTime,
+        file: &CachedFile,
+        digest: [u8; 32],
+    ) -> Arc<SymbolNames> {
         let names = Arc::new(SymbolNames::new(&file.parsed, &file.source));
         if let Ok(mut map) = self.names.write() {
             if let Some(old) = map.remove(path) {
@@ -579,11 +641,12 @@ impl ParseCache {
                         len,
                         weight,
                         names: Arc::clone(&names),
+                        digest,
                     },
                 );
             }
         }
-        Ok(names)
+        names
     }
 
     fn tick(&self) -> u64 {
@@ -592,10 +655,6 @@ impl ParseCache {
 
     /// Parsed contents of `path`, served from cache when still fresh.
     pub fn get(&self, path: &Path) -> Result<Arc<CachedFile>, CacheError> {
-        let io_err = |source| CacheError::Io {
-            path: path.to_path_buf(),
-            source,
-        };
         let (len, mtime) = stat(path)?;
 
         if let Ok(entries) = self.entries.read()
@@ -608,6 +667,17 @@ impl ParseCache {
             return Ok(Arc::clone(&entry.file));
         }
 
+        let (len, mtime, bytes) = self.read_source(path)?;
+        self.file_from_read(path, len, mtime, bytes, false)
+    }
+
+    fn read_source(&self, path: &Path) -> Result<(u64, SystemTime, Vec<u8>), CacheError> {
+        let io_err = |source| CacheError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        // Check the path before opening, preserving the original non-file and size checks.
+        let (len, _) = stat(path)?;
         if len > self.max_file_bytes {
             return Err(CacheError::TooLarge {
                 path: path.to_path_buf(),
@@ -615,37 +685,68 @@ impl ParseCache {
                 max: self.max_file_bytes,
             });
         }
-        let (len, mtime, bytes) = {
-            use std::io::Read as _;
+        let file = std::fs::File::open(path).map_err(io_err)?;
+        self.read_open_source(path, file)
+    }
 
-            let file = std::fs::File::open(path).map_err(io_err)?;
-            let meta = file.metadata().map_err(io_err)?;
-            if !meta.is_file() {
-                return Err(CacheError::NotAFile(path.to_path_buf()));
-            }
-            let len = meta.len();
-            let mtime = meta.modified().map_err(io_err)?;
-            if len > self.max_file_bytes {
-                return Err(CacheError::TooLarge {
-                    path: path.to_path_buf(),
-                    len,
-                    max: self.max_file_bytes,
-                });
-            }
-            let cap = (len as usize).min((self.max_file_bytes as usize).saturating_add(1));
-            let mut bytes = Vec::with_capacity(cap);
-            file.take(self.max_file_bytes.saturating_add(1))
-                .read_to_end(&mut bytes)
-                .map_err(io_err)?;
-            if bytes.len() as u64 > self.max_file_bytes {
-                return Err(CacheError::TooLarge {
-                    path: path.to_path_buf(),
-                    len: bytes.len() as u64,
-                    max: self.max_file_bytes,
-                });
-            }
-            (len, mtime, bytes)
+    /// Read an already-open, confined regular file; the path is only its
+    /// cache identity and for errors, never reopened here.
+    fn read_open_source(
+        &self,
+        path: &Path,
+        file: std::fs::File,
+    ) -> Result<(u64, SystemTime, Vec<u8>), CacheError> {
+        use std::io::Read as _;
+        let io_err = |source| CacheError::Io {
+            path: path.to_path_buf(),
+            source,
         };
+        let meta = file.metadata().map_err(io_err)?;
+        if !meta.is_file() {
+            return Err(CacheError::NotAFile(path.to_path_buf()));
+        }
+        let len = meta.len();
+        let mtime = meta.modified().map_err(io_err)?;
+        if len > self.max_file_bytes {
+            return Err(CacheError::TooLarge {
+                path: path.to_path_buf(),
+                len,
+                max: self.max_file_bytes,
+            });
+        }
+        let cap = (len as usize).min((self.max_file_bytes as usize).saturating_add(1));
+        let mut bytes = Vec::with_capacity(cap);
+        file.take(self.max_file_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(io_err)?;
+        if bytes.len() as u64 > self.max_file_bytes {
+            return Err(CacheError::TooLarge {
+                path: path.to_path_buf(),
+                len: bytes.len() as u64,
+                max: self.max_file_bytes,
+            });
+        }
+        Ok((bytes.len() as u64, mtime, bytes))
+    }
+
+    fn file_from_read(
+        &self,
+        path: &Path,
+        len: u64,
+        mtime: SystemTime,
+        bytes: Vec<u8>,
+        verify: bool,
+    ) -> Result<Arc<CachedFile>, CacheError> {
+        if verify
+            && let Ok(entries) = self.entries.read()
+            && let Some(entry) = entries.get(path)
+            && !entry.file.parsed.incomplete
+            && entry.file.source.as_bytes() == bytes
+        {
+            entry.last_used.store(self.tick(), Ordering::Relaxed);
+            self.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Arc::clone(&entry.file));
+        }
         let blob = self.store.as_ref().map(|_| git::blob_hash(&bytes));
         let source = String::from_utf8(bytes).map_err(|_| CacheError::NotUtf8(path.into()))?;
 
@@ -697,6 +798,11 @@ impl ParseCache {
         }
         Ok(file)
     }
+}
+
+/// Fingerprint exactly the bytes used to construct a parsed entry.
+pub(crate) fn content_digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
 impl Drop for ParseCache {

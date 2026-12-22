@@ -83,6 +83,8 @@ struct CorpusReport {
     text_regex_ms: f64,
     map_first: Duration,
     map_warm_ms: f64,
+    map_cache_hits: u64,
+    map_rank_builds: u64,
     map_tokens: usize,
     map_symbols: usize,
     map_files: usize,
@@ -213,6 +215,7 @@ fn bench_corpus(name: &str, root: &Path) -> CorpusReport {
         map::codebase_map(root, root, &cache, &map_opts);
         map_warm.push(ms(start.elapsed()));
     }
+    let (map_cache_hits, map_rank_builds) = cache.map_stats();
     // A file's line, then its symbols indented under it; the first line
     // is the summary and the footer starts with an ellipsis.
     let body = || {
@@ -249,6 +252,8 @@ fn bench_corpus(name: &str, root: &Path) -> CorpusReport {
         text_regex_ms,
         map_first,
         map_warm_ms: median(map_warm),
+        map_cache_hits,
+        map_rank_builds,
         map_tokens: estimate_tokens(&map_text),
         map_symbols,
         map_files,
@@ -403,14 +408,16 @@ fn render(reports: &[CorpusReport], startup: f64) -> String {
         "\n## Codebase map\n\n`codebase_map` of the whole corpus with the default `max_tokens` of {MAP_BUDGET}, \
          on the parse cache the searches above filled.\n\n"
     ));
-    out.push_str("| Corpus | First map | Repeat (median) | Symbols shown | Files shown | Map tokens | Every outline / map |\n");
-    out.push_str("|---|---:|---:|---:|---:|---:|---:|\n");
+    out.push_str("| Corpus | First map | Repeat (median) | Rank hits / builds | Symbols shown | Files shown | Map tokens | Every outline / map |\n");
+    out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|\n");
     for r in reports {
         out.push_str(&format!(
-            "| {} | {:.1} ms | {:.1} ms | {} | {} | {} | {:.0}× ({} tokens) |\n",
+            "| {} | {:.1} ms | {:.1} ms | {} / {} | {} | {} | {} | {:.0}× ({} tokens) |\n",
             r.name,
             ms(r.map_first),
             r.map_warm_ms,
+            r.map_cache_hits,
+            r.map_rank_builds,
             r.map_symbols,
             r.map_files,
             r.map_tokens,
@@ -433,7 +440,8 @@ fn render(reports: &[CorpusReport], startup: f64) -> String {
          - **`find_references`**: identifier tokens named QUERY, definitions included; looked up in the identifier offsets recorded at parse time (warm cache).\n\
          - **Word matches dropped**: whole-word text matches that are not references (comments, strings, docs, non-source files).\n\
          - **`search_text` regex**: one run of `{TEXT_REGEX}` over every text file.\n\
-         - **First map**: walks the tree, reads every file's names and mentions from the cache, builds the graph, ranks it and prints the best symbols.\n\
+         - **First map**: walks the tree, verifies each selected file's content, builds the graph, ranks it and prints the best symbols.\n\
+         - **Repeat map**: verifies content again and reuses bounded ranks/candidates when the selected corpus and focus match; rank hits/builds show whether a cache hit occurred.\n\
          - **Every outline / map**: how many times more tokens `get_file_outline` of every file takes than the map.\n",
     ));
     out
