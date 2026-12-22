@@ -193,7 +193,8 @@ fn mutation_probe(client: &mut Client, root: &Path) -> Result<()> {
         Ok(client
             .tool("search_symbols", json!({"query":name,"limit":8}))?
             .0
-            .contains(name))
+            .lines()
+            .any(|line| line.starts_with("astlens_freshness_probe.rs:") && line.contains(name)))
     };
     ensure!(
         !search(client, "freshness_a")?,
