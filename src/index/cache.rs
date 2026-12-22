@@ -1,7 +1,8 @@
 //! Two-level parse cache.
 //!
 //! 1. In memory: files are parsed on first request and served from memory
-//!    while their modification time and size are unchanged.
+//!    while a file identity stamp is unchanged on Unix; on other platforms
+//!    the source bytes are verified before reusing cached data.
 //! 2. On disk (optional): a [`PersistentStore`] backed by LMDB (memory-mapped
 //!    via `heed`), in a directory of its own per version of the stored
 //!    format, keeps parse results across restarts, keyed by absolute path
@@ -30,6 +31,7 @@ use crate::ast::parser::{self, Lang, ParseError, ParsedFile};
 use crate::git;
 use crate::index::map::RankCache;
 use crate::index::names::SymbolNames;
+use crate::index::stamp::FileStamp;
 use crate::index::store_format;
 
 /// Changes with the crate version so stale formats or grammar changes never
@@ -357,16 +359,14 @@ impl CachedFile {
 }
 
 struct Entry {
-    mtime: SystemTime,
-    len: u64,
+    stamp: FileStamp,
     last_used: AtomicU64,
     weight: usize,
     file: Arc<CachedFile>,
 }
 
 struct NamesEntry {
-    mtime: SystemTime,
-    len: u64,
+    stamp: FileStamp,
     weight: usize,
     names: Arc<SymbolNames>,
     digest: [u8; 32],
@@ -564,45 +564,62 @@ impl ParseCache {
         }
     }
 
-    /// The symbol names of `path`, from memory while its modification time
-    /// and size are unchanged, otherwise from [`Self::get`]. Once the names
+    /// The symbol names of `path`, from memory while its trustworthy file
+    /// stamp is unchanged, otherwise after checking source bytes. Once the names
     /// budget is full, the names of further files are not kept: a search that
     /// walks more files than fit then still finds the first ones in memory,
     /// where evicting the oldest would leave it none.
     pub fn symbol_names(&self, path: &Path) -> Result<Arc<SymbolNames>, CacheError> {
-        let (len, mtime) = stat(path)?;
+        let observed = stat(path)?;
         if let Ok(names) = self.names.read()
             && let Some(entry) = names.get(path)
-            && entry.mtime == mtime
-            && entry.len == len
+            && entry.stamp.can_reuse(observed)
         {
             self.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(Arc::clone(&entry.names));
         }
-        let file = self.get(path)?;
-        let digest = content_digest(file.source.as_bytes());
-        Ok(self.remember_names(path, len, mtime, &file, digest))
+        let (stamp, bytes) = self.read_source(path, observed)?;
+        Ok(self.names_from_read(path, stamp, bytes)?.0)
     }
 
-    /// Map rank reuse requires content identity, not just size and mtime:
-    /// external edits may preserve both, even on a filesystem with precise times.
+    /// Map rank reuse requires content identity, not just metadata: external
+    /// edits may preserve size/mtime and unusual filesystems can have weak
+    /// stamps. Consume the already-open, confined source handle.
     pub(crate) fn verified_symbol_names(
         &self,
         path: &Path,
         source: std::fs::File,
     ) -> Result<(Arc<SymbolNames>, [u8; 32]), CacheError> {
-        let (len, mtime, bytes) = self.read_open_source(path, source)?;
+        let (stamp, bytes) = self.read_open_source(path, source)?;
+        self.names_from_read(path, stamp, bytes)
+    }
+
+    fn names_from_read(
+        &self,
+        path: &Path,
+        stamp: FileStamp,
+        bytes: Vec<u8>,
+    ) -> Result<(Arc<SymbolNames>, [u8; 32]), CacheError> {
         let digest = content_digest(&bytes);
-        if let Ok(names) = self.names.read()
-            && let Some(entry) = names.get(path)
-            && entry.digest == digest
-            && !entry.names.incomplete()
-        {
+        let cached = self.names.read().ok().and_then(|names| {
+            names
+                .get(path)
+                .filter(|entry| entry.digest == digest && !entry.names.incomplete())
+                .map(|entry| (entry.stamp, Arc::clone(&entry.names)))
+        });
+        if let Some((old, names)) = cached {
+            if old != stamp
+                && let Ok(mut map) = self.names.write()
+                && let Some(entry) = map.get_mut(path)
+                && Arc::ptr_eq(&entry.names, &names)
+            {
+                entry.stamp = stamp;
+            }
             self.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok((Arc::clone(&entry.names), digest));
+            return Ok((names, digest));
         }
-        let file = self.file_from_read(path, len, mtime, bytes, true)?;
-        Ok((self.remember_names(path, len, mtime, &file, digest), digest))
+        let file = self.file_from_read(path, stamp, bytes)?;
+        Ok((self.remember_names(path, stamp, &file, digest), digest))
     }
 
     /// Re-read a file selected for map rendering so candidates are not paired
@@ -612,15 +629,14 @@ impl ParseCache {
         path: &Path,
         source: std::fs::File,
     ) -> Result<Arc<CachedFile>, CacheError> {
-        let (len, mtime, bytes) = self.read_open_source(path, source)?;
-        self.file_from_read(path, len, mtime, bytes, true)
+        let (stamp, bytes) = self.read_open_source(path, source)?;
+        self.file_from_read(path, stamp, bytes)
     }
 
     fn remember_names(
         &self,
         path: &Path,
-        len: u64,
-        mtime: SystemTime,
+        stamp: FileStamp,
         file: &CachedFile,
         digest: [u8; 32],
     ) -> Arc<SymbolNames> {
@@ -637,8 +653,7 @@ impl ParseCache {
                 map.insert(
                     path.to_path_buf(),
                     NamesEntry {
-                        mtime,
-                        len,
+                        stamp,
                         weight,
                         names: Arc::clone(&names),
                         digest,
@@ -655,33 +670,33 @@ impl ParseCache {
 
     /// Parsed contents of `path`, served from cache when still fresh.
     pub fn get(&self, path: &Path) -> Result<Arc<CachedFile>, CacheError> {
-        let (len, mtime) = stat(path)?;
-
+        let observed = stat(path)?;
         if let Ok(entries) = self.entries.read()
             && let Some(entry) = entries.get(path)
-            && entry.mtime == mtime
-            && entry.len == len
+            && entry.stamp.can_reuse(observed)
         {
             entry.last_used.store(self.tick(), Ordering::Relaxed);
             self.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(Arc::clone(&entry.file));
         }
-
-        let (len, mtime, bytes) = self.read_source(path)?;
-        self.file_from_read(path, len, mtime, bytes, false)
+        let (stamp, bytes) = self.read_source(path, observed)?;
+        self.file_from_read(path, stamp, bytes)
     }
 
-    fn read_source(&self, path: &Path) -> Result<(u64, SystemTime, Vec<u8>), CacheError> {
+    fn read_source(
+        &self,
+        path: &Path,
+        observed: FileStamp,
+    ) -> Result<(FileStamp, Vec<u8>), CacheError> {
         let io_err = |source| CacheError::Io {
             path: path.to_path_buf(),
             source,
         };
         // Check the path before opening, preserving the original non-file and size checks.
-        let (len, _) = stat(path)?;
-        if len > self.max_file_bytes {
+        if observed.len > self.max_file_bytes {
             return Err(CacheError::TooLarge {
                 path: path.to_path_buf(),
-                len,
+                len: observed.len,
                 max: self.max_file_bytes,
             });
         }
@@ -695,7 +710,7 @@ impl ParseCache {
         &self,
         path: &Path,
         file: std::fs::File,
-    ) -> Result<(u64, SystemTime, Vec<u8>), CacheError> {
+    ) -> Result<(FileStamp, Vec<u8>), CacheError> {
         use std::io::Read as _;
         let io_err = |source| CacheError::Io {
             path: path.to_path_buf(),
@@ -705,18 +720,18 @@ impl ParseCache {
         if !meta.is_file() {
             return Err(CacheError::NotAFile(path.to_path_buf()));
         }
-        let len = meta.len();
-        let mtime = meta.modified().map_err(io_err)?;
-        if len > self.max_file_bytes {
+        let stamp = FileStamp::from_metadata(&meta).map_err(io_err)?;
+        if stamp.len > self.max_file_bytes {
             return Err(CacheError::TooLarge {
                 path: path.to_path_buf(),
-                len,
+                len: stamp.len,
                 max: self.max_file_bytes,
             });
         }
-        let cap = (len as usize).min((self.max_file_bytes as usize).saturating_add(1));
+        let cap = (stamp.len as usize).min((self.max_file_bytes as usize).saturating_add(1));
         let mut bytes = Vec::with_capacity(cap);
-        file.take(self.max_file_bytes.saturating_add(1))
+        (&file)
+            .take(self.max_file_bytes.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(io_err)?;
         if bytes.len() as u64 > self.max_file_bytes {
@@ -726,26 +741,43 @@ impl ParseCache {
                 max: self.max_file_bytes,
             });
         }
-        Ok((bytes.len() as u64, mtime, bytes))
+        let after = FileStamp::from_metadata(&file.metadata().map_err(io_err)?).map_err(io_err)?;
+        if stamp != after || stamp.len != bytes.len() as u64 {
+            return Err(io_err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "file changed while reading",
+            )));
+        }
+        Ok((stamp, bytes))
     }
 
     fn file_from_read(
         &self,
         path: &Path,
-        len: u64,
-        mtime: SystemTime,
+        stamp: FileStamp,
         bytes: Vec<u8>,
-        verify: bool,
     ) -> Result<Arc<CachedFile>, CacheError> {
-        if verify
-            && let Ok(entries) = self.entries.read()
-            && let Some(entry) = entries.get(path)
-            && !entry.file.parsed.incomplete
-            && entry.file.source.as_bytes() == bytes
-        {
-            entry.last_used.store(self.tick(), Ordering::Relaxed);
+        let cached = self.entries.read().ok().and_then(|entries| {
+            entries
+                .get(path)
+                .filter(|entry| {
+                    !entry.file.parsed.incomplete && entry.file.source.as_bytes() == bytes
+                })
+                .map(|entry| {
+                    entry.last_used.store(self.tick(), Ordering::Relaxed);
+                    (entry.stamp, Arc::clone(&entry.file))
+                })
+        });
+        if let Some((old, file)) = cached {
+            if old != stamp
+                && let Ok(mut entries) = self.entries.write()
+                && let Some(entry) = entries.get_mut(path)
+                && Arc::ptr_eq(&entry.file, &file)
+            {
+                entry.stamp = stamp;
+            }
             self.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Arc::clone(&entry.file));
+            return Ok(file);
         }
         let blob = self.store.as_ref().map(|_| git::blob_hash(&bytes));
         let source = String::from_utf8(bytes).map_err(|_| CacheError::NotUtf8(path.into()))?;
@@ -788,8 +820,7 @@ impl ParseCache {
             entries.insert(
                 path.to_path_buf(),
                 Entry {
-                    mtime,
-                    len,
+                    stamp,
                     last_used: AtomicU64::new(self.tick()),
                     weight,
                     file: Arc::clone(&file),
@@ -813,17 +844,16 @@ impl Drop for ParseCache {
 
 /// Size and modification time of `path`, which must be a regular file:
 /// reading a FIFO would block until something writes to it.
-fn stat(path: &Path) -> Result<(u64, SystemTime), CacheError> {
+fn stat(path: &Path) -> Result<FileStamp, CacheError> {
     let io_err = |source| CacheError::Io {
         path: path.to_path_buf(),
         source,
     };
     let meta = std::fs::metadata(path).map_err(io_err)?;
-    let mtime = meta.modified().map_err(io_err)?;
     if !meta.is_file() {
         return Err(CacheError::NotAFile(path.to_path_buf()));
     }
-    Ok((meta.len(), mtime))
+    FileStamp::from_metadata(&meta).map_err(io_err)
 }
 
 impl ParseCache {
@@ -880,6 +910,35 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &third));
         assert_eq!(third.parsed.symbols[0].name, "bb");
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn validates_same_length_rewrites_with_restored_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.rs");
+        fs::write(&path, "fn old() {}").unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let cache = ParseCache::default();
+        let first = cache.get(&path).unwrap();
+        let names = cache.symbol_names(&path).unwrap();
+        assert_eq!(first.parsed.symbols[0].name, "old");
+        fs::write(&path, "fn new() {}").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        let changed = cache.get(&path).unwrap();
+        assert_eq!(changed.parsed.symbols[0].name, "new");
+        let changed_names = cache.symbol_names(&path).unwrap();
+        assert!(!Arc::ptr_eq(&names, &changed_names));
+        assert!(Arc::ptr_eq(&changed, &cache.get(&path).unwrap()));
+        assert!(Arc::ptr_eq(
+            &changed_names,
+            &cache.symbol_names(&path).unwrap()
+        ));
     }
 
     #[test]
