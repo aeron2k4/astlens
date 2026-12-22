@@ -41,10 +41,14 @@ uncertain ignore rules fall back to a fresh scan. This is a path-list
 optimization, not a transactional filesystem snapshot; source content is
 validated separately by the parse cache.
 
-Development MCP measurements for the v0.10 cache work on Go 1.27.5
+Pre-fix development MCP measurements for the v0.10 cache work on Go 1.27.5
 showed warm p50 search 15.05 → 6.03 ms, references 13.14 → 4.97 ms,
 and map 247.62 → 19.63 ms. First search after restart slowed from
 116.31 to 170.11 ms. See the benchmark methodology and limitations below.
+The v0.10.1 patch verifies source bytes before any parse-cache reuse;
+these historical latency figures do not describe the patched build.
+The corrected Go measurements are 16.76 ms search, 14.90 ms references,
+and 19.93 ms repeat map (about 12x faster than the earlier baseline map).
 
 Full results for Go, CPython, tokio, the Linux kernel and VS Code are in
 [`BENCHMARKS.md`](BENCHMARKS.md).

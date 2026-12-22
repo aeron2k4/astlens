@@ -116,3 +116,25 @@ BENCH_ROOT="$(go env GOROOT)/src" BENCH_QUERY=read BENCH_ROUNDS=10 \
 The harness never modifies `BENCH_ROOT`; mutation probes operate only on
 temporary synthetic fixtures. It emits timing, output-size and freshness
 metadata, not source text.
+
+### Corrected v0.10.1 cache verification
+
+The v0.10.0 Linux release runner exposed a metadata collision: an immediate
+same-length rewrite with restored mtime reused a stale AST even on Unix.
+v0.10.1 verifies bytes for every cached parse and compact name lookup; the
+previous benchmark is historical, not a guarantee of the corrected build.
+Same host, harness, limits, cache, and corpora, 2026-12-22:
+
+| Corpus / tool | v0.10.1 p50 | v0.10.1 p95 |
+|---|---:|---:|
+| 2,000 Rust files · search | 2.25 ms | 2.35 ms |
+| 2,000 Rust files · references | 3.25 ms | 3.47 ms |
+| 2,000 Rust files · map | 3.82 ms | 4.24 ms |
+| Go stdlib · search | 16.76 ms | 18.39 ms |
+| Go stdlib · references | 14.90 ms | 15.79 ms |
+| Go stdlib · map | 19.93 ms | 23.11 ms |
+
+All synthetic create/edit/delete probes passed. Go warm search and references
+are slightly slower than the earlier bba6553 baseline; the map retains its
+roughly 12x warm improvement. Restart first search: 10.24 ms synthetic,
+176.95 ms Go. Prioritize accurate results over stale-cache speed.

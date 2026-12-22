@@ -433,7 +433,7 @@ fn render(reports: &[CorpusReport], startup: f64) -> String {
         "\n### Columns\n\n\
          - **Cold parse**: read and tree-sitter-parse every supported file on one thread.\n\
          - **Search: cold**: first `search_symbols` on an empty cache (walks the tree, parses in parallel, persists results).\n\
-         - **Search: warm**: later searches, scored against the symbol names kept in memory (still walks and `stat`s every file).\n\
+         - **Search: warm**: later searches, scored against the symbol names kept in memory (validates source bytes and may reuse the file inventory).\n\
          - **Search: after restart**: new process state with the LMDB store; files are validated by git blob hash instead of re-parsed.\n\
          - **Pruned to budget**: `read_file_pruned` output for files that exceed the budget.\n\
          - **`read_symbol` / whole file**: tokens for one function/method versus reading its entire file.\n\
