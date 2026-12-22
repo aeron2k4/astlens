@@ -1,7 +1,5 @@
-//! Cheap identities for the metadata fast path. A same-length rewrite that
-//! restores mtime still changes ctime on ordinary Unix filesystems; replacing
-//! the inode also changes identity. Other targets should verify actual bytes
-//! rather than relying on metadata-only hits.
+//! File metadata used to bound reads and detect changes during a read.
+//! These values can collide, so they never authorize cached parsed contents.
 
 use std::fs::Metadata;
 use std::io;
@@ -37,11 +35,5 @@ impl FileStamp {
             #[cfg(unix)]
             ctime_ns: meta.ctime_nsec(),
         })
-    }
-
-    /// This is not a content hash; timestamps/inode identity may be weak on
-    /// unusual filesystems. Callers requiring verified bytes must read them.
-    pub(crate) fn can_reuse(self, observed: Self) -> bool {
-        cfg!(unix) && self == observed
     }
 }

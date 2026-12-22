@@ -1,8 +1,8 @@
 //! Two-level parse cache.
 //!
 //! 1. In memory: files are parsed on first request and served from memory
-//!    while a file identity stamp is unchanged on Unix; on other platforms
-//!    the source bytes are verified before reusing cached data.
+//!    only after verifying source bytes. Even Unix inode/ctime/mtime can
+//!    collide during rapid rewrites on some filesystems.
 //! 2. On disk (optional): a [`PersistentStore`] backed by LMDB (memory-mapped
 //!    via `heed`), in a directory of its own per version of the stored
 //!    format, keeps parse results across restarts, keyed by absolute path
@@ -564,20 +564,13 @@ impl ParseCache {
         }
     }
 
-    /// The symbol names of `path`, from memory while its trustworthy file
-    /// stamp is unchanged, otherwise after checking source bytes. Once the names
+    /// The symbol names of `path`, from memory after verifying source bytes.
+    /// Once the names
     /// budget is full, the names of further files are not kept: a search that
     /// walks more files than fit then still finds the first ones in memory,
     /// where evicting the oldest would leave it none.
     pub fn symbol_names(&self, path: &Path) -> Result<Arc<SymbolNames>, CacheError> {
         let observed = stat(path)?;
-        if let Ok(names) = self.names.read()
-            && let Some(entry) = names.get(path)
-            && entry.stamp.can_reuse(observed)
-        {
-            self.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Arc::clone(&entry.names));
-        }
         let (stamp, bytes) = self.read_source(path, observed)?;
         Ok(self.names_from_read(path, stamp, bytes, false)?.0)
     }
@@ -674,14 +667,6 @@ impl ParseCache {
     /// Parsed contents of `path`, served from cache when still fresh.
     pub fn get(&self, path: &Path) -> Result<Arc<CachedFile>, CacheError> {
         let observed = stat(path)?;
-        if let Ok(entries) = self.entries.read()
-            && let Some(entry) = entries.get(path)
-            && entry.stamp.can_reuse(observed)
-        {
-            entry.last_used.store(self.tick(), Ordering::Relaxed);
-            self.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Arc::clone(&entry.file));
-        }
         let (stamp, bytes) = self.read_source(path, observed)?;
         self.file_from_read(path, stamp, bytes, false)
     }
@@ -944,6 +929,28 @@ mod tests {
             &changed_names,
             &cache.symbol_names(&path).unwrap()
         ));
+    }
+
+    #[test]
+    fn metadata_collision_cannot_reuse_a_stale_parse_or_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.rs");
+        fs::write(&path, "fn old() {}").unwrap();
+        let cache = ParseCache::default();
+        let old_file = cache.get(&path).unwrap();
+        let old_names = cache.symbol_names(&path).unwrap();
+        fs::write(&path, "fn new() {}").unwrap();
+        // Simulate a metadata collision deterministically on every filesystem.
+        let stamp = stat(&path).unwrap();
+        cache.entries.write().unwrap().get_mut(&path).unwrap().stamp = stamp;
+        cache.names.write().unwrap().get_mut(&path).unwrap().stamp = stamp;
+        let names = cache.symbol_names(&path).unwrap();
+        assert!(!Arc::ptr_eq(&old_names, &names));
+        let file = cache.get(&path).unwrap();
+        assert!(!Arc::ptr_eq(&old_file, &file));
+        assert_eq!(file.parsed.symbols[0].name, "new");
+        assert!(Arc::ptr_eq(&names, &cache.symbol_names(&path).unwrap()));
+        assert!(Arc::ptr_eq(&file, &cache.get(&path).unwrap()));
     }
 
     #[test]
