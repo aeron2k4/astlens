@@ -5,6 +5,7 @@ pub mod changes;
 pub mod map;
 pub mod mentions;
 pub mod names;
+pub mod navigation;
 pub mod refs;
 pub(crate) mod stamp;
 pub mod store_format;

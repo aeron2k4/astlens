@@ -153,7 +153,8 @@ async fn mcp_session_over_jsonrpc() {
             "replace_symbol",
             "replace_text",
             "search_symbols",
-            "search_text"
+            "search_text",
+            "symbol_call_graph"
         ]
     );
     let search_tool = list["result"]["tools"]
@@ -455,6 +456,22 @@ async fn mcp_session_over_jsonrpc() {
     assert!(unknown_tool["error"].is_object(), "{unknown_tool}");
     let unknown_method = client.call(31, "no/such/method", json!({})).await;
     assert_eq!(unknown_method["error"]["code"], -32601, "{unknown_method}");
+
+    fs::write(
+        dir.path().join("calls.rs"),
+        "fn root() { next(); } fn next() {} fn caller() { root(); }",
+    )
+    .unwrap();
+
+    let calls = client.call(
+        60,
+        "tools/call",
+        json!({"name":"symbol_call_graph","arguments":{"path":"calls.rs","name":"root","depth":1}}),
+    ).await;
+    assert_ne!(calls["result"]["isError"], true);
+    assert!(tool_text(&calls).contains("callee [candidate]"), "{calls}");
+    assert!(tool_text(&calls).contains("caller [candidate"), "{calls}");
+    assert!(tool_text(&calls).contains("fingerprint"), "{calls}");
 
     drop(client);
     handle.await.unwrap();

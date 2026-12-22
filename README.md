@@ -262,6 +262,7 @@ one command that uses the network.
 | `insert_symbol`    | Add code after/before a symbol or at the end of a file; rejects syntax errors    | write  |
 | `read_file_pruned` | File text within `max_tokens`: full → bodies elided → outline → truncated        | read   |
 | `find_references`  | Uses of a symbol from identifier tokens (comments and strings skipped)           | read   |
+| `symbol_call_graph`| Syntactic callers/callees with call expression locations and possible targets     | read   |
 | `search_text`      | Literal or regex search over files, honouring `.gitignore`, skipping hidden ones | read   |
 | `list_files`       | Files under a directory, honouring `.gitignore`                                  | read   |
 | `changed_symbols`  | Symbols added/modified/removed by uncommitted changes or since a revision        | read   |
@@ -307,6 +308,19 @@ for its most common build. Private symbols (a Go lower-case name, a Python
 `_name`, a Rust item without `pub`) score below public ones used as much, so
 the map leads with what the rest of the code can call. `focus` takes files or
 identifiers and ranks around them; `dir` limits the map to a directory.
+
+`symbol_call_graph` takes a workspace-relative file `path` and exact callable
+`name` (optionally a starting `line` or `start_byte` to disambiguate). It returns
+call-expression locations, candidate definitions and a snapshot-specific
+identity containing a source fingerprint; pass that fingerprint to reject a
+stale target. Rust, JavaScript, TypeScript/TSX and Go are supported. This is
+syntax-only analysis, not compiler symbol resolution: a matching name can be
+shadowed or imported, and dynamic dispatch and macro expansion are not
+resolved. Go call expressions can also denote type conversions. Use the
+optional `dir` to restrict the search within the workspace (not libraries).
+The traversal has a default depth of 1 (max 3), 50 edges (max 200), 500 files
+(max 2000), bounded source and analysis time, and a soft output token
+budget. Ambiguous candidates are shown but not recursively expanded.
 
 Paths are relative to the workspace root. The tools that only read
 (`get_file_outline`, `read_symbol`, `read_lines`, `read_file_pruned`, and
