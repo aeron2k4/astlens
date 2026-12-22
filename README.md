@@ -69,6 +69,9 @@ Antigravity.
 The first needs only `curl`; the three cargo ways need Rust 1.90 or later.
 Prebuilt binaries exist for Linux x86_64, macOS (Apple silicon and Intel) and
 Windows x86_64, which the script downloads; elsewhere it builds from source.
+Linux and Windows assets are published together; macOS is added after its
+own tests and build. If the macOS binary is pending, retry later or install
+with Cargo.
 
 ### With the install script
 
