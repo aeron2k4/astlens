@@ -66,3 +66,53 @@ Spawn → `initialize` response: **3.1 ms** (median of 10; no indexing at startu
 - **`search_text` regex**: one run of `TODO|FIXME|XXX` over every text file.
 - **First map**: walks the tree, reads every file's names and mentions from the cache, builds the graph, ranks it and prints the best symbols.
 - **Every outline / map**: how many times more tokens `get_file_outline` of every file takes than the map.
+
+## Development comparison: workspace caches (2026-12-22)
+
+These measurements use the **actual MCP stdio server**, release-profile binaries,
+a private temporary LMDB store per run, 512 MiB cache budget, 20,000-file limit,
+and the same host (Arch Linux, no concurrent Cargo builds). Baseline:
+`bba6553`; cache candidate: `a13a638`. Results are a development measurement,
+not a new Linux-kernel benchmark. The synthetic corpus is generated deterministically
+by `examples/mcp_bench.rs`; the real corpus is Go 1.27.5 stdlib at
+`/usr/lib/go/src`. Query: `helper` for synthetic, `read` for Go.
+
+| Corpus / tool | Baseline p50 | Candidate p50 | Baseline p95 | Candidate p95 |
+|---|---:|---:|---:|---:|
+| 2,000 Rust files · search | 4.25 ms | 1.35 ms | 5.72 ms | 1.55 ms |
+| 2,000 Rust files · references | 4.76 ms | 1.64 ms | 5.85 ms | 1.87 ms |
+| 2,000 Rust files · map | 13.17 ms | 3.59 ms | 14.44 ms | 4.32 ms |
+| Go stdlib · search | 15.05 ms | 6.03 ms | 16.28 ms | 7.23 ms |
+| Go stdlib · references | 13.14 ms | 4.97 ms | 14.67 ms | 6.04 ms |
+| Go stdlib · map | 247.62 ms | 19.63 ms | 264.03 ms | 21.79 ms |
+
+20 repeated requests per synthetic tool; 10 per Go tool. Outputs were stable
+within each run; estimated token counts were equal for search/references and
+the synthetic map. The Go map added a visible note for unreadable/omitted
+files (1,986 → 1,991 estimated tokens). The synthetic mutation probe showed
+the baseline missed a same-length edit with restored mtime; the candidate
+detected create, same-length/restored-mtime edit, and delete.
+
+Tradeoff: the candidate's Go first search after restart took 170.11 ms
+versus 116.31 ms baseline; synthetic restart 10.81 versus 8.91 ms. Initial
+inventory reconciliation and verification add work; investigate before
+claiming a cold/restart win. Go startup was 3.39 versus 4.17 ms, and map
+RSS sampled after repeated requests was about 422 MiB versus 461 MiB.
+These are sampled RSS measurements, not peak memory figures. Watcher fallback
+outside supported Linux filesystems and linked worktree layouts may have
+different performance. Do not extrapolate to the Linux kernel without measuring
+the same pinned corpus; no inverted index or agent-token savings claim is made.
+
+Reproduce (build one binary at a time; keep separate copies of baseline and candidate):
+
+```sh
+CARGO_BUILD_JOBS=2 cargo build --release --locked --bin astlens --example mcp_bench
+BENCH_FILES=2000 BENCH_ROUNDS=20 target/release/examples/mcp_bench /path/to/baseline
+BENCH_FILES=2000 BENCH_ROUNDS=20 target/release/examples/mcp_bench target/release/astlens
+BENCH_ROOT="$(go env GOROOT)/src" BENCH_QUERY=read BENCH_ROUNDS=10 \
+  target/release/examples/mcp_bench target/release/astlens
+```
+
+The harness never modifies `BENCH_ROOT`; mutation probes operate only on
+temporary synthetic fixtures. It emits timing, output-size and freshness
+metadata, not source text.
