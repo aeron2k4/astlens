@@ -3,6 +3,13 @@
 All notable changes to astlens. Versions follow [Semantic Versioning](https://semver.org/).
 Each entry ends with the commits that made it.
 
+## 0.10.1 (2026-12-22)
+
+### Fixed
+
+- Verify source bytes before reusing parsed files or compact symbol names on every platform. A rapid same-length rewrite with restored mtime can collide even with Unix ctime/inode stamps.
+- Keep the deterministic collision regression and retry incomplete map parses.
+
 ## 0.10.0 (2026-12-22)
 
 ### Changed

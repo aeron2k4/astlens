@@ -42,3 +42,19 @@ without the binary it needs. When one of those builds fails the release stays a
 draft: fix the build, then run the workflow by hand with the tag. Each binary
 has a build provenance, checked with
 `gh attestation verify astlens-linux --repo aeron2k4/astlens`.
+
+### Automated crates.io publishing
+
+Pushing a version tag on the default branch starts both the binary release and
+`publish-crate.yml`. The crate workflow tests and verifies the exact tagged
+source before authenticating with crates.io using a short-lived OIDC token.
+Already-published versions are skipped rather than uploaded again.
+
+One-time setup by a crate owner: on crates.io, open astlens Settings → Trusted
+Publishing and add the GitHub repository owner `aeron2k4`, repository
+`astlens`, workflow filename `publish-crate.yml`, environment `crates-io`.
+See [Trusted Publishing](https://crates.io/docs/trusted-publishing). No permanent
+registry token belongs in GitHub secrets. Restrict who can push release tags
+and configure deployment protections for the GitHub `crates-io` environment
+as appropriate. To retry an existing tag, dispatch the Publish crate workflow
+with the exact tag; the workflow will refuse a tag outside main.

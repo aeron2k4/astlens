@@ -5,8 +5,8 @@ name: Release
 # already exists, run this workflow by hand with that tag. The tag must be on
 # main.
 #
-# The release is a draft until every binary is in it, so that
-# releases/latest/download never names a release that lacks one.
+# Publish Linux and Windows together; macOS is tested and added independently.
+# Assets and checksums are serialized per tag.
 on:
   push:
     tags: ["v*"]
@@ -67,10 +67,6 @@ jobs:
           path: release-notes.md
           if-no-files-found: error
 
-  # Linux decides the release: once its tests and build pass, the draft is
-  # made, and the Windows and macOS runners only build. No build cache here or
-  # below: a released binary is built from the tag alone, not from what an
-  # earlier run left behind.
   linux:
     needs: check
     runs-on: ubuntu-22.04 # older glibc, so the binary runs on more distros
@@ -94,13 +90,63 @@ jobs:
           path: astlens-linux
           if-no-files-found: error
 
+  windows:
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - run: cargo test --locked
+      - run: |
+          cargo build --release --locked
+          cp target/release/astlens.exe astlens-windows.exe
+        shell: bash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows
+          path: astlens-windows.exe
+          if-no-files-found: error
+
+  macos:
+    needs: check
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: cargo test --locked
+      - run: PATH="/bin:$PATH" scripts/test-guard.sh
+      - name: Build universal binary
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target"
+          done
+          lipo -create -output astlens-macos \
+            target/aarch64-apple-darwin/release/astlens \
+            target/x86_64-apple-darwin/release/astlens
+          lipo -info astlens-macos
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos
+          path: astlens-macos
+          if-no-files-found: error
+
+  # No dependency on macOS. Keep write credentials out of build jobs.
   release:
-    needs: linux
+    needs: [linux, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
-      # For the build provenance below.
       id-token: write
       attestations: write
     steps:
@@ -110,96 +156,53 @@ jobs:
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          name: windows
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
           name: notes
-      # A release that already exists is left as it is, so running this
-      # workflow by hand for an old tag only adds or replaces the binaries
-      # built below.
-      - name: Look for the release
+      - name: Look for an existing release
         id: existing
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "release $TAG exists; keeping its Linux binary"
+          if gh release view "$TAG" --json isDraft,assets > release.json; then
             echo "found=true" >> "$GITHUB_OUTPUT"
+            if jq -e '(.isDraft == false) and ((["astlens-linux", "astlens-windows.exe", "SHA256SUMS"] - [.assets[].name]) | length == 0)' release.json >/dev/null; then
+              echo "published=true" >> "$GITHUB_OUTPUT"
+            elif jq -e '.isDraft == false' release.json >/dev/null; then
+              echo "::error::published release is missing required base assets"
+              exit 1
+            fi
           fi
-      # SHA256SUMS sits beside the binaries, so it only tells a damaged
-      # download. The provenance says which workflow run built a binary from
-      # which commit: `gh attestation verify astlens-linux --repo <this repo>`.
-      - if: steps.existing.outputs.found != 'true'
+      - if: steps.existing.outputs.published != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/astlens-*
-      # One checksum file for all binaries: `sha256sum -c SHA256SUMS`.
-      - name: Checksums
-        run: cd dist && sha256sum astlens-* > SHA256SUMS
-      # A draft, which `others-publish` publishes once the other binaries are
-      # in it.
-      - name: Draft GitHub Release
-        if: steps.existing.outputs.found != 'true'
+          subject-path: |
+            dist/astlens-linux
+            dist/astlens-windows.exe
+      - name: Publish Linux and Windows
+        if: steps.existing.outputs.published != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          FOUND: ${{ steps.existing.outputs.found }}
         run: |
-          gh release create "$TAG" dist/* \
-            --title "astlens $TAG" \
-            --notes-file release-notes.md \
-            --verify-tag \
-            --draft
+          (cd dist && sha256sum astlens-linux astlens-windows.exe > SHA256SUMS)
+          if [ "$FOUND" = true ]; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "astlens $TAG" \
+              --notes-file release-notes.md --verify-tag --draft
+          fi
+          gh release edit "$TAG" --draft=false
+      - name: Base assets available
+        run: echo "Linux and Windows have been published; macOS is independent."
 
-  # Added to the draft when they finish. A failure leaves the release a draft
-  # with the binaries that were built; a run by hand with the tag adds the
-  # missing one and publishes.
-  others:
-    needs: release
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            asset: astlens-windows.exe
-          - os: macos-latest
-            asset: astlens-macos
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ env.TAG }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
-      - if: runner.os == 'Windows'
-        run: |
-          cargo build --release --locked
-          cp target/release/astlens.exe "${{ matrix.asset }}"
-        shell: bash
-      # One universal binary for Apple silicon and Intel Macs.
-      - if: runner.os == 'macOS'
-        run: |
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --locked --target "$target"
-          done
-          lipo -create -output "${{ matrix.asset }}" \
-            target/aarch64-apple-darwin/release/astlens \
-            target/x86_64-apple-darwin/release/astlens
-          lipo -info "${{ matrix.asset }}"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ matrix.asset }}
-          path: ${{ matrix.asset }}
-          if-no-files-found: error
-
-  # Separate from the builds, so that the write token never meets their
-  # third-party actions and build scripts. One job for all of them, so that
-  # SHA256SUMS is rewritten once.
-  others-publish:
-    needs: [release, others]
-    # A failed binary uploads nothing: publishing here would only add to a draft
-    # that looks ready. A run by hand with the tag fills the gap instead.
-    if: ${{ !cancelled() && needs.release.result == 'success' && needs.others.result == 'success' }}
+  # Failure here never unpublishes Linux or Windows. A retry adds only macOS.
+  macos-publish:
+    needs: [release, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -209,39 +212,31 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          pattern: astlens-*
+          name: macos
           path: dist
-          merge-multiple: true
-      - name: Add binaries and checksums to the release
+      - name: Check existing macOS asset
+        id: existing
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          shopt -s nullglob
-          assets=(dist/astlens-*)
-          if [ ${#assets[@]} -eq 0 ]; then
-            echo "::error::no binary was built"
-            exit 1
-          fi
           gh release download "$TAG" --pattern SHA256SUMS --clobber
-          for path in "${assets[@]}"; do
-            asset=${path#dist/}
-            gh release upload "$TAG" "$path" --clobber
-            # By field, not by a regex built from the name, which would need
-            # escaping and would still match a shorter name's prefix.
-            awk -v a="$asset" '$2 != a' SHA256SUMS > sums.new
-            printf '%s  %s\n' "$(sha256sum "$path" | cut -d' ' -f1)" "$asset" >> sums.new
-            mv sums.new SHA256SUMS
-          done
-          gh release upload "$TAG" SHA256SUMS --clobber
-      # After the step above, which says so when nothing was built.
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+          if gh release view "$TAG" --json assets | jq -e '.assets | any(.name == "astlens-macos")' >/dev/null &&
+              awk '$2 == "astlens-macos" { found=1 } END { exit !found }' SHA256SUMS; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.existing.outputs.published != 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/astlens-*
-      # Only a release with every binary is published. An old tag released by
-      # hand is published already, and stays so.
-      - name: Publish the release
+          subject-path: dist/astlens-macos
+      - name: Add macOS binary and checksum
+        if: steps.existing.outputs.published != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release edit "$TAG" --draft=false
+        run: |
+          gh release upload "$TAG" dist/astlens-macos --clobber
+          awk '$2 != "astlens-macos"' SHA256SUMS > sums.new
+          (cd dist && sha256sum astlens-macos) >> sums.new
+          mv sums.new SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS --clobber
