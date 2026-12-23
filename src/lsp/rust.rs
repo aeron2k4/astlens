@@ -1,4 +1,4 @@
-//! Opt-in, read-only Rust semantic navigation for one map request.
+//! Opt-in, read-only Rust semantic navigation with a bounded lease.
 //!
 //! Both ASTLENS_LSP_RUST_ANALYZER (absolute binary path) and
 //! ASTLENS_LSP_TRUSTED_ROOT (exact canonical workspace root) must be provided
@@ -20,6 +20,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+#[path = "pool.rs"]
+mod pool;
+pub use pool::RustLease;
 
 const MAX_SESSION_TIME: Duration = Duration::from_secs(5);
 const MAX_SOURCE_BYTES: usize = 512 * 1024;
@@ -174,6 +178,7 @@ fn settings() -> Value {
             "autoreload": true,
             "buildScripts": { "enable": false }
         },
+        "numThreads": 2,
         "procMacro": { "enable": false },
         "checkOnSave": false,
         "cachePriming": { "enable": false }
@@ -326,9 +331,10 @@ struct OpenDocument {
     digest: [u8; 32],
 }
 
-/// Lazily opened for a single bounded hybrid-map request. At most one
-/// session is active globally and at most one document is synchronized at
-/// a time. There is no persistent process or semantic cache in this slice.
+/// One owned analyzer process. At most one session is permitted globally
+/// (active or retained by a bounded idle slot), and at most one document is
+/// synchronized at a time. RustLease starts a fresh deadline and query count
+/// per request; there is no semantic result cache.
 pub struct RustSession {
     // Drop the process owner before releasing the global concurrency permit.
     client: Client,
@@ -345,6 +351,17 @@ impl RustSession {
         let deadline = deadline.min(Instant::now() + MAX_SESSION_TIME);
         remaining(deadline)?;
         let config = TrustedConfig::from_env(root)?;
+        let server = command(&config);
+        Self::start_with(config, server, deadline)
+    }
+
+    fn start_with(
+        config: TrustedConfig,
+        server: ServerCommand,
+        deadline: Instant,
+    ) -> Result<Self, AdapterError> {
+        let deadline = deadline.min(Instant::now() + MAX_SESSION_TIME);
+        remaining(deadline)?;
         let permit = SessionPermit::take()?;
         let options = settings();
         let params = json!({
@@ -363,7 +380,6 @@ impl RustSession {
             },
             "initializationOptions": options
         });
-        let server = command(&config);
         let configuration = json!({"rust-analyzer": options});
         let limits = Limits {
             max_request_timeout: remaining(deadline)?,
