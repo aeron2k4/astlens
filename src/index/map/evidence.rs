@@ -4,6 +4,7 @@
 
 use super::ranking::{Candidate, RankPlan, candidate_order};
 use crate::ast::parser::SymbolKind;
+use crate::ast::pruner::estimate_tokens;
 use crate::index::names::SymbolNames;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -44,6 +45,64 @@ impl Evidence {
             self.edges.insert(edge);
         }
     }
+}
+
+/// Compact source-level definition relationships for a larger output budget.
+/// The renderer includes this header in its existing token-budget fitting.
+pub(super) fn summarize(
+    plan: &RankPlan,
+    names: &[Arc<SymbolNames>],
+    paths: &[String],
+    evidence: &Evidence,
+    max_tokens: usize,
+) -> String {
+    if max_tokens < 400 {
+        return String::new();
+    }
+    let budget = (max_tokens / 8).min(150);
+    let mut edges: Vec<_> = evidence.edges.iter().filter(|e| e.from != e.file).collect();
+    // Map input indices are verified by the collector; nevertheless treat
+    // malformed or absent labels conservatively and never emit them.
+    edges.retain(|e| {
+        e.from < paths.len()
+            && e.file < paths.len()
+            && e.from < plan.ranks.len()
+            && e.file < names.len()
+            && e.from < names.len()
+    });
+    edges.sort_by(|a, b| {
+        plan.ranks[b.from]
+            .total_cmp(&plan.ranks[a.from])
+            .then(a.cmp(b))
+    });
+    let label = |f: usize, symbol: usize| -> Option<String> {
+        let (_, line) = names.get(f)?.kind_and_line(symbol)?;
+        let name = names[f].name(symbol)?;
+        let path = paths.get(f)?;
+        if path.len() > 120
+            || name.len() > 80
+            || path.chars().any(char::is_control)
+            || name.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(format!("{path}:{line} {name}"))
+    };
+    let mut summary = String::new();
+    for edge in edges.into_iter().take(6) {
+        let (Some(from), Some(to)) = (
+            edge.from_symbol.and_then(|s| label(edge.from, s)),
+            label(edge.file, edge.symbol),
+        ) else {
+            continue;
+        };
+        let line = format!("definition: {from} -> {to}\n");
+        if estimate_tokens(&summary) + estimate_tokens(&line) > budget {
+            break;
+        }
+        summary.push_str(&line);
+    }
+    summary
 }
 
 /// Personalized PageRank over confirmed cross-file edges, with the original
@@ -258,6 +317,11 @@ mod tests {
                 .unwrap()
                 .score
                 < resolved.candidates[0].score
+        );
+        assert_eq!(summarize(&resolved, &names, &paths, &evidence, 160), "");
+        assert_eq!(
+            summarize(&resolved, &names, &paths, &evidence, 1000),
+            "definition: app.rs:1 run -> storage.rs:1 load\n"
         );
     }
 }

@@ -269,6 +269,19 @@ pub fn codebase_map_mode(
     };
     let listed = opts.max_files.saturating_mul(LISTED_PER_MAPPED);
     let (files, unlisted) = files_under_cached(root, dir, listed, cache);
+    // The initial lease discriminator covers the root Cargo/toolchain
+    // configuration, not arbitrary nested project manifests. Don't reuse
+    // an analyzer across such inventories until they are fingerprinted too.
+    let nested_project = mode == MapMode::Hybrid
+        && files.iter().any(|path| {
+            path.components().count() > 1
+                && path.file_name().is_some_and(|name| {
+                    name == "Cargo.toml"
+                        || name == "rust-project.json"
+                        || name == "rust-toolchain"
+                        || name == "rust-toolchain.toml"
+                })
+        });
     let files: Vec<PathBuf> = files
         .into_iter()
         .filter(|p| Lang::from_path(p).is_some())
@@ -381,6 +394,14 @@ pub fn codebase_map_mode(
                 digests: &digests,
                 access: &access,
                 cache,
+                // Warm-session reuse is conservative: only an unchanged
+                // complete root inventory may preserve analyzer state.
+                fingerprint: (dir == root
+                    && truncated_note.is_empty()
+                    && !nested_project
+                    && failed == 0
+                    && incomplete == 0)
+                    .then_some(inputs),
             },
             &focus,
             &plan,
@@ -392,6 +413,17 @@ pub fn codebase_map_mode(
         .as_ref()
         .map(|result| evidence::rerank(&plan, &names, &slashed, &result.evidence));
     let plan = enriched.as_ref().unwrap_or(&plan);
+    let semantic_header = semantic.as_ref().map(|result| {
+        let mut header = result.status.clone();
+        header.push_str(&evidence::summarize(
+            plan,
+            &names,
+            &slashed,
+            &result.evidence,
+            opts.max_tokens,
+        ));
+        header
+    });
     let groups: Vec<String> = paths.iter().map(|p| group_of(p, &prefix)).collect();
     let map = Renderer {
         root,
@@ -401,7 +433,7 @@ pub fn codebase_map_mode(
         ranks: &plan.ranks,
         has_symbols: names.iter().map(|n| !n.is_empty()).collect(),
         shown_dir: &shown_dir,
-        header: semantic.as_ref().map(|result| result.status.as_str()),
+        header: semantic_header.as_deref(),
         notes: &plan.notes,
         digests: &digests,
         access: &access,

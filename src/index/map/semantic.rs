@@ -7,7 +7,7 @@ use super::evidence::{DefinitionEdge, Evidence, MAX_QUERIES};
 use super::{Focus, MapAccess, RankPlan};
 use crate::ast::parser::{self, Lang, Symbol, SymbolKind, is_ident_char};
 use crate::index::cache::{CachedFile, ParseCache, content_digest};
-use crate::lsp::rust::RustSession;
+use crate::lsp::rust::RustLease;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -159,6 +159,7 @@ pub(super) struct SampleCorpus<'a> {
     pub(super) digests: &'a [[u8; 32]],
     pub(super) access: &'a MapAccess<'a>,
     pub(super) cache: &'a ParseCache,
+    pub(super) fingerprint: Option<[u8; 32]>,
 }
 
 pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) -> SemanticResult {
@@ -169,6 +170,7 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
         digests,
         access,
         cache,
+        fingerprint,
     } = corpus;
     if !dir.starts_with(root) || paths.len() != digests.len() {
         return fallback("workspace scope required");
@@ -180,10 +182,11 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
     let Some(query_deadline) = deadline.checked_sub(VALIDATE_RESERVE) else {
         return fallback("time budget unavailable");
     };
-    let mut session = match RustSession::start(root, query_deadline) {
+    let mut session = match RustLease::checkout(root, fingerprint, query_deadline) {
         Ok(session) => session,
         Err(error) => return fallback(error.code()),
     };
+    let warm = session.reused();
 
     // Build the index entirely from already selected paths, without walking
     // or opening any path returned from the server.
@@ -231,6 +234,7 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
             break;
         }
         let Some(source) = checked_file(root, &paths[from], access, cache, &digests[from]) else {
+            reason.get_or_insert("source snapshot unavailable");
             continue;
         };
         loaded.insert(from, Arc::clone(&source));
@@ -300,9 +304,13 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
         }
         if checked_file(root, &paths[f], access, cache, &digests[f]).is_some() {
             fresh.insert(f);
+        } else {
+            reason.get_or_insert("source snapshot changed");
         }
     }
-    let _ = session.shutdown(deadline);
+    let healthy =
+        reason.is_none_or(|r| r == "sampling budget reached") && Instant::now() < query_deadline;
+    let _ = session.finish(healthy, deadline);
     let mut evidence = Evidence::default();
     for edge in records {
         evidence.record(edge.filter(|e| fresh.contains(&e.from) && fresh.contains(&e.file)));
@@ -316,7 +324,8 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
         )
     } else {
         format!(
-            "mode: hybrid Rust definition sampling; {}/{} call sites verified, {} distinct edges; other relations remain candidates{}\n",
+            "mode: hybrid Rust definition sampling ({}); {}/{} call sites verified, {} distinct edges; other relations remain candidates{}\n",
+            if warm { "warm LSP" } else { "cold LSP" },
             evidence.resolved,
             evidence.attempted,
             evidence.edges.len(),
@@ -355,5 +364,43 @@ mod tests {
             None
         );
         assert_eq!(match_definition(source, &parsed.symbols, 8..11), None);
+    }
+
+    #[test]
+    fn definition_location_distinguishes_duplicate_names_and_owners() {
+        let source = "mod a { pub fn load() {} } mod b { pub fn load() {} }";
+        let parsed = parser::parse_source(Lang::Rust, source).unwrap();
+        let first = source.find("load").unwrap();
+        let second = source.rfind("load").unwrap();
+        let a = match_definition(source, &parsed.symbols, first..first + 4).unwrap();
+        let b = match_definition(source, &parsed.symbols, second..second + 4).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(parsed.symbols[a].qualified_name(), "a::load");
+        assert_eq!(parsed.symbols[b].qualified_name(), "b::load");
+    }
+
+    #[test]
+    fn semantic_endpoint_rejects_changed_snapshot_even_with_same_size_and_mtime() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let relative = Path::new("target.rs");
+        let path = root.join(relative);
+        let before = "pub fn alpha() {}\n";
+        let after = "pub fn bravo() {}\n";
+        assert_eq!(before.len(), after.len());
+        std::fs::write(&path, before).unwrap();
+        let access = MapAccess::new(&root, &root).unwrap();
+        let digest = content_digest(before.as_bytes());
+        let cache = ParseCache::default();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(checked_file(&root, relative, &access, &cache, &digest).is_some());
+        std::fs::write(&path, after).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(checked_file(&root, relative, &access, &cache, &digest).is_none());
     }
 }
