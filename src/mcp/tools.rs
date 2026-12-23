@@ -25,6 +25,7 @@ use crate::git;
 use crate::index::cache::{ParseCache, PersistentStore};
 use crate::index::changes::{self, Change, DiffSpec};
 use crate::index::map::{self, MapOptions};
+use crate::index::navigation::{self, GraphOptions};
 use crate::index::refs::{self, RefOptions};
 use crate::index::text::{self, TextHit, TextOptions};
 use crate::index::{self, SearchOptions};
@@ -1206,6 +1207,32 @@ impl Workspace {
         Ok(out)
     }
 
+    /// Read-only, syntactic call evidence for the selected callable inside a workspace.
+    pub fn symbol_call_graph(
+        &self,
+        path: &str,
+        dir: Option<&str>,
+        opts: &GraphOptions<'_>,
+    ) -> Result<String> {
+        let (root, scope) = self.resolve_dir(dir)?;
+        if !scope.starts_with(&root) {
+            bail!("call graph scope must be inside the workspace, not a library");
+        }
+        let path = canonical_in(&root, path)?;
+        if !path.starts_with(&scope) {
+            bail!("call graph target must be inside the selected workspace scope");
+        }
+        navigation::call_graph(
+            &root,
+            &scope,
+            &path,
+            &GraphOptions {
+                max_files: opts.max_files.min(self.max_files),
+                ..opts.clone()
+            },
+        )
+    }
+
     /// The symbols under `dir` that the rest of the code uses most, by file,
     /// within `max_tokens`; see [`map::codebase_map`].
     pub fn codebase_map(
@@ -2037,6 +2064,30 @@ pub struct FindReferencesParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CallGraphParams {
+    /// Path relative to the workspace root of the callable definition.
+    pub path: String,
+    /// Exact simple or qualified callable name.
+    pub name: String,
+    /// Optional starting line, to select a definition with a duplicate name.
+    pub line: Option<usize>,
+    /// Optional starting byte, to distinguish same-line definitions.
+    pub start_byte: Option<usize>,
+    /// Optional symbol SHA-256 fingerprint from an earlier call; stale identities are rejected.
+    pub fingerprint: Option<String>,
+    /// Restrict the scan to a directory or file within the workspace.
+    pub dir: Option<String>,
+    /// Traversal depth (default 1, maximum 3); ambiguous edges are never expanded.
+    pub depth: Option<usize>,
+    /// Maximum printed call edges (default 50, maximum 200).
+    pub limit: Option<usize>,
+    /// Soft estimated output token budget (default 2000, maximum 10000).
+    pub max_tokens: Option<usize>,
+    /// Maximum files inspected (default 500, maximum 2000).
+    pub max_files: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CodebaseMapParams {
     /// Sub-directory relative to the workspace root to map, or the absolute
     /// path of a dependency source. Default: the root.
@@ -2380,6 +2431,38 @@ impl AstLens {
                 p.dir.as_deref(),
                 p.include_definitions.unwrap_or(false),
                 p.limit.unwrap_or(DEFAULT_HIT_LIMIT),
+            )
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Find syntactic callers and callees of a named callable in Rust, JavaScript, TypeScript/TSX or Go. Shows call-expression locations and possible definitions, not proven semantic bindings; ambiguous or dynamic dispatch stays uncertain. Scope, depth, files, edges and output are bounded.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn symbol_call_graph(
+        &self,
+        Parameters(p): Parameters<CallGraphParams>,
+    ) -> Result<String, String> {
+        self.run(move |ws| {
+            ws.symbol_call_graph(
+                &p.path,
+                p.dir.as_deref(),
+                &GraphOptions {
+                    name: &p.name,
+                    line: p.line,
+                    start_byte: p.start_byte,
+                    fingerprint: p.fingerprint.as_deref(),
+                    depth: p.depth.unwrap_or(1),
+                    limit: p.limit.unwrap_or(50),
+                    max_tokens: p.max_tokens.unwrap_or(DEFAULT_MAP_TOKENS),
+                    max_files: p.max_files.unwrap_or(500),
+                },
             )
         })
         .await

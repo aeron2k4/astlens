@@ -5,6 +5,7 @@ pub mod changes;
 pub mod map;
 pub mod mentions;
 pub mod names;
+pub mod navigation;
 pub mod refs;
 pub(crate) mod stamp;
 pub mod store_format;
@@ -18,7 +19,6 @@ use std::sync::atomic::{AtomicUsize, Ordering as SeqOrdering};
 use serde::Serialize;
 
 use crate::ast::parser::{Lang, Symbol, SymbolKind};
-#[cfg(test)]
 use crate::git;
 use cache::ParseCache;
 use names::Query;
@@ -164,7 +164,6 @@ pub(crate) fn line_excerpt(source: &str, byte: usize) -> String {
 /// They are relative to `root` when `dir` is inside it, and absolute when
 /// not, so `root.join` gives each file's path either way. A `dir` that is a
 /// file gives that file alone, even when it is hidden or ignored.
-#[cfg(test)]
 fn files_under(root: &Path, dir: &Path, max_files: usize) -> (Vec<PathBuf>, bool) {
     files_under_impl(root, dir, max_files, git::list_files)
 }

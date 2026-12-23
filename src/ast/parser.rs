@@ -858,6 +858,41 @@ pub fn parse_source(lang: Lang, source: &str) -> Result<ParsedFile, ParseError> 
     })
 }
 
+/// A bounded parse for navigation, returning the tree and symbol ranges from
+/// the same source snapshot, without collecting the separate identifier index.
+pub(crate) fn navigation_tree(
+    lang: Lang,
+    source: &str,
+    budget: Duration,
+) -> Result<(tree_sitter::Tree, Vec<Symbol>, bool), ParseError> {
+    let started = Instant::now();
+    let mut parser = Parser::new();
+    parser.set_language(&lang.grammar())?;
+    let mut progress = |_: &tree_sitter::ParseState| {
+        if started.elapsed() < budget {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    };
+    let bytes = source.as_bytes();
+    let options = tree_sitter::ParseOptions::new().progress_callback(&mut progress);
+    let tree = parser
+        .parse_with_options(
+            &mut |i, _| bytes.get(i..).unwrap_or_default(),
+            None,
+            Some(options),
+        )
+        .ok_or(ParseError::NoTree)?;
+    let (symbols, incomplete) = extract_symbols(
+        lang,
+        tree.root_node(),
+        source,
+        budget.saturating_sub(started.elapsed()),
+    )?;
+    Ok((tree, symbols, incomplete))
+}
+
 /// Start bytes of identifier leaves (identifier, type_identifier,
 /// field_identifier, property_identifier, ..., GDScript's `name` for the name
 /// a definition declares, and Ruby's `constant` for a class, module or

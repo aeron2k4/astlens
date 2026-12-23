@@ -3,6 +3,14 @@
 All notable changes to astlens. Versions follow [Semantic Versioning](https://semver.org/).
 Each entry ends with the commits that made it.
 
+## 0.11.0 (2026-12-24)
+
+### Added
+
+- Add the bounded, read-only `symbol_call_graph` MCP tool for Rust, JavaScript, TypeScript/TSX and Go. Return syntactic callers and callees with call-expression locations and candidate definitions; ambiguous calls are not presented as resolved semantic bindings.
+- Return snapshot-specific symbol identities with source fingerprints and reject stale targets. Confine source reads to the selected workspace, bound read attempts, and reject files that change during a read.
+- Limit traversal depth, file count, edge count, analysis time and output size. Guarded multi-file edits and semantic rename remain future work.
+
 ## 0.10.1 (2026-12-22)
 
 ### Fixed
