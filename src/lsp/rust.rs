@@ -167,7 +167,11 @@ impl TrustedConfig {
 fn settings() -> Value {
     json!({
         "cargo": {
-            "autoreload": false,
+            // A fresh analyzer needs initial workspace discovery. With
+            // autoreload disabled it may report a permanently stale workspace
+            // rather than index the Cargo project. Trust is explicit, Cargo
+            // remains offline, and executable build/proc-macro hooks stay off.
+            "autoreload": true,
             "buildScripts": { "enable": false }
         },
         "procMacro": { "enable": false },
@@ -350,6 +354,7 @@ impl RustSession {
             "workspaceFolders": [{"uri": config.root_uri, "name": "workspace"}],
             "capabilities": {
                 "general": {"positionEncodings": ["utf-8", "utf-16", "utf-32"]},
+                "experimental": {"serverStatusNotification": true},
                 "workspace": {"configuration": true, "workspaceFolders": true, "applyEdit": false},
                 "textDocument": {
                     "synchronization": {"dynamicRegistration": false},
@@ -402,14 +407,14 @@ impl RustSession {
         uri: &str,
         source: &str,
         deadline: Instant,
-    ) -> Result<(), AdapterError> {
+    ) -> Result<bool, AdapterError> {
         let digest: [u8; 32] = Sha256::digest(source.as_bytes()).into();
         if self
             .open
             .as_ref()
             .is_some_and(|doc| doc.uri == uri && doc.digest == digest)
         {
-            return Ok(());
+            return Ok(false);
         }
         self.close_document(deadline)?;
         self.client.document(
@@ -423,7 +428,7 @@ impl RustSession {
             uri: uri.to_owned(),
             digest,
         });
-        Ok(())
+        Ok(true)
     }
 
     /// Resolve one Rust source position. Empty/ambiguous/external results
@@ -458,7 +463,13 @@ impl RustSession {
             .ok_or(AdapterError::InvalidWorkspace)?;
         workspace_file_uri(&self.root, &uri).ok_or(AdapterError::InvalidWorkspace)?;
 
-        self.sync_document(&uri, source, deadline)?;
+        if self.sync_document(&uri, source, deadline)? {
+            // Initialize acknowledgement is not workspace index readiness.
+            // Wait after opening the source so the first resolve cannot use
+            // the analyzer's fallback single-file view during project load.
+            self.client
+                .wait_for_rust_analyzer_ready(remaining(deadline)?)?;
+        }
         self.definitions += 1;
         let result = self.client.request(
             Query::Definition,
