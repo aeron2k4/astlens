@@ -330,6 +330,40 @@ pub fn clear_idle_session() {
     drop(IDLE.take());
 }
 
+// A passive readiness timeout alone can be parked; every other error is
+// sticky for the whole lease, even if a later query succeeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaseState {
+    Healthy,
+    Warming,
+    Failed,
+}
+
+impl LeaseState {
+    fn observe<T>(&mut self, result: &Result<T, AdapterError>) {
+        if *self != Self::Failed {
+            *self = match result {
+                Ok(_) => Self::Healthy,
+                Err(AdapterError::Warming) => Self::Warming,
+                Err(_) => Self::Failed,
+            };
+        }
+    }
+}
+
+fn idle_expiry(now: Instant, pending_since: Option<Instant>) -> Option<Instant> {
+    // Do not turn repeated warming requests into an indefinitely retained
+    // pending process. Once ready, an ordinary idle period starts afresh.
+    let expires = pending_since.unwrap_or(now) + IDLE_TTL;
+    (expires > now).then_some(expires)
+}
+
+fn idle_document_valid(open: bool, pending: bool) -> bool {
+    // Healthy idle sessions have closed documents. Only warming can park
+    // one open snapshot, and the next query rechecks URI and source digest.
+    open == pending
+}
+
 /// A fresh per-request query budget and deadline over either a new or
 /// identical, healthy idle analyzer. Dropping a lease without finishing
 /// always terminates the process.
@@ -338,7 +372,7 @@ pub struct RustLease {
     key: Option<RetentionKey>,
     corpus: Option<[u8; 32]>,
     reused: bool,
-    failed: bool,
+    state: LeaseState,
     epoch: u64,
 }
 
@@ -366,16 +400,24 @@ impl RustLease {
         if let Some(mut entry) = idle {
             if entry.matches(key.as_ref(), Instant::now())
                 && !entry.session.is_closed()
-                && entry.session.open.is_none()
+                && idle_document_valid(
+                    entry.session.open.is_some(),
+                    entry.session.pending_since.is_some(),
+                )
             {
                 entry.session.deadline = deadline;
                 entry.session.definitions = 0;
+                let state = if entry.session.pending_since.is_some() {
+                    LeaseState::Warming
+                } else {
+                    LeaseState::Healthy
+                };
                 return Ok(Self {
                     session: entry.session,
                     key,
                     corpus: corpus_fingerprint,
                     reused: true,
-                    failed: false,
+                    state,
                     epoch,
                 });
             }
@@ -387,7 +429,7 @@ impl RustLease {
             key,
             corpus: corpus_fingerprint,
             reused: false,
-            failed: false,
+            state: LeaseState::Healthy,
             epoch,
         })
     }
@@ -404,7 +446,7 @@ impl RustLease {
         deadline: Instant,
     ) -> Result<Option<DefinitionLocation>, AdapterError> {
         let result = self.session.definition(path, source, byte_offset, deadline);
-        self.failed |= result.is_err();
+        self.state.observe(&result);
         result
     }
 
@@ -413,27 +455,47 @@ impl RustLease {
             mut session,
             key,
             corpus,
-            failed,
+            state,
             epoch,
             ..
         } = self;
-        let Some(key) = key.filter(|_| healthy && !failed && !session.is_closed()) else {
+        let Some(key) =
+            key.filter(|_| healthy && state != LeaseState::Failed && !session.is_closed())
+        else {
             return Ok(()); // Drop terminates transient or unhealthy sessions.
         };
         // The caller reserves a small portion of the overall map deadline
         // for cleanup/revalidation after the query deadline has elapsed.
-        session.close_document(deadline)?;
-        session
-            .client
-            .wait_for_rust_analyzer_ready(remaining(deadline)?)?;
+        match state {
+            LeaseState::Healthy => {
+                session.close_document(deadline)?;
+                session
+                    .client
+                    .wait_for_rust_analyzer_ready(remaining(deadline)?)?;
+            }
+            LeaseState::Warming => {
+                // No semantic RPC is outstanding. Closing/reopening here
+                // could restart indexing; preserve the pending document and
+                // let the next lease poll readiness. Any failed identity
+                // check below still drops the entire process.
+                if session.pending_since.is_none() || session.open.is_none() {
+                    return Ok(());
+                }
+            }
+            LeaseState::Failed => return Ok(()),
+        }
         let config = TrustedConfig::from_env(&session.root)?;
         let server = command(&config);
         let current = retention_key(&config, &server, corpus, deadline);
-        if current.as_ref() == Some(&key) && !session.is_closed() && session.open.is_none() {
+        if current.as_ref() == Some(&key)
+            && !session.is_closed()
+            && idle_document_valid(session.open.is_some(), session.pending_since.is_some())
+            && let Some(expires) = idle_expiry(Instant::now(), session.pending_since)
+        {
             IDLE.put(
                 IdleEntry {
                     key,
-                    expires: Instant::now() + IDLE_TTL,
+                    expires,
                     session,
                 },
                 epoch,
@@ -486,6 +548,33 @@ mod tests {
             corpus,
             Instant::now() + Duration::from_secs(1),
         )
+    }
+
+    #[test]
+    fn passive_warming_is_not_healthy_and_rpc_errors_are_sticky() {
+        let mut state = LeaseState::Healthy;
+        state.observe(&Err::<(), _>(AdapterError::Warming));
+        assert_eq!(state, LeaseState::Warming);
+        state.observe(&Ok(()));
+        assert_eq!(state, LeaseState::Healthy);
+        state.observe(&Err::<(), _>(AdapterError::Timeout));
+        assert_eq!(state, LeaseState::Failed);
+        state.observe(&Err::<(), _>(AdapterError::Warming));
+        state.observe(&Ok(()));
+        assert_eq!(state, LeaseState::Failed);
+    }
+
+    #[test]
+    fn pending_document_requires_pending_state_and_has_fixed_expiry() {
+        assert!(idle_document_valid(true, true));
+        assert!(idle_document_valid(false, false));
+        assert!(!idle_document_valid(true, false));
+        assert!(!idle_document_valid(false, true));
+        let now = Instant::now();
+        let later = now + Duration::from_secs(10);
+        assert_eq!(idle_expiry(later, Some(now)), Some(now + IDLE_TTL));
+        assert_eq!(idle_expiry(now + IDLE_TTL, Some(now)), None);
+        assert_eq!(idle_expiry(later, None), Some(later + IDLE_TTL));
     }
 
     #[test]

@@ -63,6 +63,8 @@ pub enum AdapterError {
     InvalidWorkspace,
     #[error("language-server request deadline exceeded")]
     Timeout,
+    #[error("language-server workspace is still warming")]
+    Warming,
     #[error("requested language-server capability is unavailable")]
     Unsupported,
     #[error("invalid source position")]
@@ -85,6 +87,7 @@ impl AdapterError {
             Self::InvalidConfig => "invalid_config",
             Self::InvalidWorkspace => "invalid_workspace",
             Self::Timeout => "timeout",
+            Self::Warming => "warming",
             Self::Unsupported => "unsupported",
             Self::InvalidPosition => "invalid_position",
             Self::SourceLimit => "source_limit",
@@ -342,6 +345,7 @@ pub struct RustSession {
     root: PathBuf,
     encoding: PositionEncoding,
     open: Option<OpenDocument>,
+    pending_since: Option<Instant>,
     deadline: Instant,
     definitions: usize,
 }
@@ -398,6 +402,7 @@ impl RustSession {
             root: config.root,
             encoding,
             open: None,
+            pending_since: None,
             deadline,
             definitions: 0,
         })
@@ -481,10 +486,19 @@ impl RustSession {
 
         if self.sync_document(&uri, source, deadline)? {
             // Initialize acknowledgement is not workspace index readiness.
-            // Wait after opening the source so the first resolve cannot use
-            // the analyzer's fallback single-file view during project load.
-            self.client
-                .wait_for_rust_analyzer_ready(remaining(deadline)?)?;
+            // Keep the same pending timestamp until the server has actually
+            // settled, even when a subsequent request changes focus.
+            self.pending_since.get_or_insert_with(Instant::now);
+        }
+        if self.pending_since.is_some() {
+            // A retained pending document with identical contents needs no
+            // second didOpen, but it MUST complete readiness before any
+            // semantic query. A passive receive timeout is not an RPC
+            // failure; it may be parked by an explicitly permitting caller.
+            if !self.client.poll_rust_analyzer_ready(remaining(deadline)?)? {
+                return Err(AdapterError::Warming);
+            }
+            self.pending_since = None;
         }
         self.definitions += 1;
         let result = self.client.request(
