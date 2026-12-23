@@ -105,6 +105,36 @@ pub(super) fn summarize(
     summary
 }
 
+/// For an architecture-sized hybrid map, reserve a small prefix for one
+/// representative from each highly ranked, semantically connected file.
+/// Preserve the underlying scores and order of the rest. A tiny or AST-only
+/// map keeps its original ordering and does not promote unrelated decoys.
+pub(super) fn diversify(plan: &mut RankPlan, evidence: &Evidence, max_tokens: usize) {
+    if max_tokens < 400 || evidence.cross_file_resolved == 0 {
+        return;
+    }
+    let connected: BTreeSet<_> = evidence
+        .edges
+        .iter()
+        .filter(|e| e.from != e.file)
+        .flat_map(|e| [e.from, e.file])
+        .collect();
+    let limit = (max_tokens / 160).clamp(3, 12);
+    let mut selected = BTreeSet::new();
+    let mut prefix = Vec::with_capacity(limit);
+    let mut remainder = Vec::with_capacity(plan.candidates.len());
+    for candidate in std::mem::take(&mut plan.candidates) {
+        let file = candidate.file as usize;
+        if prefix.len() < limit && connected.contains(&file) && selected.insert(file) {
+            prefix.push(candidate);
+        } else {
+            remainder.push(candidate);
+        }
+    }
+    prefix.extend(remainder);
+    plan.candidates = prefix;
+}
+
 /// Personalized PageRank over confirmed cross-file edges, with the original
 /// AST ranks as the teleport distribution. Duplicate source-to-target-symbol
 /// evidence contributes once. Empty evidence returns the AST plan unchanged.
@@ -323,5 +353,16 @@ mod tests {
             summarize(&resolved, &names, &paths, &evidence, 1000),
             "definition: app.rs:1 run -> storage.rs:1 load\n"
         );
+        let mut diverse = rerank(&plan, &names, &paths, &evidence);
+        let n = diverse.candidates.len();
+        diversify(&mut diverse, &evidence, 1000);
+        assert_eq!(
+            &diverse.candidates[..2]
+                .iter()
+                .map(|c| c.file)
+                .collect::<BTreeSet<_>>(),
+            &BTreeSet::from([0, 2])
+        );
+        assert_eq!(diverse.candidates.len(), n);
     }
 }

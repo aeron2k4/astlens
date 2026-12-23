@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use tree_sitter::Node;
 
 const MAX_SOURCE_FILES: usize = 8;
+const MAX_QUERIES_PER_FILE: usize = 8;
+const MAX_CALL_CANDIDATES: usize = 512;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_WORK: Duration = Duration::from_secs(5);
 const VALIDATE_RESERVE: Duration = Duration::from_millis(250);
@@ -49,6 +51,9 @@ fn terminal(mut callee: Node<'_>) -> Option<Node<'_>> {
 }
 
 fn call_offsets(source: &str, limit: usize, deadline: Instant) -> Vec<usize> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let Some(budget) = deadline.checked_duration_since(Instant::now()) else {
         return Vec::new();
     };
@@ -61,7 +66,7 @@ fn call_offsets(source: &str, limit: usize, deadline: Instant) -> Vec<usize> {
     let mut result = Vec::new();
     let mut cursor = tree.walk();
     loop {
-        if result.len() >= limit || Instant::now() >= deadline {
+        if result.len() >= MAX_CALL_CANDIDATES || Instant::now() >= deadline {
             break;
         }
         let node = cursor.node();
@@ -78,11 +83,25 @@ fn call_offsets(source: &str, limit: usize, deadline: Instant) -> Vec<usize> {
                 break;
             }
             if !cursor.goto_parent() {
-                return result;
+                return spread_offsets(result, limit);
             }
         }
     }
-    result
+    spread_offsets(result, limit)
+}
+
+/// A large focus file must not consume every request. Sample across the
+/// discovered syntax locations rather than just its first helper calls.
+fn spread_offsets(offsets: Vec<usize>, limit: usize) -> Vec<usize> {
+    if offsets.len() <= limit {
+        return offsets;
+    }
+    if limit <= 1 {
+        return offsets.into_iter().take(limit).collect();
+    }
+    (0..limit)
+        .map(|i| offsets[i * (offsets.len() - 1) / (limit - 1)])
+        .collect()
 }
 
 /// Match the *selection range*, not a coincidental name elsewhere in a
@@ -186,7 +205,13 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
         Ok(session) => session,
         Err(error) => return fallback(error.code()),
     };
-    let warm = session.reused();
+    let startup = if session.resumed_warming() {
+        "resumed LSP indexing"
+    } else if session.reused() {
+        "warm LSP"
+    } else {
+        "cold LSP"
+    };
 
     // Build the index entirely from already selected paths, without walking
     // or opening any path returned from the server.
@@ -228,6 +253,7 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
     let mut loaded = BTreeMap::<usize, Arc<CachedFile>>::new();
     let mut records = Vec::<Option<DefinitionEdge>>::new();
     let mut reason = None;
+    let mut snapshot_ok = true;
     'sample: while let Some(from) = queue.pop_front() {
         if Instant::now() >= query_deadline || records.len() == MAX_QUERIES {
             reason = Some("sampling budget reached");
@@ -235,10 +261,15 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
         }
         let Some(source) = checked_file(root, &paths[from], access, cache, &digests[from]) else {
             reason.get_or_insert("source snapshot unavailable");
+            snapshot_ok = false;
             continue;
         };
         loaded.insert(from, Arc::clone(&source));
-        let offsets = call_offsets(&source.source, MAX_QUERIES - records.len(), query_deadline);
+        let offsets = call_offsets(
+            &source.source,
+            (MAX_QUERIES - records.len()).min(MAX_QUERIES_PER_FILE),
+            query_deadline,
+        );
         for byte in offsets {
             if Instant::now() >= query_deadline {
                 reason = Some("sampling budget reached");
@@ -276,8 +307,11 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    records.push(None);
-                    reason = Some(error.code());
+                    let code = error.code();
+                    if code != "warming" {
+                        records.push(None);
+                    }
+                    reason = Some(code);
                     break 'sample;
                 }
             }
@@ -291,25 +325,34 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
 
     // Revalidate both endpoints against the exact map input fingerprints
     // after querying. If the deadline runs out, unvalidated edges are dropped.
-    let endpoint_ids: BTreeSet<_> = records
+    let mut endpoint_ids: BTreeSet<_> = records
         .iter()
         .flatten()
         .flat_map(|e| [e.from, e.file])
         .collect();
+    // The source document can already be synchronized during a pending
+    // warm-up even though no new definition request was sent. Verify it too.
+    if reason == Some("warming") {
+        endpoint_ids.extend(loaded.keys().copied());
+    }
     let mut fresh = BTreeSet::new();
     for f in endpoint_ids {
         if Instant::now() >= deadline {
             reason = Some("snapshot validation budget reached");
+            snapshot_ok = false;
             break;
         }
         if checked_file(root, &paths[f], access, cache, &digests[f]).is_some() {
             fresh.insert(f);
         } else {
             reason.get_or_insert("source snapshot changed");
+            snapshot_ok = false;
         }
     }
-    let healthy =
-        reason.is_none_or(|r| r == "sampling budget reached") && Instant::now() < query_deadline;
+    let healthy = snapshot_ok
+        && (reason.is_none_or(|r| r == "sampling budget reached")
+            && Instant::now() < query_deadline
+            || reason == Some("warming") && fingerprint.is_some() && Instant::now() < deadline);
     let _ = session.finish(healthy, deadline);
     let mut evidence = Evidence::default();
     for edge in records {
@@ -325,7 +368,7 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
     } else {
         format!(
             "mode: hybrid Rust definition sampling ({}); {}/{} call sites verified, {} distinct edges; other relations remain candidates{}\n",
-            if warm { "warm LSP" } else { "cold LSP" },
+            startup,
             evidence.resolved,
             evidence.attempted,
             evidence.edges.len(),
@@ -352,6 +395,7 @@ mod tests {
             })
             .collect();
         assert_eq!(tokens, ["alias", "load", "get"]);
+        assert_eq!(spread_offsets((0..10).collect(), 3), vec![0, 4, 9]);
     }
     #[test]
     fn definition_location_is_exact_not_a_body_mention() {

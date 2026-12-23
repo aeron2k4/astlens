@@ -409,9 +409,11 @@ pub fn codebase_map_mode(
     });
     // AST cache entries stay purely AST. An opt-in LSP sample is transient
     // and never reused as semantic evidence after a workspace/server change.
-    let enriched = semantic
-        .as_ref()
-        .map(|result| evidence::rerank(&plan, &names, &slashed, &result.evidence));
+    let enriched = semantic.as_ref().map(|result| {
+        let mut enriched = evidence::rerank(&plan, &names, &slashed, &result.evidence);
+        evidence::diversify(&mut enriched, &result.evidence, opts.max_tokens);
+        enriched
+    });
     let plan = enriched.as_ref().unwrap_or(&plan);
     let semantic_header = semantic.as_ref().map(|result| {
         let mut header = result.status.clone();
