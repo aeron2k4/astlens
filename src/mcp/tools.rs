@@ -208,8 +208,13 @@ impl Workspace {
                 .root
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = state.path != wf.initial_root;
             state.path = wf.initial_root.clone();
             state.explicit = false;
+            drop(state);
+            if changed {
+                crate::lsp::rust::clear_idle_session();
+            }
             return;
         }
         let Ok(canonical) = PathBuf::from(&raw).canonicalize() else {
@@ -223,8 +228,13 @@ impl Workspace {
             .root
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = state.path != canonical;
         state.path = canonical.clone();
         state.explicit = true;
+        drop(state);
+        if changed {
+            crate::lsp::rust::clear_idle_session();
+        }
         tracing::debug!(root = %canonical.display(), "workspace root synced from root file");
     }
 
@@ -265,8 +275,13 @@ impl Workspace {
             .root
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = state.path != canonical;
         state.path = canonical.clone();
         state.explicit = true;
+        drop(state);
+        if changed {
+            crate::lsp::rust::clear_idle_session();
+        }
         tracing::info!(root = %canonical.display(), "workspace root updated from MCP client");
         Ok(canonical)
     }

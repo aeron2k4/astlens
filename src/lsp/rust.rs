@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 #[path = "pool.rs"]
 mod pool;
-pub use pool::RustLease;
+pub use pool::{RustLease, clear_idle_session};
 
 const MAX_SESSION_TIME: Duration = Duration::from_secs(5);
 const MAX_SOURCE_BYTES: usize = 512 * 1024;

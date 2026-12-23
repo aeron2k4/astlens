@@ -17,6 +17,7 @@ use crate::index::worktree::WorktreeRoot;
 use std::fs;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 
@@ -246,12 +247,14 @@ struct IdlePool {
     slot: Mutex<Option<IdleEntry<RustSession>>>,
     changed: Condvar,
     worker: OnceLock<bool>,
+    epoch: AtomicU64,
 }
 
 static IDLE: IdlePool = IdlePool {
     slot: Mutex::new(None),
     changed: Condvar::new(),
     worker: OnceLock::new(),
+    epoch: AtomicU64::new(0),
 };
 
 impl IdlePool {
@@ -267,7 +270,7 @@ impl IdlePool {
         entry
     }
 
-    fn put(&'static self, entry: IdleEntry<RustSession>) {
+    fn put(&'static self, entry: IdleEntry<RustSession>, epoch: u64) {
         if !*self.worker.get_or_init(|| {
             thread::Builder::new()
                 .name("astlens-lsp-idle".into())
@@ -277,7 +280,13 @@ impl IdlePool {
             // No reaper => no idle process.
             return;
         }
-        let old = self.lock().replace(entry);
+        let mut slot = self.lock();
+        if self.epoch.load(Ordering::Acquire) != epoch {
+            drop(slot);
+            return;
+        }
+        let old = slot.replace(entry);
+        drop(slot);
         self.changed.notify_one();
         drop(old);
     }
@@ -314,6 +323,13 @@ impl IdlePool {
     }
 }
 
+/// Stop the idle analyzer immediately on server shutdown or workspace root
+/// change. An in-flight lease from the previous epoch cannot repopulate it.
+pub fn clear_idle_session() {
+    IDLE.epoch.fetch_add(1, Ordering::AcqRel);
+    drop(IDLE.take());
+}
+
 /// A fresh per-request query budget and deadline over either a new or
 /// identical, healthy idle analyzer. Dropping a lease without finishing
 /// always terminates the process.
@@ -323,6 +339,7 @@ pub struct RustLease {
     corpus: Option<[u8; 32]>,
     reused: bool,
     failed: bool,
+    epoch: u64,
 }
 
 impl RustLease {
@@ -332,6 +349,7 @@ impl RustLease {
         deadline: Instant,
     ) -> Result<Self, AdapterError> {
         let deadline = deadline.min(Instant::now() + MAX_SESSION_TIME);
+        let epoch = IDLE.epoch.load(Ordering::Acquire);
         let config = match TrustedConfig::from_env(root) {
             Ok(config) => config,
             Err(error) => {
@@ -358,6 +376,7 @@ impl RustLease {
                     corpus: corpus_fingerprint,
                     reused: true,
                     failed: false,
+                    epoch,
                 });
             }
             drop(entry);
@@ -369,6 +388,7 @@ impl RustLease {
             corpus: corpus_fingerprint,
             reused: false,
             failed: false,
+            epoch,
         })
     }
 
@@ -394,6 +414,7 @@ impl RustLease {
             key,
             corpus,
             failed,
+            epoch,
             ..
         } = self;
         let Some(key) = key.filter(|_| healthy && !failed && !session.is_closed()) else {
@@ -409,11 +430,14 @@ impl RustLease {
         let server = command(&config);
         let current = retention_key(&config, &server, corpus, deadline);
         if current.as_ref() == Some(&key) && !session.is_closed() && session.open.is_none() {
-            IDLE.put(IdleEntry {
-                key,
-                expires: Instant::now() + IDLE_TTL,
-                session,
-            });
+            IDLE.put(
+                IdleEntry {
+                    key,
+                    expires: Instant::now() + IDLE_TTL,
+                    session,
+                },
+                epoch,
+            );
         }
         Ok(())
     }
