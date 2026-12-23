@@ -4,6 +4,8 @@
 //! cargo run --release --locked --example mcp_bench -- target/release/astlens
 //! Optional: set BENCH_FILES, BENCH_ROUNDS, BENCH_ROOT, BENCH_QUERY.
 //! BENCH_ROOT is read-only; mutation probes run only on generated temp fixtures.
+//! BENCH_HYBRID_MAP=1 benchmarks AST/hybrid map only on a user-trusted
+//! BENCH_ROOT. Requires ASTLENS_LSP_TRUSTED_ROOT and ASTLENS_LSP_RUST_ANALYZER.
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -11,7 +13,10 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -158,6 +163,165 @@ fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
+// Sample the actual MCP process and its descendants (LSP and toolchain
+// children) while a request is active. These are sampled RSS maxima, not a
+// hard cap or unique memory accounting; shared pages may be counted twice.
+#[cfg(target_os = "linux")]
+fn sampled_rss(pid: u32) -> Option<(u64, u64)> {
+    use std::collections::BTreeSet;
+    fn rss(pid: u32) -> Option<u64> {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        status.lines().find_map(|line| {
+            line.strip_prefix("VmRSS:")?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+    }
+    let parent = rss(pid)?;
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![pid];
+    let mut child_rss = 0u64;
+    while let Some(p) = pending.pop() {
+        if !seen.insert(p) {
+            continue;
+        }
+        if seen.len() > 64 {
+            return None;
+        }
+        if p != pid {
+            child_rss = child_rss.saturating_add(rss(p).unwrap_or(0));
+        }
+        // A server can be spawned by a worker thread rather than the main
+        // thread, so inspect the children files of its tasks.
+        if let Ok(tasks) = fs::read_dir(format!("/proc/{p}/task")) {
+            for task in tasks.flatten() {
+                if let Ok(children) = fs::read_to_string(task.path().join("children")) {
+                    pending.extend(
+                        children
+                            .split_whitespace()
+                            .filter_map(|s| s.parse::<u32>().ok()),
+                    );
+                }
+            }
+        }
+    }
+    Some((parent, child_rss))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sampled_rss(_pid: u32) -> Option<(u64, u64)> {
+    None
+}
+
+type MapSample = (String, f64, Option<(u64, u64)>);
+
+fn map_sample(client: &mut Client, args: Value) -> Result<MapSample> {
+    let stop = AtomicBool::new(false);
+    let pid = client.child.id();
+    thread::scope(|scope| {
+        let sampler = scope.spawn(|| {
+            let mut peak = None::<(u64, u64)>;
+            let deadline = Instant::now() + REQUEST_TIMEOUT;
+            while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                if let Some((parent, children)) = sampled_rss(pid) {
+                    let old = peak.unwrap_or_default();
+                    peak = Some((old.0.max(parent), old.1.max(children)));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            peak
+        });
+        let output = client.tool("codebase_map", args);
+        stop.store(true, Ordering::Relaxed);
+        let peak = sampler.join().ok().flatten();
+        output.map(|(text, elapsed)| (text, elapsed, peak))
+    })
+}
+
+fn hybrid_map_bench(
+    binary: &Path,
+    root: &Path,
+    cache: &Path,
+    max_files: usize,
+    rounds: usize,
+) -> Result<()> {
+    let trusted = std::env::var_os("ASTLENS_LSP_TRUSTED_ROOT")
+        .context("set ASTLENS_LSP_TRUSTED_ROOT to this trusted BENCH_ROOT")?;
+    ensure!(
+        PathBuf::from(trusted).canonicalize()? == root,
+        "BENCH_ROOT must equal the explicitly trusted root"
+    );
+    let configured = PathBuf::from(
+        std::env::var_os("ASTLENS_LSP_RUST_ANALYZER")
+            .context("configure an absolute rust-analyzer binary")?,
+    );
+    ensure!(
+        configured.is_absolute() && configured.is_file(),
+        "configure an absolute rust-analyzer binary"
+    );
+    let focus: Vec<String> = std::env::var("BENCH_MAP_FOCUS").ok().into_iter().collect();
+    let tokens = env_usize("BENCH_MAP_TOKENS", 2000, 100_000)?;
+    let (mut client, startup) = Client::spawn(binary, root, cache, max_files)?;
+    println!(
+        "map-only MCP startup_ms={startup:.2} rounds={rounds} max_tokens={tokens} (shared AST cache; LSP reuse only for matching trusted corpus)"
+    );
+    for mode in ["ast", "hybrid"] {
+        let args = json!({"mode":mode,"focus":focus,"max_tokens":tokens});
+        let (first, cold, first_peak) = map_sample(&mut client, args.clone())?;
+        let mut samples = Vec::new();
+        let mut warm_samples = Vec::new();
+        let mut peak = first_peak;
+        let mut verified = usize::from(first.starts_with("mode: hybrid"));
+        let mut warm = usize::from(
+            first
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains("(warm LSP)")),
+        );
+        let mut example = first.lines().next().unwrap_or("").to_owned();
+        for _ in 0..rounds {
+            let (text, elapsed, sampled) = map_sample(&mut client, args.clone())?;
+            verified += usize::from(text.starts_with("mode: hybrid"));
+            if text.starts_with("mode: hybrid") {
+                let header = text.lines().next().unwrap_or("");
+                if header.contains("(warm LSP)") {
+                    warm += 1;
+                    warm_samples.push(elapsed);
+                }
+                example = header.to_owned();
+            }
+            if let Some((parent, children)) = sampled {
+                let old = peak.unwrap_or_default();
+                peak = Some((old.0.max(parent), old.1.max(children)));
+            }
+            samples.push(elapsed);
+        }
+        let p50 = quantile(&mut samples, 50);
+        let p95 = quantile(&mut samples, 95);
+        println!(
+            "{mode} first_ms={cold:.2} p50_ms={p50:.2} p95_ms={p95:.2} output_est_tokens={} successful_hybrid_calls={verified}/{} warm_lsp_calls={warm} sampled_peak_parent_kib={:?} sampled_peak_descendants_kib={:?}",
+            first.len().div_ceil(4),
+            rounds + 1,
+            peak.map(|p| p.0),
+            peak.and_then(|p| (p.1 != 0).then_some(p.1)),
+        );
+        if let Some(header) = first.lines().next() {
+            println!("first_header: {header}");
+        }
+        if verified > 0 {
+            println!("last_verified_header: {example}");
+        }
+        if !warm_samples.is_empty() {
+            let warm_p50 = quantile(&mut warm_samples, 50);
+            let warm_p95 = quantile(&mut warm_samples, 95);
+            println!("warm_verified_p50_ms={warm_p50:.2} warm_verified_p95_ms={warm_p95:.2}");
+        }
+    }
+    client.close()
+}
+
 fn quantile(samples: &mut [f64], percent: usize) -> f64 {
     samples.sort_by(f64::total_cmp);
     samples[(samples.len() * percent).div_ceil(100).saturating_sub(1)]
@@ -245,6 +409,13 @@ fn main() -> Result<()> {
     });
     let cache = scratch.path().join("cache");
     fs::create_dir_all(&cache)?;
+    if std::env::var_os("BENCH_HYBRID_MAP").is_some_and(|v| v == "1") {
+        ensure!(
+            !fixture,
+            "hybrid benchmark requires an explicitly trusted BENCH_ROOT"
+        );
+        return hybrid_map_bench(&binary, &root, &cache, max_files, rounds);
+    }
     let (mut client, startup) = Client::spawn(&binary, &root, &cache, max_files)?;
     println!(
         "corpus={} files={} rounds={rounds} max_files={max_files} cache=512MiB startup_ms={startup:.2}",
