@@ -188,7 +188,11 @@ fn settings() -> Value {
         "numThreads": 2,
         "procMacro": { "enable": false },
         "checkOnSave": false,
-        "cachePriming": { "enable": false }
+        // Make indexing readiness include the analyzer's bounded worker
+        // cache priming, avoiding an expensive lazy first definition query
+        // after the workspace has reported quiescence. The adapter remains
+        // explicitly opt-in and owns a single idle-expiring process.
+        "cachePriming": { "enable": true, "numThreads": 2 }
     })
 }
 
@@ -529,6 +533,17 @@ impl RustSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priming_is_bounded_and_build_execution_stays_disabled() {
+        let config = settings();
+        assert_eq!(config["numThreads"], 2);
+        assert_eq!(config["cachePriming"]["numThreads"], 2);
+        assert_eq!(config["cachePriming"]["enable"], true);
+        assert_eq!(config["cargo"]["buildScripts"]["enable"], false);
+        assert_eq!(config["procMacro"]["enable"], false);
+        assert_eq!(config["checkOnSave"], false);
+    }
 
     #[test]
     fn configuration_requires_explicit_trust_and_absolute_binary() {
