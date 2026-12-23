@@ -9,6 +9,7 @@ pub mod guard;
 pub mod index;
 pub mod install;
 pub mod libraries;
+pub mod lsp;
 pub mod mcp;
 pub mod opencode;
 pub mod update;
