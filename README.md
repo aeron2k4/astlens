@@ -309,6 +309,64 @@ for its most common build. Private symbols (a Go lower-case name, a Python
 the map leads with what the rest of the code can call. `focus` takes files or
 identifiers and ranks around them; `dir` limits the map to a directory.
 
+### Experimental hybrid codebase map (Rust)
+
+The default `codebase_map` is the fast, syntax-based map. For a trusted Rust
+workspace, an experimental `mode: "hybrid"` samples call-expression definition
+locations through an installed rust-analyzer, verifies source and target
+snapshots, and blends a separate semantic ranking with the AST rank. This helps
+distinguish same-named functions and aliases. It does not prove runtime trait
+dispatch or resolve every relation; the first line reports coverage and fallback.
+Larger hybrid maps reserve a bounded prefix for representative symbols in
+verified connected files and show a few definition relationships within the
+same token budget; small maps keep the ordinary score order.
+No LSP process starts unless **both** environment variables configure the exact
+trusted workspace and an absolute executable, and the request opts in:
+
+```sh
+export ASTLENS_LSP_TRUSTED_ROOT="$(pwd -P)"
+export ASTLENS_LSP_RUST_ANALYZER="$(rustup which rust-analyzer)"
+```
+
+Then call `codebase_map` with `{"mode":"hybrid","focus":["src/main.rs"]}`.
+Only one session may run concurrently in a process; each map samples at most
+64 call sites in up to eight selected Rust files, with a bounded enrichment
+deadline. A healthy analyzer may stay warm for a bounded 45-second idle period
+only when the complete trusted root inventory and configuration match; other
+scopes and discovered nested Cargo/toolchain projects start a transient session.
+If initial indexing is still pending at the request deadline, the map returns
+AST fallback (`warming`) without issuing an unready definition query. An
+eligible analyzer can continue indexing during that same bounded idle period;
+the next request must verify readiness and the key again. No repeated probes
+or extra semantic requests are sent automatically.
+No semantic edges are cached across calls. The analyzer's index is not a
+transactional snapshot of external dependencies.
+Missing, busy, unsupported, timed-out or ambiguous LSP
+results fall back to AST candidates; the default output and AST cache are
+unchanged. No LSP edits or arbitrary server commands are applied. Use only on
+projects you trust: rust-analyzer can invoke tooling, and disabling build
+scripts/procedural macros and check-on-save does not sandbox a language server.
+Analyzer background indexing/priming is limited to two workers; its entire
+process memory is not a hard portable RAM cap.
+
+On a trusted fixture, compare the modes using the real MCP entry point rather
+than only timing internal ranking:
+
+```sh
+BENCH_ROOT="$ASTLENS_LSP_TRUSTED_ROOT" BENCH_HYBRID_MAP=1 \
+  BENCH_MAP_FOCUS=src/app.rs BENCH_MAP_TOKENS=160 BENCH_ROUNDS=3 \
+  cargo run --release --locked --example mcp_bench -- target/release/astlens
+```
+
+Build the candidate binary first. The map-only benchmark reports cold/repeat
+latency, successful hybrid requests vs fallback, output tokens, and sampled
+parent/child RSS peaks on Linux. Reproducible ranking labels and the AST
+baseline are in `tests/fixtures/semantic_map/`. Report cold analyzer startup
+separately from warm-ready requests. RSS for descendants may be unavailable
+if the platform/sandbox does not expose process metadata.
+
+### Syntactic call graph
+
 `symbol_call_graph` takes a workspace-relative file `path` and exact callable
 `name` (optionally a starting `line` or `start_byte` to disambiguate). It returns
 call-expression locations, candidate definitions and a snapshot-specific

@@ -138,3 +138,67 @@ All synthetic create/edit/delete probes passed. Go warm search and references
 are slightly slower than the earlier bba6553 baseline; the map retains its
 roughly 12x warm improvement. Restart first search: 10.24 ms synthetic,
 176.95 ms Go. Prioritize accurate results over stale-cache speed.
+
+## Experimental hybrid Rust map (2026-12-24)
+
+Development branch on the Dot cloud Linux computer, optimized build with Rust
+1.100.1 and rust-analyzer 1.100.1, one analyzer at a time, two worker threads,
+offline Cargo, build scripts/proc macros/check-on-save disabled. These small
+samples document the experimental behavior, not a release performance claim
+or a comparable benchmark on the previous user's hardware.
+
+The labelled Rust fixture in `tests/fixtures/semantic_map/` yields AST-only
+NDCG@10 0.859957, precision@10 0.700, and recall@10 0.778. Injecting manually
+specified verified edges into the ranker yields NDCG@10 0.954882 (+11.0%
+relative); this is a **synthetic evidence** test, not an LSP accuracy metric.
+Live rust-analyzer sampling on the same trusted fixture subsequently verified
+6/6 candidate call sites and excluded the unrelated `decoy.rs` symbols in
+the focused 160-token map. The AST output remains covered by an exact snapshot.
+
+| Corpus / mode | First (ms) | Verified hybrid calls | Ready-warm P50 (ms) | Ready-warm P95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Rust fixture / AST | 13.93 | n/a | 0.96 | 1.08 |
+| Rust fixture / hybrid | 4035.17 | 6/6 (4 ready-warm) | 185.01 | 215.36 |
+| astlens v0.11.0, ef0eba5 / AST | 582.57 | n/a | 12.69 | 17.61 |
+| astlens v0.11.0, ef0eba5 / hybrid | 4053.86 (warming fallback) | 5/6 (3 ready-warm) | 304.76 | 355.73 |
+
+Measured through actual MCP stdio using five repeat requests after the first
+map, with shared AST cache within each corpus. Fixture focus: `src/app.rs`,
+160 tokens. Pinned astlens corpus focus: `src/index/map.rs`, 2,000 tokens.
+The last verified astlens request found 6/24 sampled call sites. An additional
+real request during resumed indexing showed 4/16 verified sites and 107
+symbols in five files, compared with the original focused AST map's 109
+symbols in three files; this is coverage evidence, not a general quality score.
+Cold time includes indexing; pending returns bounded AST fallback without
+submitting unready semantic requests, and a matching complete root can
+continue indexing on an idle-expiring lease. Before this change the same
+astlens corpus returned 0/4 useful hybrid requests. The optimized fixture
+meets the proposed 250ms ready-warm P95 target; the real codebase does not
+yet. Do not change the default mode or claim production readiness.
+
+A separate real fixture mutation probe switched the alias from storage to
+decoy after a warm map. The next map reported a cold analyzer and 8/8
+verified locations, not reuse of the previous corpus lease. This tests
+invalidation on changed source; it does not claim transactional workspace
+consistency. Sampled MCP parent RSS peaks were approximately 11.3 MiB
+(fixture) and 34.2 MiB (astlens). The cloud environment did not expose
+descendant RSS through the sampler, so total LSP memory and exact peak RSS
+are **unmeasured**, not zero. The one-session and two-worker policy plus
+idle TTL are resource controls, not a hard portable RSS cap.
+
+Reproduce on an explicitly trusted Rust fixture with an installed analyzer:
+
+```sh
+CARGO_BUILD_JOBS=2 cargo build --release --locked --bin astlens --example mcp_bench
+export ASTLENS_LSP_TRUSTED_ROOT="$(realpath tests/fixtures/semantic_map)"
+export ASTLENS_LSP_RUST_ANALYZER="$(rustup which rust-analyzer)"
+BENCH_ROOT="$ASTLENS_LSP_TRUSTED_ROOT" BENCH_MAP_FOCUS=src/app.rs \
+  BENCH_MAP_TOKENS=160 BENCH_HYBRID_MAP=1 BENCH_ROUNDS=5 \
+  target/release/examples/mcp_bench target/release/astlens
+```
+
+The benchmark is read-only with respect to astlens tools; a trusted analyzer
+can still invoke Cargo metadata and alter generated project bookkeeping
+(e.g. a missing lockfile). Use a disposable fixture or trusted project.
+Broader monorepo, Go/TS, cross-platform CI and agent-task comparisons remain
+future verification, and no new version is published solely on this evidence.
