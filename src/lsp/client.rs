@@ -511,6 +511,7 @@ pub struct Client {
     workspace_folders: Value,
     rust_analyzer_status: RustAnalyzerStatus,
     require_rust_analyzer_ready: bool,
+    rust_analyzer_ready_accepted: bool,
 }
 
 impl Client {
@@ -575,6 +576,7 @@ impl Client {
             workspace_folders,
             rust_analyzer_status: RustAnalyzerStatus::Missing,
             require_rust_analyzer_ready: false,
+            rust_analyzer_ready_accepted: false,
         };
         let deadline = client.deadline(limits.max_request_timeout)?;
         let response = client.request_inner("initialize", params, deadline)?;
@@ -640,35 +642,64 @@ impl Client {
     ///
     /// See <https://rust-analyzer.github.io/book/contributing/lsp-extensions.html#server-status>.
     pub fn wait_for_rust_analyzer_ready(&mut self, timeout: Duration) -> Result<(), LspError> {
-        let result = self
-            .deadline(timeout)
-            .and_then(|deadline| self.wait_for_ready_inner(deadline));
-        if result.is_ok() {
-            self.require_rust_analyzer_ready = true;
+        if self.poll_rust_analyzer_ready(timeout)? {
+            Ok(())
         } else {
             self.abort();
+            Err(LspError::Timeout)
         }
-        result
     }
 
-    fn wait_for_ready_inner(&mut self, deadline: Instant) -> Result<(), LspError> {
+    /// Bounded passive readiness polling for a background warm-up lease.
+    ///
+    /// Unlike the strict wait, a receive deadline while the status is still
+    /// missing, pending or not settled returns false without closing the
+    /// session. No semantic request is in flight, and each server-method
+    /// reply must be fully written and acknowledged before the next receive.
+    /// All other errors (including a blocked server-method reply) terminate
+    /// the session. Semantic requests stay disabled until a poll returns true.
+    /// The caller owns the process lease, idle TTL and global resource limits.
+    pub fn poll_rust_analyzer_ready(&mut self, timeout: Duration) -> Result<bool, LspError> {
+        self.require_rust_analyzer_ready = true;
+        self.rust_analyzer_ready_accepted = false;
+        let result = self.deadline(timeout).and_then(|deadline| {
+            self.transport()?;
+            self.poll_ready_inner(deadline)
+        });
+        match result {
+            Ok(ready) => {
+                self.rust_analyzer_ready_accepted = ready;
+                Ok(ready)
+            }
+            Err(error) => {
+                self.abort();
+                Err(error)
+            }
+        }
+    }
+
+    fn poll_ready_inner(&mut self, deadline: Instant) -> Result<bool, LspError> {
         for _ in 0..self.limits.max_messages_per_request {
-            remaining(deadline)?;
             let settle_deadline = match self.rust_analyzer_status {
                 RustAnalyzerStatus::Ready => Some(Instant::now() + READY_SETTLE),
                 RustAnalyzerStatus::Pending | RustAnalyzerStatus::Missing => None,
-                status => return status.check(),
+                status => return status.check().map(|()| true),
             };
             let wait_until = settle_deadline.map_or(deadline, |settle| settle.min(deadline));
             let received = recv_before(&self.transport()?.input, wait_until);
             let message = match received {
                 Err(LspError::Timeout)
-                    if settle_deadline
-                        .is_some_and(|settle| settle <= deadline && Instant::now() >= settle) =>
+                    if settle_deadline.is_some_and(|settle| {
+                        let now = Instant::now();
+                        settle <= now && now <= deadline
+                    }) =>
                 {
                     // Nothing else arrived during the settle interval.
-                    return self.rust_analyzer_status.check();
+                    return self.rust_analyzer_status.check().map(|()| true);
                 }
+                // This receive, and only this receive, may time out without
+                // terminating the process. No pending request/reply exists.
+                Err(LspError::Timeout) => return Ok(false),
                 other => other??,
             };
             let map = rpc_object(&message)?;
@@ -692,6 +723,9 @@ impl Client {
     ) -> Result<Value, LspError> {
         if self.is_closed() {
             return Err(LspError::Closed);
+        }
+        if self.require_rust_analyzer_ready && !self.rust_analyzer_ready_accepted {
+            return Err(LspError::Protocol("rust-analyzer readiness not confirmed"));
         }
         if !self.supports(query) {
             return Err(LspError::Unsupported);
@@ -1307,6 +1341,181 @@ mod tests {
             ));
             assert!(client.is_closed());
             assert_eq!(capture.messages().len(), 2);
+            drop(release);
+        }
+    }
+
+    // A synthetic reader that feeds messages on demand and otherwise waits.
+    // It represents the still-indexing server without launching a subprocess.
+    struct FeedReader {
+        bytes: Cursor<Vec<u8>>,
+        feed: Receiver<Vec<u8>>,
+    }
+
+    impl Read for FeedReader {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            if output.is_empty() {
+                return Ok(0);
+            }
+            loop {
+                let read = self.bytes.read(output)?;
+                if read > 0 {
+                    return Ok(read);
+                }
+                let Ok(bytes) = self.feed.recv() else {
+                    return Ok(0);
+                };
+                self.bytes = Cursor::new(bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn readiness_poll_preserves_pending_session_then_allows_queries_only_when_ready() {
+        let (feed, rx) = mpsc::sync_channel(1);
+        let reader = FeedReader {
+            bytes: Cursor::new(
+                [initialize_response(), status("ok", false)]
+                    .iter()
+                    .flat_map(frame)
+                    .collect(),
+            ),
+            feed: rx,
+        };
+        let (mut client, capture) = fake_client(reader, Limits::default());
+        assert!(
+            !client
+                .poll_rust_analyzer_ready(Duration::from_millis(40))
+                .unwrap()
+        );
+        assert!(!client.is_closed());
+        assert!(matches!(
+            client.request(Query::Definition, json!({}), Duration::from_secs(1)),
+            Err(LspError::Protocol("rust-analyzer readiness not confirmed"))
+        ));
+        assert_eq!(capture.messages().len(), 2); // no semantic query or retry
+        feed.send(frame(&status("ok", true))).unwrap();
+        assert!(
+            client
+                .poll_rust_analyzer_ready(Duration::from_secs(1))
+                .unwrap()
+        );
+        assert!(!client.is_closed());
+        assert_eq!(capture.messages().len(), 2);
+        feed.send(frame(&json!({"jsonrpc":"2.0","id":2,"result":[]})))
+            .unwrap();
+        assert!(
+            client
+                .request(Query::Definition, json!({}), Duration::from_secs(1))
+                .unwrap()
+                .is_array()
+        );
+        assert_eq!(capture.messages()[2]["method"], "textDocument/definition");
+        assert_eq!(capture.messages()[2]["id"], 2); // only actual semantic query
+        drop(feed);
+    }
+
+    #[test]
+    fn unsettled_ready_poll_is_not_accepted_until_a_later_poll() {
+        let (release, rx) = mpsc::sync_channel(1);
+        let (mut client, capture) = fake_client(
+            StallReader {
+                prefix: Cursor::new(
+                    [status("ok", true), initialize_response()]
+                        .iter()
+                        .flat_map(frame)
+                        .collect(),
+                ),
+                release: rx,
+            },
+            Limits::default(),
+        );
+        // A poll shorter than the readiness settle window is not proof.
+        assert!(
+            !client
+                .poll_rust_analyzer_ready(Duration::from_millis(2))
+                .unwrap()
+        );
+        assert!(!client.is_closed());
+        assert!(matches!(
+            client.request(Query::Definition, json!({}), Duration::from_secs(1)),
+            Err(LspError::Protocol("rust-analyzer readiness not confirmed"))
+        ));
+        assert!(
+            client
+                .poll_rust_analyzer_ready(Duration::from_secs(1))
+                .unwrap()
+        );
+        assert_eq!(capture.messages().len(), 2);
+        drop(release);
+    }
+
+    #[test]
+    fn readiness_poll_does_not_preserve_a_session_with_a_blocked_reply() {
+        let (release_read, read_rx) = mpsc::sync_channel(1);
+        let (release_write, write_rx) = mpsc::sync_channel(1);
+        let stalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let limits = Limits::default();
+        let transport = Transport::start(
+            StallReader {
+                prefix: Cursor::new(
+                    [
+                        initialize_response(),
+                        json!({"jsonrpc":"2.0","id":"server-request",
+                               "method":"workspace/configuration","params":{"items":[]}}),
+                    ]
+                    .iter()
+                    .flat_map(frame)
+                    .collect(),
+                ),
+                release: read_rx,
+            },
+            StallWriter {
+                capture: Capture::default(),
+                stalled: stalled.clone(),
+                release: write_rx,
+            },
+            limits,
+        )
+        .unwrap();
+        let mut client =
+            Client::initialize(OwnedChild(None), transport, json!({}), json!({}), limits).unwrap();
+        stalled.store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            client.poll_rust_analyzer_ready(Duration::from_millis(100)),
+            Err(LspError::Timeout)
+        ));
+        assert!(client.is_closed());
+        drop(release_read);
+        drop(release_write);
+    }
+
+    #[test]
+    fn readiness_poll_unhealthy_and_unexpected_responses_abort() {
+        for message in [
+            status("warning", true),
+            status("error", false),
+            json!({"jsonrpc":"2.0","id":99,"result":"private source detail"}),
+        ] {
+            let (release, rx) = mpsc::sync_channel(1);
+            let (mut client, _) = fake_client(
+                StallReader {
+                    prefix: Cursor::new(
+                        [initialize_response(), message]
+                            .iter()
+                            .flat_map(frame)
+                            .collect(),
+                    ),
+                    release: rx,
+                },
+                Limits::default(),
+            );
+            let error = client
+                .poll_rust_analyzer_ready(Duration::from_secs(1))
+                .unwrap_err();
+            assert!(matches!(error, LspError::Protocol(_)));
+            assert!(!error.to_string().contains("private source detail"));
+            assert!(client.is_closed());
             drop(release);
         }
     }
