@@ -24,6 +24,10 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_MESSAGES: usize = 4096;
 const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const CANCEL_GRACE: Duration = Duration::from_millis(20);
+// A short drain/settle interval prevents a queued ready→pending transition
+// from being ignored. A status is informational, not an immutable snapshot;
+// later updates are checked again before accepting semantic responses.
+const READY_SETTLE: Duration = Duration::from_millis(20);
 
 /// The client makes no implicit PATH lookup or environment inheritance.
 /// The executable and workspace directory must be absolute paths.
@@ -459,6 +463,42 @@ impl ServerCommand {
     }
 }
 
+/// Only retain the typed status, never the server's explanatory message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RustAnalyzerStatus {
+    Missing,
+    Pending,
+    Ready,
+    Unhealthy,
+    Invalid,
+}
+
+impl RustAnalyzerStatus {
+    fn from_params(params: Option<&Value>) -> Self {
+        let Some(params) = params else {
+            return Self::Invalid;
+        };
+        match (
+            params.get("health").and_then(Value::as_str),
+            params.get("quiescent").and_then(Value::as_bool),
+        ) {
+            (Some("ok"), Some(true)) => Self::Ready,
+            (Some("ok"), Some(false)) => Self::Pending,
+            (Some("warning" | "error"), Some(_)) => Self::Unhealthy,
+            _ => Self::Invalid,
+        }
+    }
+
+    fn check(self) -> Result<(), LspError> {
+        match self {
+            Self::Ready => Ok(()),
+            Self::Pending | Self::Missing => Err(LspError::Protocol("rust-analyzer not ready")),
+            Self::Unhealthy => Err(LspError::Protocol("rust-analyzer unhealthy")),
+            Self::Invalid => Err(LspError::Protocol("invalid rust-analyzer status")),
+        }
+    }
+}
+
 /// A serial language-server session. The caller must serialize ownership
 /// across workspace requests; do not share one session among different roots.
 pub struct Client {
@@ -469,6 +509,8 @@ pub struct Client {
     capabilities: Value,
     configuration: Value,
     workspace_folders: Value,
+    rust_analyzer_status: RustAnalyzerStatus,
+    require_rust_analyzer_ready: bool,
 }
 
 impl Client {
@@ -531,6 +573,8 @@ impl Client {
             capabilities: Value::Null,
             configuration,
             workspace_folders,
+            rust_analyzer_status: RustAnalyzerStatus::Missing,
+            require_rust_analyzer_ready: false,
         };
         let deadline = client.deadline(limits.max_request_timeout)?;
         let response = client.request_inner("initialize", params, deadline)?;
@@ -586,6 +630,57 @@ impl Client {
         )
     }
 
+    /// Wait for rust-analyzer's documented experimental/serverStatus
+    /// notification, after advertising experimental.serverStatusNotification
+    /// during initialize. Require health=ok and quiescent=true, and keep
+    /// servicing bounded server requests while waiting. Missing, unhealthy,
+    /// malformed, or timed-out status closes the session. No probes or extra
+    /// semantic requests are sent. Later observed pending/unhealthy status
+    /// also prevents accepting semantic results from this session.
+    ///
+    /// See <https://rust-analyzer.github.io/book/contributing/lsp-extensions.html#server-status>.
+    pub fn wait_for_rust_analyzer_ready(&mut self, timeout: Duration) -> Result<(), LspError> {
+        let result = self
+            .deadline(timeout)
+            .and_then(|deadline| self.wait_for_ready_inner(deadline));
+        if result.is_ok() {
+            self.require_rust_analyzer_ready = true;
+        } else {
+            self.abort();
+        }
+        result
+    }
+
+    fn wait_for_ready_inner(&mut self, deadline: Instant) -> Result<(), LspError> {
+        for _ in 0..self.limits.max_messages_per_request {
+            remaining(deadline)?;
+            let settle_deadline = match self.rust_analyzer_status {
+                RustAnalyzerStatus::Ready => Some(Instant::now() + READY_SETTLE),
+                RustAnalyzerStatus::Pending | RustAnalyzerStatus::Missing => None,
+                status => return status.check(),
+            };
+            let wait_until = settle_deadline.map_or(deadline, |settle| settle.min(deadline));
+            let received = recv_before(&self.transport()?.input, wait_until);
+            let message = match received {
+                Err(LspError::Timeout)
+                    if settle_deadline
+                        .is_some_and(|settle| settle <= deadline && Instant::now() >= settle) =>
+                {
+                    // Nothing else arrived during the settle interval.
+                    return self.rust_analyzer_status.check();
+                }
+                other => other??,
+            };
+            let map = rpc_object(&message)?;
+            if !self.handle_server_method(map, deadline)? {
+                return Err(LspError::Protocol(
+                    "unexpected response while awaiting status",
+                ));
+            }
+        }
+        Err(LspError::Protocol("message count exceeded"))
+    }
+
     /// Request only read-only LSP methods advertised by this server. Remote
     /// JSON-RPC errors are returned without leaking payloads. A timeout or
     /// malformed message poisons and terminates the session.
@@ -633,7 +728,17 @@ impl Client {
     ) -> Result<Value, LspError> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(LspError::Closed)?;
-        let result = self.exchange(method, params, id, deadline);
+        let mut result = self.exchange(method, params, id, deadline);
+        if self.require_rust_analyzer_ready
+            && method != "shutdown"
+            && let Err(status) = self.rust_analyzer_status.check()
+        {
+            // A newly observed status means a response may be partial. Never
+            // reuse a response from a server known to be loading or unhealthy.
+            if result.is_ok() || matches!(result, Err(LspError::Remote(_))) {
+                result = Err(status);
+            }
+        }
         if matches!(result, Err(LspError::Timeout)) {
             // Reserve a tiny bounded cleanup grace to attempt cancellation.
             // We still close and kill; a late response can never be reused.
@@ -650,7 +755,7 @@ impl Client {
     }
 
     fn exchange(
-        &self,
+        &mut self,
         method: &str,
         params: Value,
         id: u64,
@@ -662,32 +767,14 @@ impl Client {
         )?;
         for _ in 0..self.limits.max_messages_per_request {
             let message = recv_before(&self.transport()?.input, deadline)??;
-            let map = message
-                .as_object()
-                .ok_or(LspError::Protocol("expected JSON-RPC object"))?;
-            if map.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-                return Err(LspError::Protocol("invalid JSON-RPC version"));
-            }
-            if let Some(method) = map.get("method") {
-                let method = method
-                    .as_str()
-                    .filter(|m| !m.is_empty())
-                    .ok_or(LspError::Protocol("invalid method"))?;
-                if map.contains_key("result") || map.contains_key("error") {
-                    return Err(LspError::Protocol("mixed request/response"));
+            let map = rpc_object(&message)?;
+            if self.handle_server_method(map, deadline)? {
+                if self.require_rust_analyzer_ready && method != "shutdown" {
+                    // Do not accept an in-flight semantic response after a
+                    // known non-ready transition, even if a later status says
+                    // the server became quiescent again.
+                    self.rust_analyzer_status.check()?;
                 }
-                if let Some(server_id) = map.get("id") {
-                    if !(server_id.is_string()
-                        || server_id.as_i64().is_some()
-                        || server_id.as_u64().is_some())
-                    {
-                        return Err(LspError::Protocol("invalid server request id"));
-                    }
-                    let reply = self.server_reply(method, server_id, map.get("params"));
-                    self.send(&reply, deadline)?;
-                }
-                // Notifications (progress, diagnostics, logs, including
-                // unknown methods) are not accumulated or executed.
                 continue;
             }
             if map.get("id").and_then(Value::as_u64) != Some(id) {
@@ -706,6 +793,41 @@ impl Client {
             }
         }
         Err(LspError::Protocol("message count exceeded"))
+    }
+
+    /// Consume a server request/notification, returning false for a
+    /// response. Both exchange and readiness wait share validation, allowlist
+    /// and the typed rust-analyzer status handling.
+    fn handle_server_method(
+        &mut self,
+        map: &serde_json::Map<String, Value>,
+        deadline: Instant,
+    ) -> Result<bool, LspError> {
+        let Some(method) = map.get("method") else {
+            return Ok(false);
+        };
+        let method = method
+            .as_str()
+            .filter(|m| !m.is_empty())
+            .ok_or(LspError::Protocol("invalid method"))?;
+        if map.contains_key("result") || map.contains_key("error") {
+            return Err(LspError::Protocol("mixed request/response"));
+        }
+        if let Some(server_id) = map.get("id") {
+            if !(server_id.is_string()
+                || server_id.as_i64().is_some()
+                || server_id.as_u64().is_some())
+            {
+                return Err(LspError::Protocol("invalid server request id"));
+            }
+            let reply = self.server_reply(method, server_id, map.get("params"));
+            self.send(&reply, deadline)?;
+        } else if method == "experimental/serverStatus" {
+            self.rust_analyzer_status = RustAnalyzerStatus::from_params(map.get("params"));
+        }
+        // Other progress, diagnostics, logs, and unknown notifications are
+        // not accumulated or executed.
+        Ok(true)
     }
 
     fn server_reply(&self, method: &str, id: &Value, params: Option<&Value>) -> Value {
@@ -793,6 +915,16 @@ impl Client {
         self.transport = None;
         self.child.kill_and_reap();
     }
+}
+
+fn rpc_object(message: &Value) -> Result<&serde_json::Map<String, Value>, LspError> {
+    let map = message
+        .as_object()
+        .ok_or(LspError::Protocol("expected JSON-RPC object"))?;
+    if map.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(LspError::Protocol("invalid JSON-RPC version"));
+    }
+    Ok(map)
 }
 
 impl Drop for Client {
@@ -1056,6 +1188,180 @@ mod tests {
             }
             Ok(read)
         }
+    }
+
+    fn status(health: &str, quiescent: bool) -> Value {
+        json!({
+            "jsonrpc":"2.0",
+            "method":"experimental/serverStatus",
+            "params":{"health":health,"quiescent":quiescent,"message":"private source detail"}
+        })
+    }
+
+    #[test]
+    fn rust_analyzer_ready_is_remembered_during_initialize() {
+        let (release, rx) = mpsc::sync_channel(1);
+        let input = [status("ok", true), initialize_response()]
+            .iter()
+            .flat_map(frame)
+            .collect();
+        let (mut client, capture) = fake_client(
+            StallReader {
+                prefix: Cursor::new(input),
+                release: rx,
+            },
+            Limits::default(),
+        );
+        client
+            .wait_for_rust_analyzer_ready(Duration::from_secs(1))
+            .unwrap();
+        assert!(!client.is_closed());
+        // No health query or other arbitrary method was sent.
+        assert_eq!(capture.messages().len(), 2);
+        drop(release);
+    }
+
+    #[test]
+    fn rust_analyzer_readiness_drains_pending_transition_and_handles_server_requests() {
+        let (release, rx) = mpsc::sync_channel(1);
+        let input = [
+            status("ok", true),
+            initialize_response(),
+            status("ok", false),
+            json!({"jsonrpc":"2.0","id":"during-load","method":"workspace/configuration",
+                "params":{"items":[{"section":"rust-analyzer.cargo.buildScripts.enable"}]}}),
+            status("ok", true),
+        ]
+        .iter()
+        .flat_map(frame)
+        .collect();
+        let (mut client, capture) = fake_client(
+            StallReader {
+                prefix: Cursor::new(input),
+                release: rx,
+            },
+            Limits::default(),
+        );
+        client
+            .wait_for_rust_analyzer_ready(Duration::from_secs(1))
+            .unwrap();
+        // The old ready status must not skip work queued after it.
+        assert_eq!(capture.messages()[2]["id"], "during-load");
+        assert_eq!(capture.messages()[2]["result"], json!([false]));
+        assert!(!client.is_closed());
+        drop(release);
+    }
+
+    #[test]
+    fn rust_analyzer_bad_health_or_malformed_status_fails_closed_and_redacts() {
+        for notification in [
+            status("warning", true),
+            status("error", false),
+            status("unknown", true),
+            json!({"jsonrpc":"2.0","method":"experimental/serverStatus",
+                "params":{"health":"ok"}}),
+        ] {
+            let (release, rx) = mpsc::sync_channel(1);
+            let input = [initialize_response(), notification]
+                .iter()
+                .flat_map(frame)
+                .collect();
+            let (mut client, _) = fake_client(
+                StallReader {
+                    prefix: Cursor::new(input),
+                    release: rx,
+                },
+                Limits::default(),
+            );
+            let error = client
+                .wait_for_rust_analyzer_ready(Duration::from_secs(1))
+                .unwrap_err();
+            assert!(matches!(error, LspError::Protocol(_)));
+            assert!(!error.to_string().contains("private source detail"));
+            assert!(client.is_closed());
+            drop(release);
+        }
+    }
+
+    #[test]
+    fn rust_analyzer_missing_or_pending_status_times_out() {
+        for notification in [
+            json!({"jsonrpc":"2.0","method":"window/logMessage"}),
+            status("ok", false),
+        ] {
+            let (release, rx) = mpsc::sync_channel(1);
+            let input = [initialize_response(), notification]
+                .iter()
+                .flat_map(frame)
+                .collect();
+            let (mut client, capture) = fake_client(
+                StallReader {
+                    prefix: Cursor::new(input),
+                    release: rx,
+                },
+                Limits::default(),
+            );
+            assert!(matches!(
+                client.wait_for_rust_analyzer_ready(Duration::from_millis(40)),
+                Err(LspError::Timeout)
+            ));
+            assert!(client.is_closed());
+            assert_eq!(capture.messages().len(), 2);
+            drop(release);
+        }
+    }
+
+    struct GatedFrames {
+        prefix: Cursor<Vec<u8>>,
+        suffix: Cursor<Vec<u8>>,
+        gate: Option<Receiver<()>>,
+    }
+
+    impl Read for GatedFrames {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let read = self.prefix.read(buf)?;
+            if read > 0 {
+                return Ok(read);
+            }
+            if let Some(gate) = self.gate.take() {
+                let _ = gate.recv();
+            }
+            self.suffix.read(buf)
+        }
+    }
+
+    #[test]
+    fn rust_analyzer_later_pending_status_invalidates_semantic_result() {
+        let (go, gate) = mpsc::sync_channel(1);
+        let reader = GatedFrames {
+            prefix: Cursor::new(
+                [initialize_response(), status("ok", true)]
+                    .iter()
+                    .flat_map(frame)
+                    .collect(),
+            ),
+            suffix: Cursor::new(
+                [
+                    status("ok", false),
+                    status("ok", true),
+                    json!({"jsonrpc":"2.0","id":2,"result":[]}),
+                ]
+                .iter()
+                .flat_map(frame)
+                .collect(),
+            ),
+            gate: Some(gate),
+        };
+        let (mut client, _) = fake_client(reader, Limits::default());
+        client
+            .wait_for_rust_analyzer_ready(Duration::from_secs(1))
+            .unwrap();
+        go.send(()).unwrap();
+        assert!(matches!(
+            client.request(Query::Definition, json!({}), Duration::from_secs(1)),
+            Err(LspError::Protocol("rust-analyzer not ready"))
+        ));
+        assert!(client.is_closed());
     }
 
     #[test]
