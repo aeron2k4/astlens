@@ -1,0 +1,16 @@
+.: 9 symbols in 4 of 6 files, the ones other files use most
+src/app.rs
+  pub fn run() -> usize [function] L4-8
+src/decoy.rs
+  pub fn load() -> usize [function] L1-1
+  pub struct Record; [struct] L3-3
+src/deep/pipeline.rs
+  pub fn execute(value: usize) -> usize [function] L1-4
+src/storage.rs
+  pub fn load() -> usize [function] L1-1
+  pub trait Loader [trait] L3-5
+    fn load(&self) -> usize; [method] L4-4
+  pub struct Store; [struct] L7-7
+  impl Loader for Store [impl] L9-11
+    fn load(&self) -> usize [method] L10-10
+… 2 files not shown, most used first: src/ (2); narrow with dir or focus

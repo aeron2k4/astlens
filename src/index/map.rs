@@ -3600,3 +3600,7 @@ mod tests {
         assert_eq!(out, "no symbols in source files under .\n");
     }
 }
+
+#[cfg(test)]
+#[path = "map_quality_tests.rs"]
+mod quality_tests;
