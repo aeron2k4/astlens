@@ -372,6 +372,7 @@ pub struct RustLease {
     key: Option<RetentionKey>,
     corpus: Option<[u8; 32]>,
     reused: bool,
+    resumed_warming: bool,
     state: LeaseState,
     epoch: u64,
 }
@@ -417,6 +418,7 @@ impl RustLease {
                     key,
                     corpus: corpus_fingerprint,
                     reused: true,
+                    resumed_warming: state == LeaseState::Warming,
                     state,
                     epoch,
                 });
@@ -429,6 +431,7 @@ impl RustLease {
             key,
             corpus: corpus_fingerprint,
             reused: false,
+            resumed_warming: false,
             state: LeaseState::Healthy,
             epoch,
         })
@@ -436,6 +439,10 @@ impl RustLease {
 
     pub fn reused(&self) -> bool {
         self.reused
+    }
+
+    pub fn resumed_warming(&self) -> bool {
+        self.resumed_warming
     }
 
     pub fn definition(

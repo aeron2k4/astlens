@@ -26,6 +26,10 @@ mod pool;
 pub use pool::{RustLease, clear_idle_session};
 
 const MAX_SESSION_TIME: Duration = Duration::from_secs(5);
+// Don't spend the entire request deadline waiting for an index and then
+// issue a definition with effectively no time left to receive its answer.
+// Park the passive warmup instead, leaving the next map a full query budget.
+const MIN_QUERY_WINDOW: Duration = Duration::from_millis(750);
 const MAX_SOURCE_BYTES: usize = 512 * 1024;
 const MAX_DEFINITIONS: usize = 64;
 const MAX_URI_BYTES: usize = 16 * 1024;
@@ -495,7 +499,8 @@ impl RustSession {
             // second didOpen, but it MUST complete readiness before any
             // semantic query. A passive receive timeout is not an RPC
             // failure; it may be parked by an explicitly permitting caller.
-            if !self.client.poll_rust_analyzer_ready(remaining(deadline)?)? {
+            let wait = remaining(deadline)?.saturating_sub(MIN_QUERY_WINDOW);
+            if wait.is_zero() || !self.client.poll_rust_analyzer_ready(wait)? {
                 return Err(AdapterError::Warming);
             }
             self.pending_since = None;
