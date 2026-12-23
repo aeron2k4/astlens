@@ -1,0 +1,359 @@
+//! Bounded Rust definition sampling for map ranking. A valid response is
+//! evidence of a source-level definition location, not concrete runtime
+//! dispatch. Never read a location supplied by a server outside the map's
+//! selected, content-verified corpus.
+
+use super::evidence::{DefinitionEdge, Evidence, MAX_QUERIES};
+use super::{Focus, MapAccess, RankPlan};
+use crate::ast::parser::{self, Lang, Symbol, SymbolKind, is_ident_char};
+use crate::index::cache::{CachedFile, ParseCache, content_digest};
+use crate::lsp::rust::RustSession;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tree_sitter::Node;
+
+const MAX_SOURCE_FILES: usize = 8;
+const MAX_FILE_BYTES: u64 = 512 * 1024;
+const MAX_WORK: Duration = Duration::from_secs(5);
+const VALIDATE_RESERVE: Duration = Duration::from_millis(250);
+
+pub(super) struct SemanticResult {
+    pub(super) evidence: Evidence,
+    pub(super) status: String,
+}
+
+fn fallback(reason: &str) -> SemanticResult {
+    SemanticResult {
+        evidence: Evidence::default(),
+        status: format!("mode: AST fallback ({reason}); no semantic edges verified\n"),
+    }
+}
+
+/// The terminal token of a Rust call target, rather than its starting
+/// qualifier/receiver. Dynamic call expressions without a terminal token are
+/// intentionally unqueried. This also skips comments/string lookalikes.
+fn terminal(mut callee: Node<'_>) -> Option<Node<'_>> {
+    while callee.kind() == "generic_function" {
+        callee = callee.child_by_field_name("function")?;
+    }
+    let token = match callee.kind() {
+        "identifier" => callee,
+        "scoped_identifier" => callee.child_by_field_name("name")?,
+        "field_expression" => callee.child_by_field_name("field")?,
+        _ => return None,
+    };
+    matches!(token.kind(), "identifier" | "field_identifier").then_some(token)
+}
+
+fn call_offsets(source: &str, limit: usize, deadline: Instant) -> Vec<usize> {
+    let Some(budget) = deadline.checked_duration_since(Instant::now()) else {
+        return Vec::new();
+    };
+    let Ok((tree, _, incomplete)) = parser::navigation_tree(Lang::Rust, source, budget) else {
+        return Vec::new();
+    };
+    if incomplete || tree.root_node().has_error() {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    let mut cursor = tree.walk();
+    loop {
+        if result.len() >= limit || Instant::now() >= deadline {
+            break;
+        }
+        let node = cursor.node();
+        if node.kind() == "call_expression"
+            && let Some(token) = node.child_by_field_name("function").and_then(terminal)
+        {
+            result.push(token.start_byte());
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return result;
+            }
+        }
+    }
+    result
+}
+
+/// Match the *selection range*, not a coincidental name elsewhere in a
+/// definition's body. Refuse ambiguous/inexact locations and impl blocks.
+fn match_definition(source: &str, symbols: &[Symbol], range: Range<usize>) -> Option<usize> {
+    let text = source.get(range.clone())?;
+    if text.is_empty() {
+        return None;
+    }
+    let name = text.strip_prefix("r#").unwrap_or(text);
+    if !name.chars().all(is_ident_char)
+        || source
+            .get(..range.start)?
+            .chars()
+            .next_back()
+            .is_some_and(is_ident_char)
+        || source
+            .get(range.end..)?
+            .chars()
+            .next()
+            .is_some_and(is_ident_char)
+    {
+        return None;
+    }
+    let mut found = symbols.iter().enumerate().filter(|(_, symbol)| {
+        symbol.kind != SymbolKind::Impl
+            && symbol.name == name
+            && symbol.start_byte <= range.start
+            && range.end <= symbol.end_byte
+            && symbol.body.is_none_or(|(start, _)| range.end <= start)
+    });
+    let (index, _) = found.next()?;
+    found.next().is_none().then_some(index)
+}
+
+fn owner_at(symbols: &[Symbol], byte: usize) -> Option<usize> {
+    symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, symbol)| {
+            symbol.kind.is_callable()
+                && symbol
+                    .body
+                    .is_some_and(|(start, end)| start <= byte && byte < end)
+        })
+        .min_by_key(|(_, symbol)| symbol.end_byte.saturating_sub(symbol.start_byte))
+        .map(|(i, _)| i)
+}
+
+fn checked_file(
+    root: &Path,
+    path: &Path,
+    access: &MapAccess<'_>,
+    cache: &ParseCache,
+    digest: &[u8; 32],
+) -> Option<Arc<CachedFile>> {
+    let path = root.join(path);
+    let file = access.open(&path)?;
+    if file.metadata().ok()?.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let cached = cache.get_verified(&path, file).ok()?;
+    (cached.parsed.lang == Lang::Rust
+        && !cached.parsed.incomplete
+        && !cached.parsed.has_errors
+        && content_digest(cached.source.as_bytes()) == *digest)
+        .then_some(cached)
+}
+
+pub(super) struct SampleCorpus<'a> {
+    pub(super) root: &'a Path,
+    pub(super) dir: &'a Path,
+    pub(super) paths: &'a [PathBuf],
+    pub(super) digests: &'a [[u8; 32]],
+    pub(super) access: &'a MapAccess<'a>,
+    pub(super) cache: &'a ParseCache,
+}
+
+pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) -> SemanticResult {
+    let SampleCorpus {
+        root,
+        dir,
+        paths,
+        digests,
+        access,
+        cache,
+    } = corpus;
+    if !dir.starts_with(root) || paths.len() != digests.len() {
+        return fallback("workspace scope required");
+    }
+    if !paths.iter().any(|p| Lang::from_path(p) == Some(Lang::Rust)) {
+        return fallback("no sampled Rust files");
+    }
+    let deadline = Instant::now() + MAX_WORK;
+    let Some(query_deadline) = deadline.checked_sub(VALIDATE_RESERVE) else {
+        return fallback("time budget unavailable");
+    };
+    let mut session = match RustSession::start(root, query_deadline) {
+        Ok(session) => session,
+        Err(error) => return fallback(error.code()),
+    };
+
+    // Build the index entirely from already selected paths, without walking
+    // or opening any path returned from the server.
+    let index: BTreeMap<_, _> = paths
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| Lang::from_path(p) == Some(Lang::Rust))
+        .map(|(f, p)| (root.join(p), f))
+        .collect();
+    let mut queue = VecDeque::new();
+    let mut scheduled = BTreeSet::new();
+    let enqueue = |f: usize, queue: &mut VecDeque<usize>, scheduled: &mut BTreeSet<usize>| {
+        if scheduled.len() < MAX_SOURCE_FILES
+            && Lang::from_path(&paths[f]) == Some(Lang::Rust)
+            && scheduled.insert(f)
+        {
+            queue.push_back(f);
+        }
+    };
+    for &f in &focus.files {
+        enqueue(f, &mut queue, &mut scheduled);
+    }
+    // Reserve some visibility for reachable entrypoints, not just common names.
+    for (f, p) in paths.iter().enumerate() {
+        if p.file_name()
+            .is_some_and(|name| name == "main.rs" || name == "lib.rs")
+        {
+            enqueue(f, &mut queue, &mut scheduled);
+        }
+    }
+    // With an explicit file focus, expand through verified targets. For a
+    // broad/identifier-only request, seed additional highly ranked files.
+    if focus.files.is_empty() {
+        for c in &plan.candidates {
+            enqueue(c.file as usize, &mut queue, &mut scheduled);
+        }
+    }
+
+    let mut loaded = BTreeMap::<usize, Arc<CachedFile>>::new();
+    let mut records = Vec::<Option<DefinitionEdge>>::new();
+    let mut reason = None;
+    'sample: while let Some(from) = queue.pop_front() {
+        if Instant::now() >= query_deadline || records.len() == MAX_QUERIES {
+            reason = Some("sampling budget reached");
+            break;
+        }
+        let Some(source) = checked_file(root, &paths[from], access, cache, &digests[from]) else {
+            continue;
+        };
+        loaded.insert(from, Arc::clone(&source));
+        let offsets = call_offsets(&source.source, MAX_QUERIES - records.len(), query_deadline);
+        for byte in offsets {
+            if Instant::now() >= query_deadline {
+                reason = Some("sampling budget reached");
+                break 'sample;
+            }
+            let result = session.definition(
+                &root.join(&paths[from]),
+                &source.source,
+                byte,
+                query_deadline,
+            );
+            let mut edge = None;
+            match result {
+                Ok(Some(location)) => {
+                    if let Some(&target) = index.get(&location.path)
+                        && let Some(target_source) = loaded.get(&target).cloned().or_else(|| {
+                            checked_file(root, &paths[target], access, cache, &digests[target])
+                        })
+                        && let Some(range) = location.byte_range(&target_source.source)
+                        && let Some(symbol) = match_definition(
+                            &target_source.source,
+                            &target_source.parsed.symbols,
+                            range,
+                        )
+                    {
+                        edge = Some(DefinitionEdge {
+                            from,
+                            from_symbol: owner_at(&source.parsed.symbols, byte),
+                            file: target,
+                            symbol,
+                        });
+                        enqueue(target, &mut queue, &mut scheduled);
+                        loaded.insert(target, target_source);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    records.push(None);
+                    reason = Some(error.code());
+                    break 'sample;
+                }
+            }
+            records.push(edge);
+            if records.len() == MAX_QUERIES {
+                reason = Some("sampling budget reached");
+                break 'sample;
+            }
+        }
+    }
+
+    // Revalidate both endpoints against the exact map input fingerprints
+    // after querying. If the deadline runs out, unvalidated edges are dropped.
+    let endpoint_ids: BTreeSet<_> = records
+        .iter()
+        .flatten()
+        .flat_map(|e| [e.from, e.file])
+        .collect();
+    let mut fresh = BTreeSet::new();
+    for f in endpoint_ids {
+        if Instant::now() >= deadline {
+            reason = Some("snapshot validation budget reached");
+            break;
+        }
+        if checked_file(root, &paths[f], access, cache, &digests[f]).is_some() {
+            fresh.insert(f);
+        }
+    }
+    let _ = session.shutdown(deadline);
+    let mut evidence = Evidence::default();
+    for edge in records {
+        evidence.record(edge.filter(|e| fresh.contains(&e.from) && fresh.contains(&e.file)));
+    }
+    let status = if evidence.cross_file_resolved == 0 {
+        format!(
+            "mode: AST fallback ({}); {}/{} call sites verified, no verified cross-file edges\n",
+            reason.unwrap_or("no unique in-scope cross-file definitions"),
+            evidence.resolved,
+            evidence.attempted
+        )
+    } else {
+        format!(
+            "mode: hybrid Rust definition sampling; {}/{} call sites verified, {} distinct edges; other relations remain candidates{}\n",
+            evidence.resolved,
+            evidence.attempted,
+            evidence.edges.len(),
+            reason.map_or_else(String::new, |r| format!(" ({r})"))
+        )
+    };
+    SemanticResult { evidence, status }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn call_positions_use_terminal_tokens_and_ignore_comments() {
+        let source = "fn run() { alias(); crate::x::load(); s.get::<u8>(); let _= \"fake()\"; /* nope(); */ }";
+        let offsets = call_offsets(source, 20, Instant::now() + Duration::from_secs(1));
+        let tokens: Vec<_> = offsets
+            .iter()
+            .map(|&byte| {
+                source[byte..]
+                    .split(|c: char| !is_ident_char(c))
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(tokens, ["alias", "load", "get"]);
+    }
+    #[test]
+    fn definition_location_is_exact_not_a_body_mention() {
+        let source = "pub fn load() { load(); }\nfn next() {}";
+        let parsed = parser::parse_source(Lang::Rust, source).unwrap();
+        assert_eq!(match_definition(source, &parsed.symbols, 7..11), Some(0));
+        let body = source.find("{ load").unwrap() + 2;
+        assert_eq!(
+            match_definition(source, &parsed.symbols, body..body + 4),
+            None
+        );
+        assert_eq!(match_definition(source, &parsed.symbols, 8..11), None);
+    }
+}

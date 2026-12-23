@@ -38,8 +38,10 @@ use crate::ast::parser::{Lang, SymbolKind, is_ident_char};
 #[cfg(test)]
 use crate::ast::pruner::estimate_tokens;
 
+mod evidence;
 mod ranking;
 mod renderer;
+mod semantic;
 use ranking::{Candidate, RankPlan, build_rank_plan};
 use renderer::{Renderer, group_of};
 
@@ -200,6 +202,16 @@ pub struct MapOptions {
     pub max_files: usize,
 }
 
+/// AST is the compatible default. Hybrid explicitly requests a bounded,
+/// read-only Rust LSP sample and still requires local trusted configuration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MapMode {
+    #[default]
+    Ast,
+    Hybrid,
+}
+
 impl Default for MapOptions {
     fn default() -> Self {
         MapOptions {
@@ -240,6 +252,16 @@ impl<'a> MapAccess<'a> {
 
 /// The map of the supported files under `dir`; see the module docs.
 pub fn codebase_map(root: &Path, dir: &Path, cache: &ParseCache, opts: &MapOptions) -> String {
+    codebase_map_mode(root, dir, cache, opts, MapMode::Ast)
+}
+
+pub fn codebase_map_mode(
+    root: &Path,
+    dir: &Path,
+    cache: &ParseCache,
+    opts: &MapOptions,
+    mode: MapMode,
+) -> String {
     let prefix = dir.strip_prefix(root).unwrap_or(dir).to_path_buf();
     let shown_dir = match slash_path(&prefix) {
         p if p.is_empty() => ".".to_string(),
@@ -350,6 +372,26 @@ pub fn codebase_map(root: &Path, dir: &Path, cache: &ParseCache, opts: &MapOptio
             plan
         });
 
+    let semantic = (mode == MapMode::Hybrid).then(|| {
+        semantic::collect(
+            semantic::SampleCorpus {
+                root,
+                dir,
+                paths: &paths,
+                digests: &digests,
+                access: &access,
+                cache,
+            },
+            &focus,
+            &plan,
+        )
+    });
+    // AST cache entries stay purely AST. An opt-in LSP sample is transient
+    // and never reused as semantic evidence after a workspace/server change.
+    let enriched = semantic
+        .as_ref()
+        .map(|result| evidence::rerank(&plan, &names, &slashed, &result.evidence));
+    let plan = enriched.as_ref().unwrap_or(&plan);
     let groups: Vec<String> = paths.iter().map(|p| group_of(p, &prefix)).collect();
     let map = Renderer {
         root,
@@ -359,6 +401,7 @@ pub fn codebase_map(root: &Path, dir: &Path, cache: &ParseCache, opts: &MapOptio
         ranks: &plan.ranks,
         has_symbols: names.iter().map(|n| !n.is_empty()).collect(),
         shown_dir: &shown_dir,
+        header: semantic.as_ref().map(|result| result.status.as_str()),
         notes: &plan.notes,
         digests: &digests,
         access: &access,

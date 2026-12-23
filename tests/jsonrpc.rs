@@ -248,6 +248,28 @@ async fn mcp_session_over_jsonrpc() {
         ".: 2 symbols in 1 of 1 file, the ones other files use most\n\
          app.py\n  class App [class] L1-3\n    def run(self) [method] L2-3\n"
     );
+    let hybrid_map = client
+        .call(
+            61,
+            "tools/call",
+            json!({"name": "codebase_map", "arguments": {"max_tokens": 500, "mode": "hybrid"}}),
+        )
+        .await;
+    assert_eq!(
+        tool_text(&hybrid_map),
+        format!(
+            "mode: AST fallback (no sampled Rust files); no semantic edges verified\n{}",
+            tool_text(&map)
+        )
+    );
+    let explicit_ast = client
+        .call(
+            62,
+            "tools/call",
+            json!({"name": "codebase_map", "arguments": {"max_tokens": 500, "mode": "ast"}}),
+        )
+        .await;
+    assert_eq!(tool_text(&explicit_ast), tool_text(&map));
 
     let text = client
         .call(

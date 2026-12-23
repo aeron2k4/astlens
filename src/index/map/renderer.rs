@@ -37,6 +37,7 @@ pub(super) struct Renderer<'a> {
     pub(super) ranks: &'a [f64],
     pub(super) has_symbols: Vec<bool>,
     pub(super) shown_dir: &'a str,
+    pub(super) header: Option<&'a str>,
     pub(super) notes: &'a str,
     pub(super) digests: &'a [[u8; 32]],
     pub(super) access: &'a MapAccess<'a>,
@@ -172,6 +173,9 @@ impl Renderer<'_> {
             by_file.len(),
             counted(total, "file"),
         );
+        if let Some(header) = self.header {
+            out.insert_str(0, header);
+        }
         out.push_str(&body);
         out.push_str(&self.left_out(&by_file, total));
         out.push_str(self.notes);

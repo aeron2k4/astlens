@@ -72,7 +72,11 @@ pub(super) fn build_rank_plan(
 /// The symbol index breaks an otherwise unspecified tie between definitions
 /// on the same line, so a wider cached candidate prefix renders identically
 /// to one scored directly for a smaller budget.
-fn candidate_order(slashed: &[String], a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
+pub(super) fn candidate_order(
+    slashed: &[String],
+    a: &Candidate,
+    b: &Candidate,
+) -> std::cmp::Ordering {
     b.score
         .total_cmp(&a.score)
         .then_with(|| slashed[a.file as usize].cmp(&slashed[b.file as usize]))
