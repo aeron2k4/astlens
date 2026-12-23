@@ -1,45 +1,99 @@
 # astlens roadmap
 
-Astlens is a local-first AST-aware MCP server for coding agents. The priorities are safe code edits, lower token use, and responsive navigation on large workspaces. The server remains a single Rust binary, with no required network service, account, embeddings, or LLM.
+Astlens is a local-first MCP server for coding agents. Keep the fast Tree-sitter
+path available without an account, network service, embeddings, or external
+language server. Optional, explicitly trusted LSP integration augments AST
+navigation with checked semantic evidence; it must not weaken workspace
+boundaries, cache freshness, or the safe edit contract. Each milestone is
+independently reviewed and published only after its acceptance gates pass.
 
-This roadmap replaces the v0.8.0 handoff. Version v0.9.1 is published on crates.io; Lua, PHP, Kotlin, Swift and Dart are already supported. Work is staged in small, independently reviewable changes. A milestone is not complete until its acceptance checks pass.
+## Published milestones
 
-## v0.9.1 — patch and workspace safety
+- v0.9.1: workspace-confined changed-symbol reads, updater and edit collision
+  fixes, dependency maintenance.
+- v0.10.0 and v0.10.1: deterministic capped walks, bounded watched inventory
+  on supported Linux filesystems, map ranking cache and content-verified
+  parse reuse on every platform, even after same-size/mtime-restored edits.
+  A full inverted symbol index is not implemented.
+- v0.11.0: bounded syntax call graph and snapshot-specific symbol identity
+  for Rust, JavaScript, TypeScript/TSX and Go. Calls with ambiguous bindings
+  are candidates, not resolved semantic references. Crate and platform
+  assets are published through the existing independent release workflows.
 
-- Ship already-merged updater, exact-text overlap and dependency fixes.
-- Confine changed-symbol working-tree reads (including untracked paths) to the selected workspace; skip unsafe aliases without claiming no changes. Bound file reads and leave staged/historical Git blob semantics intact.
-- Check formatting, Clippy, tests, audit, release notes, binary version and installer/updater behavior. Tag only after the patch is approved and CI is green.
+## v0.12.0 — hybrid codebase map
 
-## v0.10.0 — incremental workspace performance
+- M01: establish manually labelled ranking fixtures (aliases, duplicate
+  names, trait methods, entrypoints, deep modules, nested scopes).
+- M02: separate ranking from rendering without changing AST-only results.
+- M03: bounded LSP stdio client, capability negotiation, readiness,
+  deadlines, cancellation and child cleanup; no arbitrary server commands
+  or server-initiated edits.
+- M04: opt-in trusted Rust adapter, checked position encoding and URI
+  containment, one process at a time, bounded idle reuse only for matching
+  complete corpus/configuration; revalidate actual source bytes each request.
+- M05: sample selected call-expression definitions, resolve unique in-corpus
+  target symbols, rank a normalized evidence graph alongside the AST graph
+  and fall back explicitly when sampling is incomplete or unavailable.
+- M06: prioritize relevant module coverage and focus, show bounded verified
+  definition relationships with clear coverage and uncertainty.
+- M07: run actual MCP quality/latency/resource comparisons on pinned corpora.
+  Keep hybrid experimental until measured; AST remains the default.
 
-- Avoid redundant capped file walks while preserving deterministic ordering and ignore rules.
-- Maintain a bounded file inventory; distinguish file-list changes from content changes. Detect unstaged edits, untracked files, renames, ignore changes, root switches and watcher overflow. Fall back to a fresh scan when freshness is uncertain rather than silently using stale results.
-- Reuse parsed symbol/identifier information and invalidate changed content, including same-length/same-mtime edits. Benchmark actual MCP calls, not only internal function timings.
-- Cache the map's graph/ranking/candidates by validated content identity, scope, limit and focus, respecting RAM limits; token-budget changes should only affect rendering when safe.
-- Add local diagnostics and benchmark median/p95, restart and correctness probes; no telemetry.
+## v0.13.0 — semantic navigation and context
 
-The historical [BENCHMARKS.md](BENCHMARKS.md) reports 178.8 ms warm symbol search, 280.9 ms references and 3,461.1 ms repeat map on the Linux kernel (66,075 files). Re-measure with the same corpus, cache budget, file limit and hardware before claiming improvement. Proposed first targets: <=20 ms search, <=60 ms references and <=100 ms repeat map. Correctness takes precedence over latency; stretch targets are not guarantees.
+- Use a shared, stable source identity for definition, references and call
+  graph. Add position-based find_definition and read-only change impact;
+  distinguish verified locations from candidates and unresolved dispatch.
+- Prefer server capabilities over assumptions; add Go and TypeScript
+  adapters once Rust lifecycle and correctness are proven.
+- Evaluate bounded, multi-file context bundles against the existing
+  read_symbol(names) workflow. Add a tool only when it reduces real agent
+  calls or tokens without reducing task success.
 
-## v0.11.0 — navigation relationships
+## v0.14.0 — guarded refactoring
 
-- Stable symbol locations and source fingerprints; handle duplicate names, overloads and nested scopes.
-- Bounded read-only call graph using call-expression syntax and source locations. Start with Rust, JS/TS and Go fixtures; distinguish candidates, ambiguous and unresolved calls. Do not claim compiler-grade resolution.
-- Evaluate find-definition and change-impact read-only queries. Introduce cross-file context batches only when real agent tasks show fewer calls/token use without loss of accuracy.
-- Preserve existing MCP contracts, explicit tool hints, and resource limits.
+- Integrate and review the earlier transaction work separately, retaining
+  exact source spans, content hashes, bounded preview and syntax checks.
+- Apply only matching previews, canonical-path locks, revalidation,
+  per-file atomic replacement where supported and explicit rollback/error
+  reporting. Add crash recovery and verify Linux/macOS/Windows behavior;
+  never claim atomic multi-file filesystem transactions.
+- Turn LSP prepareRename/rename WorkspaceEdit into a proposed transaction,
+  not a direct server write. Reject stale or unverified identities,
+  out-of-scope paths, unsupported file operations and conflicting edits.
+- Test concurrent agents, external writers, partial failures, overlap,
+  symlink paths, same-name ambiguity and recovery before widening support.
 
-## v0.12.0 — guarded refactoring
+## v1.0.0 — reliable production use
 
-- Multi-file preview with exact source spans, before hashes and bounded diff output.
-- Apply only a matching preview, lock canonical paths deterministically, revalidate contents, validate syntax, stage writes and use atomic replacement per file. Roll back on failure when safe; report partial failure explicitly, never claim the filesystem provides atomic multi-file writes.
-- Rename only references whose identities can be established conservatively. Start with a tightly scoped Rust subset and expose other cases as unresolved/candidate preview. Do not rewrite every same-name token or promise cross-file rename until robust coverage exists.
-- Test stale previews, ambiguity, symlinks, external writers, failure recovery and concurrent editors. No automatic invocation of untrusted build scripts.
-
-## Later: v1.0
-
-- Verify Codex integration and improve installer/doctor compatibility without bypassing client sandbox/approvals.
-- Add dependency source roots with explicit scoping, refactor hotspot modules incrementally, support future languages based on demand and regression corpora.
-- Validate Linux/macOS/Windows release and update paths, audit dependencies, document MCP compatibility policy and publish benchmark methodology.
+- Verify Codex CLI integration and installer/doctor on supported clients,
+  retaining their sandbox/approval constraints and optional guards.
+- Expand read-only dependency discovery only by explicit scope; refactor
+  large modules incrementally. Add languages when use cases and fixtures
+  justify them, without reimplementing already supported grammars.
+- Profile remaining warm/cold bottlenecks (Linux kernel and monorepos);
+  implement incremental symbol indexing or other optimizations only with
+  demonstrated benefit and content correctness.
+- Test end-to-end agent tasks on pinned repos with the same model, prompt
+  and budgets: task success, token estimates/actual usage, tool calls,
+  latency and failures. Report regressions, not only improvements.
+- Stabilize MCP/CLI compatibility, docs, installation/update/rollback,
+  cross-platform CI, audit, binaries/checksums, trusted crate publishing
+  and Pages. Do not declare v1.0 until correctness and quality are proven.
 
 ## Development gates
 
-Each change needs reproducible tests and a small Conventional Commit. Run `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --all-targets` and `scripts/test-guard.sh`; use audit for dependency changes. Verify hosted cross-platform CI before merging/releasing. Use `CARGO_BUILD_JOBS=2` and serialize compile/test runs on resource-constrained machines. Compare performance using the same pinned fixture/corpus; never infer cost savings from latency alone. See `examples/mcp_bench.rs` for the real stdio benchmark and mutation checks.
+Use small Conventional Commits, isolated work branches, `cargo fmt --check`,
+`cargo clippy --locked --all-targets -- -D warnings`,
+`cargo test --locked --all-targets`, `scripts/test-guard.sh` and hosted CI.
+Serialize builds/tests with `CARGO_BUILD_JOBS=2` on resource-constrained
+machines. No untrusted project script execution; language server trust is
+explicit and cooperative settings are not a sandbox.
+
+Measure ranking quality (including focus recall and NDCG), cold/warm p50/p95,
+peak/sampled RSS for the MCP process and language server, and token budgets.
+The historical Linux kernel targets of <=20 ms search, <=60 ms references and
+<=100 ms repeat map remain goals, not measured results. AST mode must retain
+correctness and performance. See [BENCHMARKS.md](BENCHMARKS.md) and
+`examples/mcp_bench.rs` for reproducible evidence. Publish a new version only
+when its scope is ready; existing published tags and crates are immutable.
