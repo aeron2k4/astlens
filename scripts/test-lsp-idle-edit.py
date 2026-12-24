@@ -151,13 +151,19 @@ class MCP:
         print(label,round((time.monotonic()-start)*1000),json.dumps(result),flush=True)
         return result
 
-    def close(self):
+    def close(self,strict=False):
+        start=time.monotonic()
         self.child.stdin.close()
         try:
-            self.child.wait(timeout=8)
+            rc=self.child.wait(timeout=8)
         except subprocess.TimeoutExpired:
             self.child.kill()
             self.child.wait()
+            if strict:raise AssertionError("MCP graceful shutdown exceeded 8 seconds")
+        else:
+            if strict:
+                assert rc==0,rc
+                print("MCP graceful shutdown",round((time.monotonic()-start)*1000,1),"ms",flush=True)
 
 
 def run(binary, mode, real):

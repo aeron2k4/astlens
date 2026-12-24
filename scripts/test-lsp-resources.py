@@ -201,14 +201,15 @@ def run(binary,mode):
                     assert r["status"]=="resource_escape",r
             print("PASS",mode,events(trace),flush=True)
         finally:
-            mcp.close()
-            if escape_pidfd is not None:
-                try:signal.pidfd_send_signal(escape_pidfd,signal.SIGKILL)
-                except ProcessLookupError:pass
-                os.close(escape_pidfd)
-            for e in events(trace):
-                if e["kind"]=="initialize":wait_dead(e["pid"])
-                if e["kind"]=="helper":wait_dead(e["child"])
+            try:mcp.close(strict=True)
+            finally:
+                if escape_pidfd is not None:
+                    try:signal.pidfd_send_signal(escape_pidfd,signal.SIGKILL)
+                    except ProcessLookupError:pass
+                    os.close(escape_pidfd)
+                for e in events(trace):
+                    if e["kind"]=="initialize":wait_dead(e["pid"])
+                    if e["kind"]=="helper":wait_dead(e["child"])
 
 if __name__=="__main__":
     if not sys.platform.startswith("linux") or len(sys.argv)<2:raise SystemExit("Linux: python3 test-lsp-resources.py /path/to/astlens [mode ...]")
