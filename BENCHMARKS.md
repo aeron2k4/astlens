@@ -375,3 +375,28 @@ Release binary SHA-256:
 - baseline: `d741e464bc2e49447e54aced0d8acd957057099943f988884b94567546c9aba4`
 - PR #14: `bfd431a6a08c7fc44dcefb8fa51eeb77e2fc2faddb89fedc1d17c7657f56d72a`
 - optimized: `8c3d0b8f8edf58496ae6cb1a2b2f8ac7d735a8e10e185a386791d563525f157c`
+
+### Managed freshness regression (Linux)
+
+Runtime checkpoint `119bc3d` (Rust 1.101.0) was built from a clean dev profile.
+The opt-in `scripts/test-lsp-freshness.py` drives the real MCP stdio process
+with real offline Cargo metadata and a deterministic fake language server.
+Set `ASTLENS_MAX_FILES=3` and focus three exact files; the response reports
+`mapped 3 of 5 source files`, excluding the intermediate re-export. The peer holds a definition response while an omitted intermediate re-export
+is rewritten with the same length and restored mtime; source and target
+bytes are unchanged. After the fake peer flushes the old response, the
+observed result is `mode: AST fallback (stale); no semantic edges verified`.
+The debug request took 2.021 s including cold metadata and the injected
+barrier; this is a correctness probe, not a production latency benchmark.
+
+```sh
+export ASTLENS_LSP_CARGO="$(rustup which cargo)"
+export ASTLENS_LSP_RUSTC="$(rustup which rustc)"
+cargo build --locked --bin astlens
+python3 scripts/test-lsp-freshness.py target/debug/astlens
+```
+
+The proof requires a supported local Linux filesystem and a Python 3
+standard-library interpreter only for the opt-in test harness, not astlens.
+Ordinary workspace edits still invalidate/restart the analyzer; incremental
+retained-process document updates remain a separate gate.
