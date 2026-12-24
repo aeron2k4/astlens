@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 
 #[path = "pool.rs"]
 mod pool;
+#[path = "profile.rs"]
+mod profile;
+use profile::Profile;
 pub use pool::{RustLease, clear_idle_session};
 
 #[path = "definition.rs"]
@@ -209,6 +212,14 @@ fn settings() -> Value {
         // explicitly opt-in and owns a single idle-expiring process.
         "cachePriming": { "enable": true, "numThreads": 2 }
     })
+}
+
+fn settings_for(profile: Profile) -> Value {
+    let mut value = settings();
+    // Low mode avoids eager cache priming; lazy indexing remains subject to
+    // the same sampled process-tree limit. Full mode retains priming.
+    value["cachePriming"]["enable"] = json!(!profile.low);
+    value
 }
 
 fn command(config: &TrustedConfig, tools: &pool::Toolchain) -> Result<ServerCommand, AdapterError> {
@@ -530,7 +541,7 @@ impl RustSession {
     ) -> Result<Self, AdapterError> {
         let deadline = deadline.min(Instant::now() + MAX_SESSION_TIME);
         remaining(deadline)?;
-        let options = settings();
+        let options = settings_for(Profile::enabled()?);
         let params = json!({
             "processId": std::process::id(),
             "clientInfo": {"name": "astlens", "version": env!("CARGO_PKG_VERSION")},

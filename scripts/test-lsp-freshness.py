@@ -65,7 +65,7 @@ while True:
 '''
 server.write_text("#!"+sys.executable+"\n"+code.replace("SEEN",repr(str(seen))).replace("GO",repr(str(go))).replace("SENT",repr(str(sent))))
 server.chmod(0o755)
-env=dict(os.environ,ASTLENS_LSP_TRUSTED_ROOT=str(root),ASTLENS_LSP_CARGO_HOME=str(home),ASTLENS_LSP_RUST_ANALYZER=str(server),ASTLENS_CACHE_DIR=str(cache),ASTLENS_LOG="off",ASTLENS_MAX_FILES="3",ASTLENS_CACHE_MB="32")
+env=dict(os.environ,ASTLENS_LSP_PROFILE="managed-full", ASTLENS_LSP_TRUSTED_ROOT=str(root),ASTLENS_LSP_CARGO_HOME=str(home),ASTLENS_LSP_RUST_ANALYZER=str(server),ASTLENS_CACHE_DIR=str(cache),ASTLENS_LOG="off",ASTLENS_MAX_FILES="3",ASTLENS_CACHE_MB="32")
 env.pop("ASTLENS_ROOT_FILE",None)
 env.pop("ASTLENS_CLIENT",None)
 child=subprocess.Popen([sys.argv[1],"--serve",str(root)],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)

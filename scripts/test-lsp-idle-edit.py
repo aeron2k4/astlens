@@ -168,7 +168,7 @@ def run(binary, mode, real):
             server = base/"fake-rust-analyzer"
             server.write_text("#!"+sys.executable+"\n"+PEER.replace("TRACE", repr(str(trace))).replace("MODE", repr(mode)))
             server.chmod(0o755)
-        env = dict(os.environ, ASTLENS_LSP_TRUSTED_ROOT=str(root), ASTLENS_LSP_CARGO_HOME=str(home),
+        env = dict(os.environ, ASTLENS_LSP_PROFILE="managed-full", ASTLENS_LSP_TRUSTED_ROOT=str(root), ASTLENS_LSP_CARGO_HOME=str(home),
                    ASTLENS_LSP_RUST_ANALYZER=str(server), ASTLENS_CACHE_DIR=str(cache),
                    ASTLENS_LOG="off", ASTLENS_MAX_FILES="3", ASTLENS_CACHE_MB="32")
         if mode == "default":

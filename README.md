@@ -328,6 +328,7 @@ home. The current freshness fence is Linux-only on supported local
 filesystems; other platforms fall back to AST.
 
 ```sh
+export ASTLENS_LSP_PROFILE=managed-full
 export ASTLENS_LSP_TRUSTED_ROOT="$(pwd -P)"
 export ASTLENS_LSP_RUST_ANALYZER="$(rustup which rust-analyzer)"
 export ASTLENS_LSP_CARGO="$(rustup which cargo)"
@@ -371,10 +372,19 @@ nonmember local dependency graphs and custom configuration fail closed.
 The dedicated Cargo home needs any dependencies required for offline tooling.
 Registry contents and other trusted toolchain internals are not transactional.
 
+Profile `off` (also the default when omitted) denies LSP before workspace
+resolution, even with trusted-root settings. Use `managed-low` (640 MiB RSS
+goal, 20s idle TTL, no eager priming) or `managed-full` (2048 MiB, 90s TTL,
+with priming); Linux only. Explicit `ASTLENS_LSP_MAX_RSS_MIB` and
+`ASTLENS_LSP_IDLE_SECS` may lower or adjust these within bounded ranges
+(low: 32–768 MiB, 1–30s; full: 32–8192 MiB, 1–120s).
+Malformed profile/settings fail closed. The RSS watchdog is implemented
+with sampled measurements; it is not an OS-enforced hard memory limit.
+
 Only one analyzer may run in the process, including while an old child awaits
 reaping. Each map samples at most 64 call sites in up to eight selected Rust
 files, bounded by its enrichment deadline. A healthy analyzer may stay warm
-for 45 seconds of idle time independently of AST inventory or selected file
+for the selected profile's idle TTL independently of AST inventory or selected file
 scope. A bounded recursive inotify fence covers the trusted workspace before
 metadata is captured. New directories, changes to even unsampled source
 files, root switches, trust/config changes, event overflow and watch loss

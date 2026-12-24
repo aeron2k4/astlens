@@ -180,7 +180,10 @@ impl Authority {
         for p in [&tools.cargo, &tools.rustc, &tools.cargo_home] {
             hash_part(&mut config, p.as_os_str().as_encoded_bytes());
         }
-        hash_part(&mut config, settings().to_string().as_bytes());
+        let profile = Profile::enabled()?;
+        hash_part(&mut config, settings_for(profile).to_string().as_bytes());
+        config.update(profile.rss_mib.to_le_bytes());
+        config.update(profile.idle_secs.to_le_bytes());
         let mut authority = Sha256::new();
         hash_part(&mut authority, trusted.root.as_os_str().as_encoded_bytes());
         hash_part(
@@ -267,7 +270,7 @@ fn service() -> &'static Service {
     SERVICE.get_or_init(|| Service {
         epoch: AtomicU64::new(0),
         manager: SessionManager::new(SessionLimits {
-            idle: Duration::from_secs(45),
+            idle: Profile::enabled().expect("enabled profile").idle(),
             ..SessionLimits::default()
         }),
         authority: Mutex::new(None),
@@ -367,6 +370,7 @@ pub struct RustLease {
 }
 impl RustLease {
     pub fn checkout(scope: &Path, source: &Path, deadline: Instant) -> Result<Self, AdapterError> {
+        Profile::enabled()?;
         let deadline = deadline.min(Instant::now() + MAX_SESSION_TIME);
         remaining(deadline)?;
         let service = service();
