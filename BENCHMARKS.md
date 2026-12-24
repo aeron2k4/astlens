@@ -571,8 +571,10 @@ The separate fake-peer off test also verifies no analyzer initialization.
 | Tokio | 10.147 ms | 10.235 ms | +0.87% | 37.64 MiB |
 | astlens | 25.266 ms | 23.096 ms | -8.59% | 25.65 MiB |
 
-Both remain within the 110% P95 baseline and 128 MiB boundary RSS gates.
-No claim is made that the boundary sample is an instantaneous process peak.
+Both remain within the 110% P95 baseline and 128 MiB RSS gates. A separate
+100-call AST resource pass with 0.1 s sampling measured peak RSS/PSS
+38.26/38.14 MiB (Tokio), 26.45/25.92 MiB (astlens), no sampled analyzer
+or descendants and no residual processes. No sample is a hard peak limit.
 
 Reproduce with exact checked-out corpora, cached Cargo registry dependencies,
 and a Rust toolchain including rust-analyzer. For Tokio, the ignored Cargo.lock
@@ -596,6 +598,15 @@ python3 scripts/bench-lsp.py --binary target/release/astlens \
 # Paired AST-only sessions: --profile off-no-trust --ast-only --ast-calls 100.
 python3 scripts/compare-lsp-ast.py /path/to/paired-run-directory
 ```
+
+Exact final runtime debug binary SHA-256
+`58e0259e08ad1bd5fd27d1134c13ffc253c82d6baf990d100a2860cba6a756fc`: 479
+library + 7 integration checks passed (2 ignored); fmt, all-target/all-feature
+Clippy -D warnings and guard passed. Fake resource lifecycle 9/9 passed,
+including off, startup/active/idle memory excess, escape quarantine, TTL,
+fast hybrid startup, graceful EOF and root switch. Exact definition fake
+scenarios, all six direct edit modes and in-flight unseen re-export stale
+fallback passed.
 
 Run `scripts/test-lsp-resources.py`, `scripts/test-lsp-definition.py`, and
 `scripts/test-lsp-idle-edit.py` with a debug binary for deterministic correctness,
