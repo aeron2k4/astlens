@@ -73,7 +73,7 @@ impl ContextOutput {
     }
 
     fn body(&mut self, path: &Path, display: &str, file: &CachedFile, sym: &Symbol) -> bool {
-        self.body_with_limit(path, display, file, sym, usize::MAX, true)
+        self.body_with_limit(path, display, file, sym, None)
     }
 
     fn body_with_limit(
@@ -82,8 +82,7 @@ impl ContextOutput {
         display: &str,
         file: &CachedFile,
         sym: &Symbol,
-        max_bytes: usize,
-        omit_notice: bool,
+        task_limit: Option<usize>,
     ) -> bool {
         let source = &file.source;
         let start = symbol_start(&file.parsed, source, sym);
@@ -106,7 +105,7 @@ impl ContextOutput {
             sym.kind.as_str(),
             sym.qualified_name()
         );
-        let capacity = self.remaining().min(max_bytes);
+        let capacity = self.remaining().min(task_limit.unwrap_or(usize::MAX));
         // Account for line prefixes too, not just raw bytes. If the exact
         // body does not fit, return its declaration locator instead.
         let body = source.get(start..sym.end_byte);
@@ -123,7 +122,7 @@ impl ContextOutput {
             true
         });
         if !fits {
-            if omit_notice {
+            if task_limit.is_none() {
                 self.note(format!("… body omitted by budget: {locator}\n"));
             }
             return false;
@@ -423,16 +422,18 @@ impl Search {
     }
 }
 
-fn context_text(mut handle: std::fs::File) -> Result<String> {
+fn context_text(handle: std::fs::File) -> Result<String> {
+    context_text_limit(handle, text::MAX_FILE_BYTES)
+}
+
+fn context_text_limit(mut handle: std::fs::File, max_bytes: u64) -> Result<String> {
     let before = handle.metadata()?;
     let stamp = FileStamp::from_metadata(&before)?;
-    if !before.is_file() || stamp.len > text::MAX_FILE_BYTES {
+    if !before.is_file() || stamp.len > max_bytes {
         bail!("not a bounded regular file");
     }
     let mut bytes = Vec::new();
-    (&mut handle)
-        .take(text::MAX_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    (&mut handle).take(max_bytes + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 != stamp.len
         || FileStamp::from_metadata(&handle.metadata()?)? != stamp
         || bytes.iter().take(8192).any(|b| *b == 0)
@@ -460,11 +461,16 @@ impl ContextOutput {
         // Leave a compact header and body budget for other candidates. Never
         // silently print a partial definition as a full one.
         let cap = self.remaining().min(TASK_ITEM_BYTES);
-        if label.len() >= cap || !self.note(label.clone()) {
+        let label_len = label.len();
+        if label_len >= cap {
+            self.omitted += 1;
             return false;
         }
-        let cap = cap - label.len();
-        if self.body_with_limit(path, display, file, sym, cap, false) {
+        if !self.note(label) {
+            return false;
+        }
+        let cap = cap - label_len;
+        if self.body_with_limit(path, display, file, sym, Some(cap)) {
             return true;
         }
         let Some(body) = file.source.get(sym.start_byte..sym.end_byte) else {
@@ -757,19 +763,17 @@ impl Workspace {
                             }
                         }
                     } else {
-                        let raw = open(&path).and_then(context_text);
+                        let factor = 2 + 2 * indexes
+                            .iter()
+                            .filter(|&&i| matches!(searches[i].matcher, Matcher::Task(_)))
+                            .count();
+                        let read_limit = text::MAX_FILE_BYTES.min((task_bytes / factor) as u64);
+                        let raw = open(&path).and_then(|h| context_text_limit(h, read_limit));
                         match raw {
                             Ok(raw) => {
                                 // Include each task's tokenization and a verified AST reread in the
                                 // total bounded work allowance. Never rank unverified text+AST pairs.
-                                let cost = raw.len().saturating_mul(
-                                    1 + indexes
-                                        .iter()
-                                        .filter(|&&i| {
-                                            matches!(searches[i].matcher, Matcher::Task(_))
-                                        })
-                                        .count(),
-                                );
+                                let cost = raw.len().saturating_mul(factor);
                                 if cost > task_bytes {
                                     task_bytes = 0;
                                     for &i in &indexes {
@@ -1288,5 +1292,142 @@ mod tests {
         out.nearby(path, "test.rs", &raw, 1);
         assert!(out.seen.is_empty());
         assert!(!out.finish().contains(&raw));
+    }
+    #[test]
+    fn task_mode_ranks_distinct_nearby_terms_above_repetitive_decoys() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        fs::write(
+            dir.join("decoy.rs"),
+            format!("fn cache() {{ let _s = \"{}\"; }}", "cache ".repeat(100)),
+        )
+        .unwrap();
+        fs::write(dir.join("validation.rs"), "fn refresh_entry() { let stale_digest = restore_cache(); check_timestamp(stale_digest); }\nfn unrelated() {}\n").unwrap();
+        fs::create_dir(dir.join("tests")).unwrap();
+        fs::write(
+            dir.join("tests/validation.rs"),
+            "fn test_cache_timestamp() { assert_eq!(restore_cache(), stale_digest); }",
+        )
+        .unwrap();
+        let ws = Workspace::new(dir).unwrap();
+        let args = serde_json::json!({"queries":[{"mode":"task","query":"stale cache restored timestamp digest"}],"limit":3,"max_tokens":2000});
+        let out = search(&ws, args.clone());
+        assert!(out.contains("fn refresh_entry()"), "{out}");
+        assert!(
+            out.find("fn refresh_entry()").unwrap() < out.find("fn cache()").unwrap_or(usize::MAX),
+            "{out}"
+        );
+        assert!(out.contains("test-like"), "{out}");
+        assert!(
+            out.contains("lexically ranked") && out.contains("not semantic"),
+            "{out}"
+        );
+        assert_eq!(out, search(&ws, args));
+    }
+
+    #[test]
+    fn task_mode_large_definition_returns_labeled_exact_utf8_excerpt() {
+        let root = tempfile::tempdir().unwrap();
+        let long = "    let filler = 1234567890;\n".repeat(160);
+        let raw = format!(
+            "fn oversized() {{\n{long}    let café = stale_digest;\n    let timestamp = refresh(café);\n{long}}}\n"
+        );
+        fs::write(root.path().join("large.rs"), &raw).unwrap();
+        let ws = Workspace::new(root.path()).unwrap();
+        let out = search(
+            &ws,
+            serde_json::json!({"queries":[{"mode":"task","query":"café stale digest timestamp refresh"}],"max_tokens":500, "limit":1}),
+        );
+        assert!(
+            out.contains("PARTIAL EXCERPT ONLY") && out.contains("signature: fn oversized()"),
+            "{out}"
+        );
+        assert!(out.contains("162\t    let café = stale_digest;"), "{out}");
+        assert!(
+            out.contains("163\t    let timestamp = refresh(café);"),
+            "{out}"
+        );
+        assert!(!out.contains("1\tfn oversized()"), "{out}");
+        assert!(out.len() <= 2000, "{out}");
+    }
+
+    #[test]
+    fn task_mode_scope_ignore_same_line_and_kind_constraints() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        fs::write(
+            dir.join("same.rs"),
+            "fn actual() { let _ = stale_digest; } fn decoy() {}",
+        )
+        .unwrap();
+        fs::write(
+            dir.join(".hidden.rs"),
+            "fn hidden() { let _ = stale_digest; }",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ignore.rs"),
+            "fn ignored() { let _ = stale_digest; }",
+        )
+        .unwrap();
+        fs::write(dir.join(".gitignore"), "ignore.rs\n").unwrap();
+        // Existing inventory respects ignore rules in a repository.
+        fs::create_dir(dir.join(".git")).unwrap();
+        let ws = Workspace::new(dir).unwrap();
+        let out = search(
+            &ws,
+            serde_json::json!({"queries":[{"mode":"task","query":"stale digest","dir":"same.rs","kind":"function"}]}),
+        );
+        assert!(
+            out.contains("fn actual()") && !out.contains("fn decoy()"),
+            "{out}"
+        );
+        let out = search(
+            &ws,
+            serde_json::json!({"queries":[{"mode":"task","query":"stale digest"}]}),
+        );
+        assert!(
+            !out.contains("fn hidden()") && !out.contains("fn ignored()"),
+            "{out}"
+        );
+        let out = search(
+            &ws,
+            serde_json::json!({"queries":[{"mode":"task","query":"stale digest","dir":"same.rs","kind":"struct"}]}),
+        );
+        assert!(out.contains("0 candidate(s)"), "{out}");
+    }
+
+    #[test]
+    fn task_mode_query_and_scan_limits_fail_explicitly() {
+        let (root, mut ws) = fixture();
+        fs::write(
+            root.path().join("too_big.rs"),
+            format!(
+                "fn target() {{ let _ = \"{}\"; }}",
+                "stale ".repeat(400_000)
+            ),
+        )
+        .unwrap();
+        ws.max_files = 1;
+        let out = search(
+            &ws,
+            serde_json::json!({"queries":[{"mode":"task","query":"stale exact"}]}),
+        );
+        assert!(out.contains("incomplete search"), "{out}");
+        assert!(
+            ws.get_context(
+                &serde_json::from_value(
+                    serde_json::json!({"queries":[{"mode":"task","query":"a the and"}]})
+                )
+                .unwrap()
+            )
+            .is_err()
+        );
+        let out = search(
+            &ws,
+            serde_json::json!({"queries":[{"mode":"task","query":"stale","dir":"too_big.rs"}]}),
+        );
+        assert!(out.contains("incomplete search"), "{out}");
+        assert!(!out.contains("fn target()"), "{out}");
     }
 }
