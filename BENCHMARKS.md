@@ -247,3 +247,77 @@ built binary with `BENCH_MAP_DETAIL=1 BENCH_ROUNDS=12` and the same
 explicitly trusted corpus, focus and token budget. Compare only records
 marked `(warm LSP)` for warm latency, and use body hashes and verified
 coverage to detect accidentally faster but incomplete maps.
+
+## AST-first selection and workspace resolver (2026-12-24)
+
+Development benchmark for the revised AST-first roadmap. Baseline:
+`031437576a5824c32a3489b81becaa846da76eb8`, candidate code:
+`d09292699c9f61a9646bc9eab2c5ac6629a6c77a` (before documentation-only benchmark commit). Rust 1.100.1, Linux cloud, sequential
+release builds and maximum two Cargo jobs. Baseline and candidate compiled
+separately; the package was cleaned before final test/build so shared target
+artifacts from different worktrees could not substitute the old binary.
+
+The labelled Tokio 1.48.0 corpus is pinned to
+`556820ff84030b37e74e11b86b7733f5795770ea`. The second labelled corpus is
+the clean astlens baseline checkout. Tests inspect the actual RankPlan (top
+20 before rendering), not the file-order output. Labels are predeclared
+declaration path/name/line and relevance scores. Missing parser declarations
+remain in the ideal denominator. The baseline uses only the same test-only
+observation hook in a disposable checkout.
+
+| Corpus / focus / max files | NDCG@20 baseline → new | Label recall@20 baseline → new |
+| --- | ---: | ---: |
+| Tokio builder / 20,000 | 0.203782 → 0.203782 | 35% → 35% |
+| Tokio builder / 8 | 0 → 0.255030 | 0% → 35% |
+| astlens map / 20,000 | 0.124059 → 0.124059 | 25% → 25% |
+
+The candidate preserves the full-focus RankPlan on these two tasks, and
+recovers the focused file from outside the truncated inventory. The Tokio
+macro-contained multi-thread builder declaration remains unparsed; it is
+not falsely counted as resolved. A synthetic 100-filler-file example
+(max_files=1) previously returned the unrelated a001.rs; now it returns
+z/deep/module/target.rs and its intended symbol. Multi-package unit fixtures
+check that conventional entrypoints/module representatives survive the
+budget and a changed manifest membership invalidates the ranking cache.
+These are not a general ranking accuracy or stability claim.
+
+### AST MCP stdio latency
+
+Same Tokio builder focus, 2,000 tokens, fresh private caches per session.
+All full-focus map bodies have the identical SHA-256 across releases and
+runs. No analyzer descendants were observed in sampled runs. Nearest rank
+quantiles, excluding the first cold request:
+
+| Repeated-run comparison | Samples per side | P50 old → new | P95 old → new |
+| --- | ---: | ---: | ---: |
+| Initial candidate ABBA, RSS sampling | 100 | 4.23 → 4.77 ms | 10.36 → 11.42 ms |
+| After complete-inventory focus fast path, RSS sampling | 100 | 5.84 → 6.19 ms | 7.98 → 9.61 ms |
+| Final latency-only interleaved sessions, no RSS sampler | 400 | 5.48 → 5.70 ms | 10.83 → 13.21 ms |
+
+Median change is small; p95 did not meet the proposed ≤110% baseline gate.
+Host variance is visible across the paired sessions. Do not describe this
+as a verified no-latency-regression or stable-release gate pass. Under the
+eight-file Tokio limit the new map performs additional targeted walking
+and includes previously missing relevant source files; old/new work is
+not equivalent, and latency must be interpreted alongside recall. AST-only
+sampled peak was about 40 MiB with no LSP process.
+
+### Trusted Cargo metadata prototype
+
+An explicitly configured direct Cargo/rustc toolchain and dedicated Cargo
+home resolved the pinned Tokio checkout using bounded offline/no-deps
+metadata (no analyzer or MCP semantic runtime integration): 11 validated
+manifests, 5 local dependency manifest paths; 1.52 seconds including
+pre/post inventory and executable fingerprints. This setup is performed
+only when explicitly requested, never for AST maps. No resolver cache is
+claimed; the bounded pre/post manifest inventory is not a transactional
+filesystem snapshot, and offline Cargo is not an isolation sandbox.
+Linux/macOS process-group executor is supported by design; actual live
+execution was verified on cloud Linux only, Windows intentionally returns
+unsupported until equivalent owned-process cleanup is implemented.
+
+Reproduce with `tests/fixtures/map_benchmarks` labels and the opt-in
+`external_rank_benchmark` test. At this checkpoint 451 library tests and
+7 integration tests pass, plus the two ignored tests explicitly run for
+actual rank and Cargo metadata; fmt, Clippy -D warnings and guard pass.
+No default semantic behavior or version release has changed.
