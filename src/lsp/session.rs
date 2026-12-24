@@ -383,13 +383,22 @@ impl<S> Reservation<S> {
     /// a previously Ready process, after classifying an idle known edit.
     pub fn rebind_idle_for_sync(&mut self, now: Instant) -> bool {
         let mut inner = self.manager.lock();
-        if !self.fresh_idle_checkout || self.phase != SessionState::Busy
-            || self.value.is_none() || !inner.current(self.stamp, now) {
+        if !self.fresh_idle_checkout
+            || self.phase != SessionState::Busy
+            || self.value.is_none()
+            || !inner.current(self.stamp, now)
+        {
             return false;
         }
         inner.epoch = inner.epoch.checked_add(1).expect("epoch exhausted");
-        inner.generation = inner.generation.checked_add(1).expect("generation exhausted");
-        let stamp = SessionStamp { generation: inner.generation, epoch: inner.epoch };
+        inner.generation = inner
+            .generation
+            .checked_add(1)
+            .expect("generation exhausted");
+        let stamp = SessionStamp {
+            generation: inner.generation,
+            epoch: inner.epoch,
+        };
         let until = now + inner.limits.busy;
         let slot = inner.slot.as_mut().expect("session slot missing");
         slot.stamp = stamp;
@@ -632,22 +641,22 @@ mod tests {
 
     #[test]
     fn idle_edit_rebinds_generation_before_any_mutable_process_access() {
-        let (manager,key,count) = fixture();
+        let (manager, key, count) = fixture();
         let now = Instant::now();
         manager.select(Some(key));
-        ready(&manager,&count,now);
-        let mut lease = manager.checkout(now,false).ok().unwrap();
+        ready(&manager, &count, now);
+        let mut lease = manager.checkout(now, false).ok().unwrap();
         let old = lease.stamp();
         assert!(lease.session(now).is_some());
         assert!(lease.rebind_idle_for_sync(now));
-        assert_ne!(lease.stamp(),old);
+        assert_ne!(lease.stamp(), old);
         assert!(!lease.admits_reply(now));
         manager.invalidate_if(old);
         assert!(lease.is_current(now));
         assert!(!lease.rebind_idle_for_sync(now));
         assert!(lease.mark_ready(now));
-        assert!(lease.release(now,true));
-        let mut active = manager.checkout(now,false).ok().unwrap();
+        assert!(lease.release(now, true));
+        let mut active = manager.checkout(now, false).ok().unwrap();
         assert!(active.session_mut(now).is_some());
         assert!(!active.rebind_idle_for_sync(now));
     }

@@ -217,7 +217,9 @@ impl Authority {
         self.config_current(scope) && self.watch.lock().is_ok_and(|mut watch| watch.quiet())
     }
     fn idle_edit(&self, known: &[KnownDocument]) -> IdleEdit {
-        self.watch.lock().map_or(IdleEdit::Invalid, |mut watch| watch.idle_edit(known))
+        self.watch
+            .lock()
+            .map_or(IdleEdit::Invalid, |mut watch| watch.idle_edit(known))
     }
     fn covers_source(&self, scope: &Path, source: &Path) -> bool {
         let Ok(resolver) = WorkspaceResolver::new(
@@ -282,7 +284,9 @@ fn ensure_reaper() -> bool {
                             service.manager.select(None);
                             *authority = None;
                         }
-                        if state == SessionState::Disabled { *authority = None; }
+                        if state == SessionState::Disabled {
+                            *authority = None;
+                        }
                     }
                 }
             })
@@ -384,8 +388,14 @@ impl RustLease {
                 // Reserve before consuming any events. No mutable access to
                 // the process, reaper or other requester can race this idle
                 // classification while the authority lock is held.
-                let mut candidate = service.manager.checkout(now, false).map_err(adapter_state)?;
-                let known = candidate.session(Instant::now()).ok_or(AdapterError::Stale)?.known_documents();
+                let mut candidate = service
+                    .manager
+                    .checkout(now, false)
+                    .map_err(adapter_state)?;
+                let known = candidate
+                    .session(Instant::now())
+                    .ok_or(AdapterError::Stale)?
+                    .known_documents();
                 match authority.idle_edit(&known) {
                     IdleEdit::Quiet => {
                         if !candidate.is_current(Instant::now()) || !authority.current(scope) {
@@ -399,21 +409,27 @@ impl RustLease {
                             if !candidate.rebind_idle_for_sync(Instant::now()) {
                                 return Err(AdapterError::Stale);
                             }
-                            let edit = candidate.session_mut(Instant::now()).ok_or(AdapterError::Stale)?
+                            let edit = candidate
+                                .session_mut(Instant::now())
+                                .ok_or(AdapterError::Stale)?
                                 .capture_idle_edit(&path, deadline)?;
                             // Verify all queued changes after the confined
                             // read and before touching the analyzer.
-                            if !generation_fresh(&service.manager, &candidate, ||
+                            if !generation_fresh(&service.manager, &candidate, || {
                                 authority.service_epoch == service.epoch.load(Ordering::Acquire)
-                                && authority.current(scope)) {
+                                    && authority.current(scope)
+                            }) {
                                 return Err(AdapterError::Stale);
                             }
-                            candidate.session_mut(Instant::now()).ok_or(AdapterError::Stale)?
+                            candidate
+                                .session_mut(Instant::now())
+                                .ok_or(AdapterError::Stale)?
                                 .apply_idle_edit(edit, deadline)?;
-                            if !generation_fresh(&service.manager, &candidate, ||
+                            if !generation_fresh(&service.manager, &candidate, || {
                                 authority.service_epoch == service.epoch.load(Ordering::Acquire)
-                                && authority.current(scope))
-                                || !candidate.mark_ready(Instant::now()) {
+                                    && authority.current(scope)
+                            }) || !candidate.mark_ready(Instant::now())
+                            {
                                 return Err(AdapterError::Stale);
                             }
                             Ok(())
@@ -467,7 +483,8 @@ impl RustLease {
         }
         let now = Instant::now();
         let mut state = service.manager.reap(now);
-        let reused = prepared.is_some() || matches!(state, SessionState::Ready | SessionState::Indexing);
+        let reused =
+            prepared.is_some() || matches!(state, SessionState::Ready | SessionState::Indexing);
         let resumed_warming = prepared.is_none() && state == SessionState::Indexing;
         if prepared.is_none() && matches!(state, SessionState::Stopped | SessionState::Stale) {
             let mut start = service.manager.start(now).map_err(adapter_state)?;
@@ -495,11 +512,17 @@ impl RustLease {
         let mut reservation = if let Some(prepared) = prepared {
             prepared
         } else {
-            service.manager.checkout(Instant::now(), match state {
-                SessionState::Indexing => true,
-                SessionState::Ready => false,
-                other => return Err(adapter_state(other)),
-            }).map_err(adapter_state)?
+            service
+                .manager
+                .checkout(
+                    Instant::now(),
+                    match state {
+                        SessionState::Indexing => true,
+                        SessionState::Ready => false,
+                        other => return Err(adapter_state(other)),
+                    },
+                )
+                .map_err(adapter_state)?
         };
         let session = reservation
             .session_mut(Instant::now())
@@ -524,7 +547,9 @@ impl RustLease {
     pub fn reused(&self) -> bool {
         self.reused
     }
-    pub fn synchronized_edit(&self) -> bool { self.synchronized_edit }
+    pub fn synchronized_edit(&self) -> bool {
+        self.synchronized_edit
+    }
 
     pub fn resumed_warming(&self) -> bool {
         self.resumed_warming
