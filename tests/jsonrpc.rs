@@ -150,6 +150,7 @@ async fn mcp_session_over_jsonrpc() {
             "read_file_pruned",
             "read_lines",
             "read_symbol",
+            "read_symbols",
             "replace_lines",
             "replace_symbol",
             "replace_text",

@@ -31,6 +31,10 @@ use crate::index::text::{self, TextHit, TextOptions};
 use crate::index::{self, SearchOptions};
 use crate::libraries;
 
+#[path = "context_tools.rs"]
+mod context_tools;
+pub use context_tools::ReadSymbolsParams;
+
 const DEFAULT_MAX_TOKENS: usize = 4000;
 const DEFAULT_MAP_TOKENS: usize = 2000;
 const DEFAULT_SEARCH_LIMIT: usize = 50;
@@ -2363,6 +2367,22 @@ impl AstLens {
             }
         })
         .await
+    }
+
+    #[tool(
+        description = "Read exact numbered source for a batch of up to 20 symbols across files in one call. Pass items [{path,name,line?}] and a shared max_tokens budget (default 4000). Returns missing/ambiguous/budget statuses and complete bodies that fit. Prefer for multi-file navigation.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn read_symbols(
+        &self,
+        Parameters(p): Parameters<ReadSymbolsParams>,
+    ) -> Result<String, String> {
+        self.run(move |ws| ws.read_symbols_batch(&p)).await
     }
 
     #[tool(

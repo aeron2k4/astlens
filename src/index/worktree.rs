@@ -12,7 +12,20 @@ pub(crate) struct WorktreeRoot {
 
 impl WorktreeRoot {
     pub(crate) fn new(root: &Path) -> Option<Self> {
-        let root = root.canonicalize().ok()?;
+        Self::from_canonical(root.canonicalize().ok()?)
+    }
+
+    /// Pin an already-authorized canonical scope without following a later
+    /// symlink substitution of that scope.
+    pub(crate) fn new_canonical(root: &Path) -> Option<Self> {
+        let canonical = root.canonicalize().ok()?;
+        if canonical != root {
+            return None;
+        }
+        Self::from_canonical(canonical)
+    }
+
+    fn from_canonical(root: PathBuf) -> Option<Self> {
         if !root.is_dir() {
             return None;
         }
