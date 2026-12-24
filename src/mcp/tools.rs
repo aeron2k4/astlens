@@ -2371,9 +2371,17 @@ impl AstLens {
 
     #[tool(
         description = "Combine symbol or text discovery and exact source reads in one call. Pass queries [{query,dir?,kind?,mode?}], mode symbol (default), text or regex. Shared max_tokens (default 4000), up to 8 queries, 3 candidates each (limit max 5). Ambiguous/incomplete results are explicitly labeled. Optional include_references adds syntax-only locators in selected files.",
-        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
-    async fn get_context(&self, Parameters(p): Parameters<GetContextParams>) -> Result<String, String> {
+    async fn get_context(
+        &self,
+        Parameters(p): Parameters<GetContextParams>,
+    ) -> Result<String, String> {
         self.run(move |ws| ws.get_context(&p)).await
     }
 
