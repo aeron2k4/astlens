@@ -225,10 +225,10 @@ mod linux {
                         if let Some(failure) = failure {
                             // Hold the same gate used by disarm. The Child
                             // remains owned and unreaped throughout this call.
-                            if *worker_gate
+                            let guard = worker_gate
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            {
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if *guard {
                                 if failure == ResourceFailure::EscapedDescendant {
                                     // A trusted peer violated group ownership. We
                                     // cannot safely signal an arbitrary escaped
@@ -242,6 +242,7 @@ mod linux {
                                     rustix::process::Signal::KILL,
                                 );
                             }
+                            drop(guard);
                             break;
                         }
                         if rx.recv_timeout(PERIOD) != Err(mpsc::RecvTimeoutError::Timeout) {

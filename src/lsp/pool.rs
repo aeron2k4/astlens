@@ -477,9 +477,13 @@ fn warm_background(
 pub fn shutdown_sessions() {
     SHUTTING_DOWN.store(true, Ordering::Release);
     clear_idle_session();
-    let worker = WARM
-        .get()
-        .and_then(|state| state.lock().ok()?.worker.take());
+    let worker = WARM.get().and_then(|state| {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .worker
+            .take()
+    });
     if let Some(worker) = worker {
         let _ = worker.join();
     }
