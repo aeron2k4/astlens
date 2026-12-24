@@ -61,9 +61,25 @@ const UNSEARCHED_NOTE: &str = "… not searched: hidden files, non-UTF-8 files, 
 #[derive(Clone)]
 struct RootState {
     path: PathBuf,
+    revision: u64,
     /// False only when defaulted to `current_dir()` without CLI arg,
     /// `ASTLENS_ROOT`, or MCP `roots/list`.
     explicit: bool,
+}
+
+impl RootState {
+    fn update(&mut self, path: PathBuf, explicit: bool) -> bool {
+        let changed = self.path != path || self.explicit != explicit;
+        if changed {
+            self.revision = self
+                .revision
+                .checked_add(1)
+                .expect("workspace root revision exhausted");
+            self.path = path;
+            self.explicit = explicit;
+        }
+        changed
+    }
 }
 
 struct WatchedRootFile {
@@ -96,6 +112,7 @@ impl Workspace {
         Ok(Workspace {
             root: std::sync::RwLock::new(RootState {
                 path: root,
+                revision: 0,
                 explicit: true,
             }),
             allows_client_roots: false,
@@ -208,9 +225,7 @@ impl Workspace {
                 .root
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let changed = state.path != wf.initial_root;
-            state.path = wf.initial_root.clone();
-            state.explicit = false;
+            let changed = state.update(wf.initial_root.clone(), false);
             drop(state);
             if changed {
                 crate::lsp::rust::clear_idle_session();
@@ -228,9 +243,7 @@ impl Workspace {
             .root
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = state.path != canonical;
-        state.path = canonical.clone();
-        state.explicit = true;
+        let changed = state.update(canonical.clone(), true);
         drop(state);
         if changed {
             crate::lsp::rust::clear_idle_session();
@@ -275,9 +288,7 @@ impl Workspace {
             .root
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = state.path != canonical;
-        state.path = canonical.clone();
-        state.explicit = true;
+        let changed = state.update(canonical.clone(), true);
         drop(state);
         if changed {
             crate::lsp::rust::clear_idle_session();
@@ -1174,6 +1185,19 @@ impl Workspace {
             );
         }
         Ok((root, base))
+    }
+
+    pub fn find_definition(&self, params: &crate::lsp::rust::DefinitionParams) -> Result<String> {
+        let state = self.root_state();
+        self.require_scoped_root(&state)?;
+        Ok(crate::lsp::rust::find_definition(
+            &state.path,
+            params,
+            || {
+                let now = self.root_state();
+                now.path == state.path && now.revision == state.revision
+            },
+        ))
     }
 
     pub fn find_references(
@@ -2449,6 +2473,22 @@ impl AstLens {
     }
 
     #[tool(
+        description = "Experimental Rust definition lookup at an exact identifier position (line and column 1-based, UTF-8 byte columns by default). Requires explicitly trusted configured rust-analyzer and Cargo; returns structured JSON status and snapshot-bound source/target ranges. No name-only guessing or runtime dispatch claim.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn find_definition(
+        &self,
+        Parameters(p): Parameters<crate::lsp::rust::DefinitionParams>,
+    ) -> Result<String, String> {
+        self.run(move |ws| ws.find_definition(&p)).await
+    }
+
+    #[tool(
         description = "Find where a symbol is used across the workspace: identifier tokens in the syntax tree, so mentions in comments and strings are skipped. Returns path:line:col, the line and the enclosing symbol.",
         annotations(
             read_only_hint = true,
@@ -2622,7 +2662,7 @@ impl ServerHandler for AstLens {
                  which shows the symbols the rest of the code uses most. Prefer get_file_outline \
                  and search_symbols to locate code, read_symbol to read one or several definitions, read_lines for a range of \
                  lines such as a compiler error's, and read_file_pruned to read a whole file \
-                 within a token budget. Use find_references to see where a symbol is used and \
+                 within a token budget. Use find_definition for experimental exact-position Rust definitions with configured trust, find_references to see where a symbol is used and \
                  search_text instead of grep. To rewrite a whole function or class, use \
                  replace_symbol (pass expected_source from a prior read to reject stale replacements), and insert_symbol to add one, instead of reading and editing \
                  the file. For other changes (an import, a few lines, several spots in a file) \
@@ -2638,6 +2678,19 @@ impl ServerHandler for AstLens {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn workspace_root_revision_rejects_aba() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(first.path()).unwrap();
+        let original = ws.root_state();
+        ws.set_client_root(second.path()).unwrap();
+        ws.set_client_root(first.path()).unwrap();
+        let current = ws.root_state();
+        assert_eq!(current.path, original.path);
+        assert_ne!(current.revision, original.revision);
+    }
 
     fn workspace() -> (tempfile::TempDir, Workspace) {
         let dir = tempfile::tempdir().unwrap();

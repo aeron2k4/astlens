@@ -261,6 +261,7 @@ one command that uses the network.
 | `replace_lines`    | Replace/delete a line range, guarded by the lines as they are now                | write  |
 | `insert_symbol`    | Add code after/before a symbol or at the end of a file; rejects syntax errors    | write  |
 | `read_file_pruned` | File text within `max_tokens`: full → bodies elided → outline → truncated        | read   |
+| `find_definition`  | Experimental exact-position Rust definitions via a trusted local analyzer        | read   |
 | `find_references`  | Uses of a symbol from identifier tokens (comments and strings skipped)           | read   |
 | `symbol_call_graph`| Syntactic callers/callees with call expression locations and possible targets     | read   |
 | `search_text`      | Literal or regex search over files, honouring `.gitignore`, skipping hidden ones | read   |
@@ -335,6 +336,35 @@ export ASTLENS_LSP_CARGO_HOME="$(mktemp -d)"
 ```
 
 Then call `codebase_map` with `{"mode":"hybrid","focus":["src/main.rs"]}`.
+
+### Experimental exact Rust definitions
+
+With the same explicit trust configuration, MCP `find_definition` accepts
+an identifier position, not a symbol name. Example:
+`{"path":"src/main.rs","line":12,"column":9,"encoding":"utf-8"}`.
+Both coordinates are one-based, with UTF-8 byte columns by default; UTF-16
+and UTF-32 are also accepted. The input must fall within an actual Rust
+identifier token. Targets must be exact supported declaration names (or
+an explicitly mutable simple binding); broad, generated or syntactically
+ambiguous patterns remain unresolved. An optional `dir` narrows source and target scope, never
+execution trust. Hidden, ignored, aliased and external targets are rejected.
+
+The MCP text response contains JSON: provider, status, root-relative scope,
+source and (only if resolved) target ranges, exact file SHA-256 and
+snapshot-bound range identity, and workspace generation/document version
+when available. Output ranges are zero-based half-open byte offsets; line
+and UTF-8 byte-column values are one-based, with exclusive end. A matching
+unique indexed declaration may include the structural symbol identity.
+Ambiguous, unresolved, unsupported, out-of-scope, stale, disabled, warming,
+busy, backoff, invalid position/response and other bounded failures are
+explicit statuses; never choose a candidate just because it is first.
+A unique validated source-level definition is not proof of runtime dispatch,
+nor support for all generated, macro or virtual definitions.
+The direct tool uses the same single analyzer and trust/freshness checks as
+hybrid map, with a five-second request deadline for startup, synchronization, one
+query and validation; filesystem operations can exceed a deadline. The default AST tools do not start it.
+
+
 The approved workspace is resolved using bounded offline Cargo metadata.
 Workspace members/targets must remain inside the trusted root; unknown
 nonmember local dependency graphs and custom configuration fail closed.
