@@ -4,6 +4,9 @@ use super::*;
 use crate::index::cache::CachedFile;
 use crate::index::worktree::WorktreeRoot;
 use std::collections::HashSet;
+#[path = "context_task.rs"]
+mod task;
+use task::{MAX_TASK_SCAN_BYTES, TASK_ITEM_BYTES, TaskHit, TaskIndex, TaskQuery};
 
 const MIN_CONTEXT_TOKENS: usize = 256;
 const MAX_CONTEXT_TOKENS: usize = 16_000;
@@ -70,6 +73,18 @@ impl ContextOutput {
     }
 
     fn body(&mut self, path: &Path, display: &str, file: &CachedFile, sym: &Symbol) -> bool {
+        self.body_with_limit(path, display, file, sym, usize::MAX, true)
+    }
+
+    fn body_with_limit(
+        &mut self,
+        path: &Path,
+        display: &str,
+        file: &CachedFile,
+        sym: &Symbol,
+        max_bytes: usize,
+        omit_notice: bool,
+    ) -> bool {
         let source = &file.source;
         let start = symbol_start(&file.parsed, source, sym);
         let span = (path.to_owned(), start, sym.end_byte);
@@ -91,7 +106,7 @@ impl ContextOutput {
             sym.kind.as_str(),
             sym.qualified_name()
         );
-        let capacity = self.remaining();
+        let capacity = self.remaining().min(max_bytes);
         // Account for line prefixes too, not just raw bytes. If the exact
         // body does not fit, return its declaration locator instead.
         let body = source.get(start..sym.end_byte);
@@ -108,7 +123,9 @@ impl ContextOutput {
             true
         });
         if !fits {
-            self.note(format!("… body omitted by budget: {locator}\n"));
+            if omit_notice {
+                self.note(format!("… body omitted by budget: {locator}\n"));
+            }
             return false;
         }
         self.text.push_str(&section);
@@ -285,15 +302,17 @@ pub enum ContextQueryMode {
     Symbol,
     Text,
     Regex,
+    /// Rank lexical task/symptom clues against AST definitions and their bodies.
+    Task,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ContextQuery {
-    /// Symbol name/fragment or text pattern.
+    /// Symbol name/fragment, text pattern, or a task description with concrete keywords.
     pub query: String,
     /// Optional readable directory or file.
     pub dir: Option<String>,
-    /// Symbol kind restriction, for symbol mode only.
+    /// Symbol kind restriction, for symbol or task mode only.
     pub kind: Option<SymbolKind>,
     #[serde(default)]
     pub mode: ContextQueryMode,
@@ -315,16 +334,18 @@ pub struct GetContextParams {
 enum Matcher {
     Symbol(Box<Query>),
     Text(regex::Regex),
+    Task(Box<TaskQuery>),
 }
 
 #[derive(Clone)]
 struct Candidate {
     path: PathBuf,
     digest: [u8; 32],
-    score: u8,
+    score: u32,
     line: usize,
     offset: usize, // symbol index or text byte location
     identity: Option<(String, Option<String>, SymbolKind)>,
+    task: Option<(TaskHit, (usize, usize))>,
 }
 
 fn verify_symbol_candidate<'a>(
@@ -341,14 +362,30 @@ fn verify_symbol_candidate<'a>(
     let matched = names.name(index) == Some(name.as_str())
         && names.parent(index) == parent.as_deref()
         && names.kind_and_line(index) == Some((*kind, candidate.line))
-        && query.score(name, parent.as_deref()) == Some(candidate.score);
+        && query.score(name, parent.as_deref()).map(u32::from) == Some(candidate.score);
     file.parsed.symbols.get(index).filter(|_| matched)
+}
+
+fn verify_task_candidate<'a>(file: &'a CachedFile, candidate: &Candidate) -> Option<&'a Symbol> {
+    if content_digest(file.source.as_bytes()) != candidate.digest {
+        return None;
+    }
+    let (_, span) = candidate.task?;
+    let (name, parent, kind) = candidate.identity.as_ref()?;
+    let sym = file.parsed.symbols.get(candidate.offset)?;
+    (sym.name == *name
+        && &sym.parent == parent
+        && sym.kind == *kind
+        && sym.start_line == candidate.line
+        && (sym.start_byte, sym.end_byte) == span)
+        .then_some(sym)
 }
 
 struct Search {
     matcher: Matcher,
     kind: Option<SymbolKind>,
     best: Vec<Candidate>,
+    best_test: Option<Candidate>,
     matches: usize,
     exact: usize,
     skipped: usize,
@@ -360,6 +397,16 @@ impl Search {
         self.matches += 1;
         self.exact +=
             usize::from(candidate.score == 0 && matches!(self.matcher, Matcher::Symbol(_)));
+        if let Some((hit, _)) = candidate.task
+            && hit.is_test
+            && hit.mask.count_ones() >= 2
+            && self.best_test.as_ref().is_none_or(|best| {
+                (candidate.score, &candidate.path, candidate.line)
+                    < (best.score, &best.path, best.line)
+            })
+        {
+            self.best_test = Some(candidate.clone());
+        }
         let idx = self.best.partition_point(|c| {
             (c.score, &c.path, c.line, c.offset)
                 <= (
@@ -396,6 +443,99 @@ fn context_text(mut handle: std::fs::File) -> Result<String> {
 }
 
 impl ContextOutput {
+    fn task_body(
+        &mut self,
+        path: &Path,
+        display: &str,
+        file: &CachedFile,
+        sym: &Symbol,
+        query: &TaskQuery,
+        hit: TaskHit,
+    ) -> bool {
+        let label = format!(
+            "… task candidate ({}) matched: {}\n",
+            if hit.is_test { "test" } else { "production" },
+            query.label(hit.mask)
+        );
+        // Leave a compact header and body budget for other candidates. Never
+        // silently print a partial definition as a full one.
+        let cap = self.remaining().min(TASK_ITEM_BYTES);
+        if label.len() >= cap || !self.note(label.clone()) {
+            return false;
+        }
+        let cap = cap - label.len();
+        if self.body_with_limit(path, display, file, sym, cap, false) {
+            return true;
+        }
+        let Some(body) = file.source.get(sym.start_byte..sym.end_byte) else {
+            return false;
+        };
+        // Only inspect the exact definition span. In particular, do not
+        // include unrelated code on the same physical line.
+        let focus = hit.line.clamp(sym.start_line, sym.end_line);
+        let signature = if sym.signature.len() <= 240 {
+            sym.signature.as_str()
+        } else {
+            "[signature omitted: oversized]"
+        };
+        for radius in (0usize..=8).rev() {
+            let first = focus.saturating_sub(radius).max(sym.start_line);
+            let last = focus.saturating_add(radius).min(sym.end_line);
+            let mut section = format!(
+                "// {display}:{}-{} [{}] {} [PARTIAL EXCERPT ONLY; lines {first}-{last}; signature: {signature}]\n",
+                sym.start_line,
+                sym.end_line,
+                sym.kind.as_str(),
+                sym.qualified_name()
+            );
+            let mut span = None;
+            let mut cursor = sym.start_byte;
+            let mut fits = section.len() <= cap;
+            for (i, raw_line) in body.split_inclusive('\n').enumerate() {
+                let line_num = sym.start_line + i;
+                let start = cursor;
+                cursor += raw_line.len();
+                if line_num < first {
+                    continue;
+                }
+                if line_num > last {
+                    break;
+                }
+                let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                if section.len().saturating_add(line.len()).saturating_add(24) > cap {
+                    fits = false;
+                    break;
+                }
+                let _ = writeln!(section, "{line_num}\t{line}");
+                let (initial, _) = span.unwrap_or((start, cursor));
+                span = Some((initial, cursor));
+            }
+            if fits && let Some((start, end)) = span {
+                let span = (path.to_owned(), start, end);
+                if self.seen.contains(&span) {
+                    self.note(format!(
+                        "… excerpt already included: {display}:{first}-{last}\n"
+                    ));
+                    return true;
+                }
+                if self.note(section) {
+                    self.seen.insert(span);
+                    return true;
+                }
+                return false;
+            }
+        }
+        self.note(format!(
+            "… exact task excerpt omitted by budget: {display}:{}-{} [{}] {}\n",
+            sym.start_line,
+            sym.end_line,
+            sym.kind.as_str(),
+            sym.qualified_name()
+        ));
+        false
+    }
+
     fn nearby(&mut self, path: &Path, display: &str, source: &str, line: usize) {
         let first = line.saturating_sub(3).max(1);
         let last = line.saturating_add(3);
@@ -476,9 +616,10 @@ impl Workspace {
                 ContextQueryMode::Symbol => {
                     Matcher::Symbol(Box::new(Query::new(query.query.trim())))
                 }
+                ContextQueryMode::Task => Matcher::Task(Box::new(TaskQuery::new(&query.query)?)),
                 ContextQueryMode::Text | ContextQueryMode::Regex => {
                     if query.kind.is_some() {
-                        bail!("kind applies only to symbol queries");
+                        bail!("kind applies only to symbol or task queries");
                     }
                     let pattern = match query.mode {
                         ContextQueryMode::Text => regex::escape(&query.query),
@@ -497,6 +638,7 @@ impl Workspace {
                 matcher,
                 kind: query.kind,
                 best: Vec::new(),
+                best_test: None,
                 matches: 0,
                 exact: 0,
                 skipped: 0,
@@ -506,6 +648,7 @@ impl Workspace {
         let deadline = Instant::now() + Duration::from_secs(5);
         let limit = params.limit.unwrap_or(3).clamp(1, 5);
         let mut remaining_files = self.max_files.min(20_000);
+        let mut task_bytes = MAX_TASK_SCAN_BYTES;
 
         for (scope, indexes) in groups {
             self.ensure_context_root(&state)?;
@@ -587,9 +730,10 @@ impl Workspace {
                                 Candidate {
                                     path: path.clone(),
                                     digest: *digest,
-                                    score,
+                                    score: u32::from(score),
                                     line,
                                     offset,
+                                    task: None,
                                     identity: Some((
                                         names.name(offset).unwrap_or_default().to_owned(),
                                         names.parent(offset).map(str::to_owned),
@@ -598,6 +742,156 @@ impl Workspace {
                                 },
                                 limit,
                             );
+                        }
+                    }
+                }
+                if supported
+                    && indexes
+                        .iter()
+                        .any(|&i| matches!(searches[i].matcher, Matcher::Task(_)))
+                {
+                    if task_bytes == 0 {
+                        for &i in &indexes {
+                            if matches!(searches[i].matcher, Matcher::Task(_)) {
+                                searches[i].partial = true;
+                            }
+                        }
+                    } else {
+                        let raw = open(&path).and_then(context_text);
+                        match raw {
+                            Ok(raw) => {
+                                // Include each task's tokenization and a verified AST reread in the
+                                // total bounded work allowance. Never rank unverified text+AST pairs.
+                                let cost = raw.len().saturating_mul(
+                                    1 + indexes
+                                        .iter()
+                                        .filter(|&&i| {
+                                            matches!(searches[i].matcher, Matcher::Task(_))
+                                        })
+                                        .count(),
+                                );
+                                if cost > task_bytes {
+                                    task_bytes = 0;
+                                    for &i in &indexes {
+                                        if matches!(searches[i].matcher, Matcher::Task(_)) {
+                                            searches[i].partial = true;
+                                        }
+                                    }
+                                } else {
+                                    task_bytes -= cost;
+                                    let digest = content_digest(raw.as_bytes());
+                                    // Parse only files that actually contain task terms.
+                                    let relevant =
+                                        indexes.iter().any(|&i| match &searches[i].matcher {
+                                            Matcher::Task(query) => query.mask(&raw) != 0,
+                                            _ => false,
+                                        });
+                                    if relevant {
+                                        let snapshot = open(&path)
+                                            .and_then(|h| Ok(self.cache.get_verified(&path, h)?));
+                                        for &i in &indexes {
+                                            let search = &mut searches[i];
+                                            let Matcher::Task(query) = &search.matcher else {
+                                                continue;
+                                            };
+                                            let Ok(file) = &snapshot else {
+                                                search.skipped += 1;
+                                                continue;
+                                            };
+                                            if content_digest(file.source.as_bytes()) != digest {
+                                                search.skipped += 1;
+                                                continue;
+                                            }
+                                            search.partial |=
+                                                file.parsed.incomplete || file.parsed.has_errors;
+                                            let mut index =
+                                                TaskIndex::new(query, &path, &file.source);
+                                            let mut hits = Vec::new();
+                                            // Stream a bounded per-file top-k (and best test) instead of
+                                            // retaining every candidate or source body.
+                                            let mut best_test: Option<(TaskHit, usize)> = None;
+                                            let mut total = 0;
+                                            for (offset, sym) in
+                                                file.parsed.symbols.iter().enumerate()
+                                            {
+                                                if Instant::now()
+                                                    >= deadline - Duration::from_secs(1)
+                                                {
+                                                    search.partial = true;
+                                                    break;
+                                                }
+                                                if search.kind.is_some_and(|kind| sym.kind != kind)
+                                                {
+                                                    continue;
+                                                }
+                                                let Some(hit) = index.rank(sym) else { continue };
+                                                total += 1;
+                                                if hit.is_test
+                                                    && hit.mask.count_ones() >= 2
+                                                    && best_test.as_ref().is_none_or(
+                                                        |(prev, prev_offset)| {
+                                                            (hit.score, offset)
+                                                                < (prev.score, *prev_offset)
+                                                        },
+                                                    )
+                                                {
+                                                    best_test = Some((hit, offset));
+                                                }
+                                                let rank = (hit.score, sym.start_line, offset);
+                                                let at = hits.partition_point(
+                                                    |(h, n): &(TaskHit, usize)| {
+                                                        (
+                                                            h.score,
+                                                            file.parsed.symbols[*n].start_line,
+                                                            *n,
+                                                        ) <= rank
+                                                    },
+                                                );
+                                                if at < limit {
+                                                    hits.insert(at, (hit, offset));
+                                                    hits.truncate(limit);
+                                                }
+                                            }
+                                            search.partial |= index.partial;
+                                            if let Some(hit) = best_test
+                                                && !hits.iter().any(|(_, offset)| *offset == hit.1)
+                                            {
+                                                hits.push(hit);
+                                            }
+                                            search.matches += total.saturating_sub(hits.len());
+                                            for (hit, offset) in hits {
+                                                let sym = &file.parsed.symbols[offset];
+                                                search.record(
+                                                    Candidate {
+                                                        path: path.clone(),
+                                                        digest,
+                                                        score: hit.score,
+                                                        line: sym.start_line,
+                                                        offset,
+                                                        identity: Some((
+                                                            sym.name.clone(),
+                                                            sym.parent.clone(),
+                                                            sym.kind,
+                                                        )),
+                                                        task: Some((
+                                                            hit,
+                                                            (sym.start_byte, sym.end_byte),
+                                                        )),
+                                                    },
+                                                    limit,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                for &i in &indexes {
+                                    if matches!(searches[i].matcher, Matcher::Task(_)) {
+                                        searches[i].skipped += 1;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -635,10 +929,11 @@ impl Workspace {
                                 Candidate {
                                     path: path.clone(),
                                     digest,
-                                    score: u8::from(!supported),
+                                    score: u32::from(!supported),
                                     line,
                                     offset,
                                     identity: None,
+                                    task: None,
                                 },
                                 limit,
                             );
@@ -657,13 +952,31 @@ impl Workspace {
                 search.best.retain(|c| c.score == 0);
                 search.matches = search.exact;
             }
+            if matches!(search.matcher, Matcher::Task(_))
+                && limit >= 3
+                && search.best.len() >= 3
+                && !search
+                    .best
+                    .iter()
+                    .any(|c| c.task.is_some_and(|(h, _)| h.is_test))
+                && let Some(test) = search.best_test.take()
+                && search
+                    .best
+                    .last()
+                    .is_some_and(|last| (u32::MAX - test.score) * 3 >= (u32::MAX - last.score) * 2)
+            {
+                search.best.pop();
+                search.best.push(test);
+            }
             self.ensure_context_root(&state)?;
             if !out.note(format!(
                 "// query {:?}: {}{} candidate(s){}\n",
                 query.query,
                 if search.partial { "at least " } else { "" },
                 search.matches,
-                if search.matches > 1 {
+                if matches!(search.matcher, Matcher::Task(_)) {
+                    " (lexically ranked; not semantic or root-cause resolution)"
+                } else if search.matches > 1 {
                     " (ambiguous; not resolved)"
                 } else {
                     ""
@@ -700,6 +1013,7 @@ impl Workspace {
                         Matcher::Symbol(ref query) => {
                             verify_symbol_candidate(file, &candidate, query)
                         }
+                        Matcher::Task(_) => verify_task_candidate(file, &candidate),
                         Matcher::Text(_) => file
                             .parsed
                             .symbols
@@ -717,11 +1031,20 @@ impl Workspace {
                         {
                             continue;
                         }
-                        let included = out.body(&candidate.path, &display, file, sym);
+                        let included = if let Matcher::Task(ref query) = search.matcher {
+                            let Some((hit, _)) = candidate.task else {
+                                continue;
+                            };
+                            out.task_body(&candidate.path, &display, file, sym, query, hit)
+                        } else {
+                            out.body(&candidate.path, &display, file, sym)
+                        };
                         if params.include_references && included {
                             out.references(file, sym, &display);
                         }
-                        if included || matches!(search.matcher, Matcher::Symbol(_)) {
+                        if included
+                            || matches!(search.matcher, Matcher::Symbol(_) | Matcher::Task(_))
+                        {
                             continue;
                         }
                     }
@@ -944,6 +1267,7 @@ mod tests {
             line: 1,
             offset: 0,
             identity: Some(("first".to_owned(), None, SymbolKind::Function)),
+            task: None,
         };
         assert!(verify_symbol_candidate(&file, &candidate, &query).is_some());
         candidate.offset = 1;

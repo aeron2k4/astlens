@@ -15,7 +15,9 @@ pub(super) struct TaskQuery {
 }
 
 fn stem(word: &str) -> &str {
-    if !word.is_ascii() { return word; }
+    if !word.is_ascii() {
+        return word;
+    }
     for suffix in ["ing", "ed", "s"] {
         if let Some(base) = word.strip_suffix(suffix)
             && base.len() >= 4
@@ -27,14 +29,71 @@ fn stem(word: &str) -> &str {
 }
 
 fn stopword(word: &str) -> bool {
-    matches!(word, "the" | "and" | "for" | "how" | "from" | "with" | "when"
-        | "what" | "where" | "which" | "while" | "this" | "that" | "these" | "those"
-        | "are" | "was" | "were" | "has" | "have" | "had" | "can" | "could" | "should"
-        | "would" | "will" | "into" | "not" | "but" | "then" | "than" | "after" | "before"
-        | "there" | "their" | "its" | "our" | "your" | "please" | "need" | "want" | "make"
-        | "find" | "fix" | "issue" | "bug" | "code" | "task" | "currently" | "also"
-        | "function" | "method" | "file" | "using" | "use" | "used" | "ensure"
-        | "expected" | "actual" | "instead" | "return" | "returns")
+    matches!(
+        word,
+        "the"
+            | "and"
+            | "for"
+            | "how"
+            | "from"
+            | "with"
+            | "when"
+            | "what"
+            | "where"
+            | "which"
+            | "while"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "are"
+            | "was"
+            | "were"
+            | "has"
+            | "have"
+            | "had"
+            | "can"
+            | "could"
+            | "should"
+            | "would"
+            | "will"
+            | "into"
+            | "not"
+            | "but"
+            | "then"
+            | "than"
+            | "after"
+            | "before"
+            | "there"
+            | "their"
+            | "its"
+            | "our"
+            | "your"
+            | "please"
+            | "need"
+            | "want"
+            | "make"
+            | "find"
+            | "fix"
+            | "issue"
+            | "bug"
+            | "code"
+            | "task"
+            | "currently"
+            | "also"
+            | "function"
+            | "method"
+            | "file"
+            | "using"
+            | "use"
+            | "used"
+            | "ensure"
+            | "expected"
+            | "actual"
+            | "instead"
+            | "return"
+            | "returns"
+    )
 }
 
 /// Split punctuation, snake_case and camelCase. Lowercase Unicode safely.
@@ -44,7 +103,9 @@ fn words(text: &str, mut visit: impl FnMut(&str)) {
     let mut too_long = false;
     let mut previous_lower = false;
     let flush = |word: &mut String, too_long: &mut bool, visit: &mut dyn FnMut(&str)| {
-        if !*too_long && !word.is_empty() { visit(word); }
+        if !*too_long && !word.is_empty() {
+            visit(word);
+        }
         word.clear();
         *too_long = false;
     };
@@ -107,8 +168,13 @@ impl TaskQuery {
     }
 
     pub(super) fn label(&self, mask: u16) -> String {
-        self.terms.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0)
-            .map(|(_, word)| word.as_str()).collect::<Vec<_>>().join(", ")
+        self.terms
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, word)| word.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -123,15 +189,23 @@ pub(super) struct TaskHit {
 fn test_path(path: &Path) -> bool {
     path.components().any(|part| {
         let part = part.as_os_str().to_string_lossy().to_lowercase();
-        matches!(part.as_str(), "test" | "tests" | "spec" | "specs" | "__tests__")
-            || part.starts_with("test_") || part.contains("_test.") || part.contains(".test.")
+        matches!(
+            part.as_str(),
+            "test" | "tests" | "spec" | "specs" | "__tests__"
+        ) || part.starts_with("test_")
+            || part.contains("_test.")
+            || part.contains(".test.")
             || part.contains(".spec.")
     })
 }
 
 fn test_symbol(sym: &Symbol) -> bool {
-    sym.name.starts_with("test_") || sym.name.ends_with("_test")
-        || sym.parent.as_ref().is_some_and(|p| p.split("::").any(|s| matches!(s, "test" | "tests" | "spec" | "specs")))
+    sym.name.starts_with("test_")
+        || sym.name.ends_with("_test")
+        || sym.parent.as_ref().is_some_and(|p| {
+            p.split("::")
+                .any(|s| matches!(s, "test" | "tests" | "spec" | "specs"))
+        })
 }
 
 /// Per-file line masks allow nested symbol scoring without re-tokenizing
@@ -200,14 +274,30 @@ impl<'a> TaskIndex<'a> {
             + local_best * 3;
         if sym.kind.is_callable() {
             relevance += 12;
-        } else if matches!(sym.kind, SymbolKind::Impl | SymbolKind::Module | SymbolKind::Class | SymbolKind::Trait | SymbolKind::Interface) {
+        } else if matches!(
+            sym.kind,
+            SymbolKind::Impl
+                | SymbolKind::Module
+                | SymbolKind::Class
+                | SymbolKind::Trait
+                | SymbolKind::Interface
+        ) {
             // Containers inherit their children's terms. Don't let them drown
             // the narrower executable definitions unless directly named.
-            relevance = if name == 0 { relevance / 4 } else { relevance / 2 };
+            relevance = if name == 0 {
+                relevance / 4
+            } else {
+                relevance / 2
+            };
         }
         if is_test {
             relevance = relevance * 3 / 4;
         }
-        Some(TaskHit { score: u32::MAX - relevance, line: best_line, mask, is_test })
+        Some(TaskHit {
+            score: u32::MAX - relevance,
+            line: best_line,
+            mask,
+            is_test,
+        })
     }
 }
