@@ -4,10 +4,13 @@
 //! cargo run --release --locked --example mcp_bench -- target/release/astlens
 //! Optional: set BENCH_FILES, BENCH_ROUNDS, BENCH_ROOT, BENCH_QUERY.
 //! BENCH_ROOT is read-only; mutation probes run only on generated temp fixtures.
+//! BENCH_MAP_DETAIL=1 emits per-request timing, status and map-body digest.
 //! BENCH_HYBRID_MAP=1 benchmarks AST/hybrid map only on a user-trusted
 //! BENCH_ROOT. Requires ASTLENS_LSP_TRUSTED_ROOT and ASTLENS_LSP_RUST_ANALYZER.
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -240,6 +243,29 @@ fn map_sample(client: &mut Client, args: Value) -> Result<MapSample> {
     })
 }
 
+fn describe_map_sample(mode: &str, round: usize, text: &str, ms: f64) {
+    // Do not emit repository source or symbol names. AST mode has no
+    // enrichment header; hybrid's status is separate from the map body.
+    let (status, body) = if mode == "hybrid" {
+        match text.split_once('\n') {
+            Some((header, body))
+                if header.starts_with("mode: hybrid")
+                    || header.starts_with("mode: AST fallback") =>
+            {
+                (header, body)
+            }
+            _ => ("unexpected hybrid status", text),
+        }
+    } else {
+        ("AST", text)
+    };
+    let mut digest = String::with_capacity(64);
+    for byte in Sha256::digest(body.as_bytes()) {
+        write!(digest, "{byte:02x}").expect("format digest");
+    }
+    println!("sample mode={mode} round={round} ms={ms:.2} body_sha256={digest} status={status}");
+}
+
 fn hybrid_map_bench(
     binary: &Path,
     root: &Path,
@@ -263,6 +289,7 @@ fn hybrid_map_bench(
     );
     let focus: Vec<String> = std::env::var("BENCH_MAP_FOCUS").ok().into_iter().collect();
     let tokens = env_usize("BENCH_MAP_TOKENS", 2000, 100_000)?;
+    let detail = std::env::var_os("BENCH_MAP_DETAIL").is_some_and(|v| v == "1");
     let (mut client, startup) = Client::spawn(binary, root, cache, max_files)?;
     println!(
         "map-only MCP startup_ms={startup:.2} rounds={rounds} max_tokens={tokens} (shared AST cache; LSP reuse only for matching trusted corpus)"
@@ -270,6 +297,9 @@ fn hybrid_map_bench(
     for mode in ["ast", "hybrid"] {
         let args = json!({"mode":mode,"focus":focus,"max_tokens":tokens});
         let (first, cold, first_peak) = map_sample(&mut client, args.clone())?;
+        if detail {
+            describe_map_sample(mode, 0, &first, cold);
+        }
         let mut samples = Vec::new();
         let mut warm_samples = Vec::new();
         let mut peak = first_peak;
@@ -281,8 +311,11 @@ fn hybrid_map_bench(
                 .is_some_and(|line| line.contains("(warm LSP)")),
         );
         let mut example = first.lines().next().unwrap_or("").to_owned();
-        for _ in 0..rounds {
+        for round in 1..=rounds {
             let (text, elapsed, sampled) = map_sample(&mut client, args.clone())?;
+            if detail {
+                describe_map_sample(mode, round, &text, elapsed);
+            }
             verified += usize::from(text.starts_with("mode: hybrid"));
             if text.starts_with("mode: hybrid") {
                 let header = text.lines().next().unwrap_or("");
