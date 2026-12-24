@@ -186,6 +186,11 @@ descendant RSS through the sampler, so total LSP memory and exact peak RSS
 are **unmeasured**, not zero. The one-session and two-worker policy plus
 idle TTL are resource controls, not a hard portable RSS cap.
 
+Historical measurement command (earlier prototype used two environment
+variables). The managed runtime also requires `ASTLENS_LSP_CARGO`,
+`ASTLENS_LSP_RUSTC` and dedicated config-free `ASTLENS_LSP_CARGO_HOME` (README).
+These earlier numbers do not measure the new authority and freshness fence.
+
 Reproduce on an explicitly trusted Rust fixture with an installed analyzer:
 
 ```sh
