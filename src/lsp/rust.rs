@@ -29,6 +29,10 @@ use std::time::{Duration, Instant};
 mod pool;
 pub use pool::{RustLease, clear_idle_session};
 
+#[path = "definition.rs"]
+mod definition;
+pub use definition::{DefinitionParams, find_definition};
+
 const MAX_SESSION_TIME: Duration = Duration::from_secs(5);
 // Don't spend the entire request deadline waiting for an index and then
 // issue a definition with effectively no time left to receive its answer.

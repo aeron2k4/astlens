@@ -588,6 +588,10 @@ impl RustLease {
 
     pub(crate) fn generation(&self) -> u64 { self.reservation.stamp().generation }
 
+    pub(crate) fn covers_target(&self, target: &Path) -> bool {
+        self.authority.covers_source(&self.scope, target)
+    }
+
     pub(crate) fn definition_exact(
         &mut self, path: &Path, source: &str, byte_offset: usize, deadline: Instant,
     ) -> Result<(DefinitionOutcome, Option<i32>), AdapterError> {
@@ -635,7 +639,7 @@ impl RustLease {
         self.reservation
             .with_reply(Instant::now(), || {
                 let result = match result {
-                    DefinitionOutcome::Located(loc) if !loc.path.starts_with(&self.scope) || !self.authority.covers_source(&self.scope, &loc.path) => DefinitionOutcome::OutOfScope,
+                    DefinitionOutcome::Located(loc) if !loc.path.starts_with(&self.scope) => DefinitionOutcome::OutOfScope,
                     other => other,
                 };
                 (result, Some(version))

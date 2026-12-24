@@ -1176,6 +1176,12 @@ impl Workspace {
         Ok((root, base))
     }
 
+    pub fn find_definition(&self, params: &crate::lsp::rust::DefinitionParams) -> Result<String> {
+        let state = self.root_state();
+        self.require_scoped_root(&state)?;
+        Ok(crate::lsp::rust::find_definition(&state.path, params, || self.root() == state.path))
+    }
+
     pub fn find_references(
         &self,
         name: &str,
@@ -2449,6 +2455,17 @@ impl AstLens {
     }
 
     #[tool(
+        description = "Experimental Rust definition lookup at an exact identifier position (line and column 1-based, UTF-8 byte columns by default). Requires explicitly trusted configured rust-analyzer and Cargo; returns structured JSON status and snapshot-bound source/target ranges. No name-only guessing or runtime dispatch claim.",
+        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn find_definition(
+        &self,
+        Parameters(p): Parameters<crate::lsp::rust::DefinitionParams>,
+    ) -> Result<String, String> {
+        self.run(move |ws| ws.find_definition(&p)).await
+    }
+
+    #[tool(
         description = "Find where a symbol is used across the workspace: identifier tokens in the syntax tree, so mentions in comments and strings are skipped. Returns path:line:col, the line and the enclosing symbol.",
         annotations(
             read_only_hint = true,
@@ -2622,7 +2639,7 @@ impl ServerHandler for AstLens {
                  which shows the symbols the rest of the code uses most. Prefer get_file_outline \
                  and search_symbols to locate code, read_symbol to read one or several definitions, read_lines for a range of \
                  lines such as a compiler error's, and read_file_pruned to read a whole file \
-                 within a token budget. Use find_references to see where a symbol is used and \
+                 within a token budget. Use find_definition for experimental exact-position Rust definitions with configured trust, find_references to see where a symbol is used and \
                  search_text instead of grep. To rewrite a whole function or class, use \
                  replace_symbol (pass expected_source from a prior read to reject stale replacements), and insert_symbol to add one, instead of reading and editing \
                  the file. For other changes (an import, a few lines, several spots in a file) \
