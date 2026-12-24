@@ -438,6 +438,8 @@ pub fn codebase_map_mode(
         enriched
     });
     let plan = enriched.as_ref().unwrap_or(&plan);
+    #[cfg(test)]
+    rank_bench_tests::capture(plan, &slashed, &names);
     let semantic_header = semantic.as_ref().map(|result| {
         let mut header = result.status.clone();
         header.push_str(&evidence::summarize(
@@ -3579,3 +3581,7 @@ mod tests {
 #[cfg(test)]
 #[path = "map_quality_tests.rs"]
 mod quality_tests;
+
+#[cfg(test)]
+#[path = "map_rank_bench_tests.rs"]
+mod rank_bench_tests;
