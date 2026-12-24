@@ -412,17 +412,17 @@ fn schedule_warmup(
             .name("astlens-lsp-warm".into())
             .spawn(move || {
                 let result = warm_background(&root, &scope, &source, epoch);
-                if let Err(error) = result {
-                    if let Ok(mut state) = warm_state().lock() {
-                        // A root change supersedes this failure. Other failures
-                        // are sticky briefly, preventing repeated cold metadata or
-                        // startup when every map arrives while the peer is invalid.
-                        let delay = match error {
-                            AdapterError::Busy | AdapterError::Stale => Duration::from_secs(1),
-                            _ => Duration::from_secs(60),
-                        };
-                        state.failure = Some((epoch, Instant::now() + delay, error));
-                    }
+                if let Err(error) = result
+                    && let Ok(mut state) = warm_state().lock()
+                {
+                    // A root change supersedes this failure. Other failures
+                    // are sticky briefly, preventing repeated cold metadata or
+                    // startup when every map arrives while the peer is invalid.
+                    let delay = match error {
+                        AdapterError::Busy | AdapterError::Stale => Duration::from_secs(1),
+                        _ => Duration::from_secs(60),
+                    };
+                    state.failure = Some((epoch, Instant::now() + delay, error));
                 }
             })
             .map_err(|_| AdapterError::Transport)?,
@@ -539,8 +539,13 @@ pub struct RustLease {
     trip: Trip,
 }
 impl RustLease {
-    pub fn checkout(scope: &Path, source: &Path, deadline: Instant) -> Result<Self, AdapterError> {
-        Self::checkout_internal(scope, source, deadline, None, None)
+    pub(crate) fn checkout_at_epoch(
+        scope: &Path,
+        source: &Path,
+        deadline: Instant,
+        epoch: u64,
+    ) -> Result<Self, AdapterError> {
+        Self::checkout_internal(scope, source, deadline, Some(epoch), None)
     }
 
     fn checkout_internal(
@@ -577,6 +582,11 @@ impl RustLease {
         let epoch = semantic_epoch();
         if SHUTTING_DOWN.load(Ordering::Acquire) || expected_epoch.is_some_and(|e| e != epoch) {
             return Err(AdapterError::Stale);
+        }
+        if expected_generation.is_some() && service.reap(Instant::now()) == SessionState::Ready {
+            // A direct request completed readiness while the warm worker
+            // was parked. Do not touch/rebind that now-ready process.
+            return Err(AdapterError::Busy);
         }
         let trusted = TrustedConfig::from_env(scope).inspect_err(|_| {
             service.select(None);

@@ -325,6 +325,8 @@ pub fn find_definition(
 }
 
 fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) -> Reply {
+    let epoch = semantic_epoch();
+    let current_root = || current_root() && semantic_epoch() == epoch;
     let deadline = Instant::now() + MAX_SESSION_TIME;
     let query_deadline = deadline - VALIDATION_RESERVE;
     let mut result = Reply::new();
@@ -385,7 +387,7 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
         return result.failure("stale");
     }
 
-    let mut lease = match RustLease::checkout(&scope, &path, query_deadline) {
+    let mut lease = match RustLease::checkout_at_epoch(&scope, &path, query_deadline, epoch) {
         Ok(lease) => lease,
         Err(error) => return result.failure(error.code()),
     };
