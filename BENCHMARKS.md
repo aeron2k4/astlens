@@ -195,7 +195,12 @@ Reproduce on an explicitly trusted Rust fixture with an installed analyzer:
 
 ```sh
 CARGO_BUILD_JOBS=2 cargo build --release --locked --bin astlens --example mcp_bench
-export ASTLENS_LSP_TRUSTED_ROOT="$(realpath tests/fixtures/semantic_map)"
+fixture=$(mktemp -d)
+cp -R tests/fixtures/semantic_map/. "$fixture/"
+mv "$fixture/Cargo.toml.in" "$fixture/Cargo.toml"
+mv "$fixture/Cargo.lock.in" "$fixture/Cargo.lock"
+export ASTLENS_LSP_TRUSTED_ROOT="$(realpath "$fixture")"
+export ASTLENS_LSP_PROFILE=managed-full
 export ASTLENS_LSP_RUST_ANALYZER="$(rustup which rust-analyzer)"
 BENCH_ROOT="$ASTLENS_LSP_TRUSTED_ROOT" BENCH_MAP_FOCUS=src/app.rs \
   BENCH_MAP_TOKENS=160 BENCH_HYBRID_MAP=1 BENCH_ROUNDS=5 \
