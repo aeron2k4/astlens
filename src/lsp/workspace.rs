@@ -1,8 +1,8 @@
 //! Trusted workspace discovery and validation for a future Rust LSP adapter.
 //!
 //! The user-approved execution root is independent of the AST read scope.
-//! Cargo metadata is cooperative, not a sandbox. This module only prepares
-//! and validates a metadata exchange; it does not launch Cargo or an LSP.
+//! Cargo metadata is cooperative, not a sandbox. Actual execution requires
+//! explicit toolchain authority; the resolver never launches an LSP.
 
 use crate::index::{stamp::FileStamp, worktree::WorktreeRoot};
 use serde::Deserialize;
@@ -11,6 +11,105 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+const MAX_INVENTORY_ENTRIES: usize = 32_768;
+#[cfg(unix)]
+const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(unix)]
+const MAX_META_DEPTH: usize = 64;
+
+/// The caller explicitly approves these paths and trusts the binaries and
+/// their dynamically loaded toolchain. No rustup proxy, PATH probing or host
+/// environment is inferred. The dedicated Cargo home must have no config.
+#[derive(Debug, Clone)]
+pub struct MetadataToolchain {
+    rustc: PathBuf,
+    cargo_home: PathBuf,
+}
+
+impl MetadataToolchain {
+    pub fn new(rustc: PathBuf, cargo_home: PathBuf) -> Result<Self, ResolveError> {
+        Ok(Self {
+            rustc: canonical_existing(&rustc, false)?,
+            cargo_home: canonical_existing(&cargo_home, true)?,
+        })
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct ExecutionSnapshot {
+    manifests: BTreeSet<PathBuf>,
+    fingerprint: [u8; 32],
+    cargo_identity: [u8; 32],
+    rustc_identity: [u8; 32],
+}
+
+#[cfg(unix)]
+fn abort_if_cancelled(cancelled: &AtomicBool) -> Result<(), ResolveError> {
+    if cancelled.load(Ordering::Acquire) {
+        Err(ResolveError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn reject_existing(path: &Path) -> Result<(), ResolveError> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(ResolveError::Unsupported),
+    }
+}
+
+#[cfg(unix)]
+fn executable_identity(path: &Path, cancelled: &AtomicBool) -> Result<[u8; 32], ResolveError> {
+    let canonical = canonical_existing(path, false)?;
+    let root = WorktreeRoot::new(canonical.parent().ok_or(ResolveError::InvalidPath)?)
+        .ok_or(ResolveError::InvalidPath)?;
+    let name = Path::new(canonical.file_name().ok_or(ResolveError::InvalidPath)?);
+    let mut file = root.open(name).ok_or(ResolveError::InvalidPath)?;
+    let stamp = FileStamp::from_metadata(&file.metadata().map_err(|_| ResolveError::Execution)?)
+        .map_err(|_| ResolveError::Execution)?;
+    if stamp.len > MAX_EXECUTABLE_BYTES {
+        return Err(ResolveError::Limit);
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; 32 * 1024];
+    let mut total = 0_u64;
+    loop {
+        abort_if_cancelled(cancelled)?;
+        let n = file
+            .read(&mut buffer)
+            .map_err(|_| ResolveError::Execution)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > stamp.len {
+            return Err(ResolveError::Changed);
+        }
+        hash.update(&buffer[..n]);
+    }
+    let current = root.open(name).ok_or(ResolveError::Changed)?;
+    let before_after_equal =
+        FileStamp::from_metadata(&file.metadata().map_err(|_| ResolveError::Changed)?)
+            .map_err(|_| ResolveError::Changed)?
+            == stamp
+            && FileStamp::from_metadata(&current.metadata().map_err(|_| ResolveError::Changed)?)
+                .map_err(|_| ResolveError::Changed)?
+                == stamp;
+    if !before_after_equal || total != stamp.len {
+        return Err(ResolveError::Changed);
+    }
+    Ok(hash.finalize().into())
+}
 
 const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -32,6 +131,18 @@ pub enum ResolveError {
     Limit,
     #[error("invalid or incomplete Cargo metadata")]
     Metadata,
+    #[error("metadata execution policy is unsupported")]
+    Unsupported,
+    #[error("metadata execution failed")]
+    Execution,
+    #[error("metadata execution cancelled")]
+    Cancelled,
+    #[error("metadata execution deadline expired")]
+    Timeout,
+    #[error("workspace or toolchain changed during metadata")]
+    Changed,
+    #[error("a metadata process is already active")]
+    Busy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,6 +393,160 @@ impl WorkspaceResolver {
         })
     }
 
+    /// Resolve with one explicitly approved toolchain. Before launching, a
+    /// bounded, conservative manifest inventory is captured; changed bytes
+    /// (even with restored timestamps) or newly discovered members invalidate
+    /// the reply. Filesystem races and dynamic loading are not a sandbox.
+    pub fn resolve(
+        &self,
+        source: &Path,
+        toolchain: &MetadataToolchain,
+        cancelled: &AtomicBool,
+    ) -> Result<ResolvedWorkspace, ResolveError> {
+        // Until a Windows Job Object or equivalent is implemented, refuse to
+        // launch rather than leave an uncontrolled Cargo subprocess tree.
+        #[cfg(not(unix))]
+        {
+            let _ = (source, &toolchain.rustc, &toolchain.cargo_home, cancelled);
+            Err(ResolveError::Unsupported)
+        }
+        #[cfg(unix)]
+        {
+            self.resolve_with(source, toolchain, cancelled, run_metadata)
+        }
+    }
+
+    #[cfg(unix)]
+    fn execution_snapshot(
+        &self,
+        toolchain: &MetadataToolchain,
+        cancelled: &AtomicBool,
+    ) -> Result<ExecutionSnapshot, ResolveError> {
+        abort_if_cancelled(cancelled)?;
+        canonical_existing(&self.trust_root, true)?;
+        canonical_existing(&self.result_root, true)?;
+        // Cargo and rustc must be from the explicitly selected toolchain bin
+        // directory. No arbitrary PATH list and no inherited wrapper variables.
+        if self.cargo.parent() != toolchain.rustc.parent() {
+            return Err(ResolveError::Unsupported);
+        }
+        canonical_existing(&toolchain.cargo_home, true)?;
+        if in_scope(&toolchain.cargo_home, &self.trust_root).is_ok()
+            || in_scope(&self.trust_root, &toolchain.cargo_home).is_ok()
+        {
+            return Err(ResolveError::Unsupported);
+        }
+        reject_existing(&toolchain.cargo_home.join("config"))?;
+        reject_existing(&toolchain.cargo_home.join("config.toml"))?;
+        reject_existing(&toolchain.cargo_home.join("credentials"))?;
+        reject_existing(&toolchain.cargo_home.join("credentials.toml"))?;
+        // The metadata result alone cannot reveal all manifests present before
+        // the query (workspace globs). Walk bounded trusted directories without
+        // following links. Directory enumeration is not atomic against renames.
+        // Exclude only root build/git internals, never accept metadata manifests
+        // which appeared in those excluded locations.
+        let mut pending = vec![(self.trust_root.clone(), 0)];
+        let mut manifests = BTreeSet::new();
+        let mut entries = 0;
+        while let Some((dir, depth)) = pending.pop() {
+            abort_if_cancelled(cancelled)?;
+            if depth > MAX_META_DEPTH {
+                return Err(ResolveError::Limit);
+            }
+            canonical_existing(&dir, true)?;
+            // Reject Cargo config rather than interpret arbitrary paths,
+            // source replacements or executable wrappers. Rust-analyzer
+            // alternate project and toolchain selection are likewise refused.
+            for name in [
+                ".cargo/config",
+                ".cargo/config.toml",
+                "rust-project.json",
+                "rust-toolchain",
+                "rust-toolchain.toml",
+                "rust-analyzer.toml",
+                ".rust-analyzer.toml",
+            ] {
+                reject_existing(&dir.join(name))?;
+            }
+            for entry in fs::read_dir(&dir).map_err(|_| ResolveError::InvalidPath)? {
+                abort_if_cancelled(cancelled)?;
+                entries += 1;
+                if entries > MAX_INVENTORY_ENTRIES {
+                    return Err(ResolveError::Limit);
+                }
+                let entry = entry.map_err(|_| ResolveError::InvalidPath)?;
+                let path = entry.path();
+                let info = path
+                    .symlink_metadata()
+                    .map_err(|_| ResolveError::InvalidPath)?;
+                if alias(&info) {
+                    return Err(ResolveError::InvalidPath);
+                }
+                if info.is_dir() {
+                    if dir == self.trust_root
+                        && matches!(entry.file_name().to_str(), Some(".git" | "target"))
+                    {
+                        continue;
+                    }
+                    pending.push((path, depth + 1));
+                } else if entry.file_name() == "Cargo.toml" {
+                    if !info.is_file() {
+                        return Err(ResolveError::InvalidPath);
+                    }
+                    manifests.insert(path);
+                    if manifests.len() > MAX_CONFIG_FILES {
+                        return Err(ResolveError::Limit);
+                    }
+                }
+            }
+        }
+        Ok(ExecutionSnapshot {
+            fingerprint: self.configuration_fingerprint(&manifests)?,
+            manifests,
+            cargo_identity: executable_identity(&self.cargo, cancelled)?,
+            rustc_identity: executable_identity(&toolchain.rustc, cancelled)?,
+        })
+    }
+
+    #[cfg(unix)]
+    fn resolve_with(
+        &self,
+        source: &Path,
+        toolchain: &MetadataToolchain,
+        cancelled: &AtomicBool,
+        runner: impl FnOnce(
+            &MetadataPlan,
+            &MetadataToolchain,
+            &AtomicBool,
+        ) -> Result<Vec<u8>, ResolveError>,
+    ) -> Result<ResolvedWorkspace, ResolveError> {
+        abort_if_cancelled(cancelled)?;
+        let manifest = self.discover_manifest(source)?;
+        let plan = self.metadata_plan(&manifest)?;
+        let before = self.execution_snapshot(toolchain, cancelled)?;
+        if !before.manifests.contains(&manifest) {
+            return Err(ResolveError::Changed);
+        }
+        let bytes = runner(&plan, toolchain, cancelled)?;
+        abort_if_cancelled(cancelled)?;
+        let result = self.validate_metadata(&manifest, &bytes)?;
+        if result
+            .manifests
+            .iter()
+            .chain(&result.dependency_manifests)
+            .any(|path| !before.manifests.contains(path))
+        {
+            return Err(ResolveError::Changed);
+        }
+        if self.discover_manifest(source)? != manifest
+            || self.metadata_plan(&manifest)? != plan
+            || self.execution_snapshot(toolchain, cancelled)? != before
+        {
+            return Err(ResolveError::Changed);
+        }
+        Ok(result)
+    }
+
     /// Validate a bounded successful response (e.g. from a fake runner). All
     /// metadata paths must stay inside the execution scope. Result
     /// URIs are validated separately with accept_result_path. An inaccessible local
@@ -474,6 +739,160 @@ impl WorkspaceResolver {
     }
 }
 
+#[cfg(unix)]
+static METADATA_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+struct MetadataPermit;
+
+#[cfg(unix)]
+impl MetadataPermit {
+    fn acquire() -> Result<Self, ResolveError> {
+        METADATA_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self)
+            .map_err(|_| ResolveError::Busy)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MetadataPermit {
+    fn drop(&mut self) {
+        METADATA_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(unix)]
+struct MetadataChild {
+    child: Option<std::process::Child>,
+    permit: Option<MetadataPermit>,
+}
+
+#[cfg(unix)]
+impl Drop for MetadataChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        // Signal the group while we still own an unreaped group leader. This
+        // covers cooperative descendants; setsid/daemonisation is not sandboxed.
+        if let Some(pid) = i32::try_from(child.id())
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .filter(|pid| *pid != rustix::process::Pid::INIT)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+        let _ = child.kill();
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let permit = self.permit.take();
+            // Keep the global permit while a killed child awaits OS reaping.
+            // OS-level uninterruptible I/O cannot be given a hard timeout.
+            let _ = std::thread::Builder::new()
+                .name("astlens-metadata-reap".into())
+                .spawn(move || {
+                    let _permit = permit;
+                    let _ = child.wait();
+                });
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_metadata(
+    plan: &MetadataPlan,
+    toolchain: &MetadataToolchain,
+    cancelled: &AtomicBool,
+) -> Result<Vec<u8>, ResolveError> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    abort_if_cancelled(cancelled)?;
+    let permit = MetadataPermit::acquire()?;
+    let deadline = Instant::now() + Duration::from_millis(plan.deadline_ms);
+    let toolchain_bin = plan.program.parent().ok_or(ResolveError::InvalidPath)?;
+    let path = std::env::join_paths([toolchain_bin]).map_err(|_| ResolveError::InvalidPath)?;
+    // Exact argv, explicit environment, no shell interpolation. stderr is
+    // suppressed to avoid leaking host/project details and pipe backpressure.
+    let child = Command::new(&plan.program)
+        .args(&plan.args)
+        .current_dir(&plan.cwd)
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", &toolchain.cargo_home)
+        .env("CARGO_HOME", &toolchain.cargo_home)
+        .env("RUSTC", &toolchain.rustc)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_BUILD_JOBS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|_| ResolveError::Execution)?;
+    let mut owned = MetadataChild {
+        child: Some(child),
+        permit: Some(permit),
+    };
+    let mut stdout = owned
+        .child
+        .as_mut()
+        .and_then(|c| c.stdout.take())
+        .ok_or(ResolveError::Execution)?;
+    let flags = fcntl_getfl(&stdout).map_err(|_| ResolveError::Execution)?;
+    fcntl_setfl(&stdout, flags | OFlags::NONBLOCK).map_err(|_| ResolveError::Execution)?;
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    let mut eof = false;
+    loop {
+        abort_if_cancelled(cancelled)?;
+        if Instant::now() >= deadline {
+            return Err(ResolveError::Timeout);
+        }
+        if !eof {
+            match stdout.read(&mut buffer) {
+                Ok(0) => eof = true,
+                Ok(n) => {
+                    if n > plan.max_stdout_bytes.saturating_sub(output.len()) {
+                        return Err(ResolveError::Limit);
+                    }
+                    output.extend_from_slice(&buffer[..n]);
+                    continue;
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(ResolveError::Execution),
+            }
+        }
+        // Reap only after EOF so timeout/non-cooperative descendants holding
+        // the pipe can still be signalled as a group before leader PID reuse.
+        if eof {
+            let status = owned
+                .child
+                .as_mut()
+                .ok_or(ResolveError::Execution)?
+                .try_wait()
+                .map_err(|_| ResolveError::Execution)?;
+            if let Some(status) = status {
+                owned.child = None;
+                abort_if_cancelled(cancelled)?;
+                return if status.success() {
+                    Ok(output)
+                } else {
+                    Err(ResolveError::Execution)
+                };
+            }
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(5)),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,6 +945,117 @@ mod tests {
             self.resolver
                 .validate_metadata(&self.manifest, &serde_json::to_vec(data).unwrap())
         }
+    }
+
+    #[cfg(unix)]
+    fn fake_toolchain(f: &Fixture) -> MetadataToolchain {
+        let directory = f.root.parent().unwrap();
+        let rustc = directory.join("rustc");
+        let home = directory.join("cargo-home");
+        fs::write(&rustc, "never executed").unwrap();
+        fs::create_dir(&home).unwrap();
+        MetadataToolchain::new(rustc, home).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_exchange_rejects_same_size_manifest_mutation_and_new_members() {
+        let f = Fixture::new();
+        let toolchain = fake_toolchain(&f);
+        let cancelled = AtomicBool::new(false);
+        let data = serde_json::to_vec(&f.metadata()).unwrap();
+        let verified = f
+            .resolver
+            .resolve_with(
+                &f.source,
+                &toolchain,
+                &cancelled,
+                |_, _, _| Ok(data.clone()),
+            )
+            .unwrap();
+        assert_eq!(verified.workspace_root, f.root);
+        let modified = fs::metadata(&f.manifest).unwrap().modified().unwrap();
+        let changed = f
+            .resolver
+            .resolve_with(&f.source, &toolchain, &cancelled, |_, _, _| {
+                fs::write(&f.manifest, "[package]\nname = 'new'\n").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&f.manifest)
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(modified))
+                    .unwrap();
+                Ok(data.clone())
+            });
+        assert_eq!(changed, Err(ResolveError::Changed));
+        let changed = f
+            .resolver
+            .resolve_with(&f.source, &toolchain, &cancelled, |_, _, _| {
+                fs::create_dir(f.root.join("new-member")).unwrap();
+                fs::write(
+                    f.root.join("new-member/Cargo.toml"),
+                    "[package]\nname = 'new'",
+                )
+                .unwrap();
+                Ok(data.clone())
+            });
+        assert_eq!(changed, Err(ResolveError::Changed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_exchange_refuses_uninterpreted_config_before_launch() {
+        let f = Fixture::new();
+        let toolchain = fake_toolchain(&f);
+        fs::create_dir(f.root.join(".cargo")).unwrap();
+        fs::write(
+            f.root.join(".cargo/config.toml"),
+            "[build]\nrustc-wrapper = '/outside'",
+        )
+        .unwrap();
+        assert_eq!(
+            f.resolver
+                .resolve_with(&f.source, &toolchain, &AtomicBool::new(false), |_, _, _| {
+                    panic!("must not launch with unsupported config")
+                }),
+            Err(ResolveError::Unsupported)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_process_rejects_oversized_output_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let toolchain = fake_toolchain(&f);
+        // This private runner fixture does not call the host's Cargo or
+        // rustc. Production argv can only be constructed by the resolver.
+        let script = f.resolver.cargo.clone();
+        fs::write(&script, "#!/bin/sh\nprintf 12345\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut plan = f.resolver.metadata_plan(&f.manifest).unwrap();
+        plan.max_stdout_bytes = 4;
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(
+            run_metadata(&plan, &toolchain, &cancelled),
+            Err(ResolveError::Limit)
+        );
+        // An asynchronously reaping killed process retains the permit.
+        let wait = Instant::now() + Duration::from_secs(2);
+        while METADATA_ACTIVE.load(Ordering::Acquire) && Instant::now() < wait {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::write(&script, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
+        plan.deadline_ms = 50;
+        assert_eq!(
+            run_metadata(&plan, &toolchain, &cancelled),
+            Err(ResolveError::Timeout)
+        );
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(
+            run_metadata(&plan, &toolchain, &cancelled),
+            Err(ResolveError::Cancelled)
+        );
     }
 
     #[test]
