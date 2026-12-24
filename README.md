@@ -456,7 +456,8 @@ BENCH_ROOT="$ASTLENS_LSP_TRUSTED_ROOT" BENCH_HYBRID_MAP=1 \
 Build the candidate binary first. The map-only benchmark reports cold/repeat
 latency, successful hybrid requests vs fallback, output tokens, and sampled
 parent/child RSS peaks on Linux. Reproducible ranking labels and the AST
-baseline are in `tests/fixtures/semantic_map/`. Report cold analyzer startup
+baseline are in `tests/fixtures/semantic_map/`; its README describes how to
+materialize the fixture as a separate Cargo workspace. Report cold analyzer startup
 separately from warm-ready requests. RSS for descendants may be unavailable
 if the platform/sandbox does not expose process metadata. The pinned
 MCP navigation benchmark is in `scripts/bench-lsp.py`. See

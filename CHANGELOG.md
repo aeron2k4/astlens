@@ -19,6 +19,10 @@ Each entry ends with the commits that made it.
 - Retain default AST output compatibility. Linux/cloud benchmarks on pinned corpora resolved 170/170 predeclared warm Rust targets, with P95 46.35 ms (small fixture), 49.65 ms (astlens) and 81.96 ms (Tokio). Paired AST P95 stayed within 110% of baseline and the separate AST resource pass sampled under 39 MiB RSS, no analyzer spawned. Tokio hybrid fallback P95 added 42.92 ms against AST; managed-low reached its resource limit on Tokio and backed off, while the small fixture resolved 12/12 warm requests.
 - These results concern the tested workloads and Linux runtime; see [BENCHMARKS.md](https://github.com/aeron2k4/astlens/blob/v0.12.0/BENCHMARKS.md) for reproducible measurements, sampling limits, cold starts and failure coverage. Semantic references, stable Rust navigation and broader focused hybrid ranking remain future gates. On other platforms AST remains available without managed LSP.
 
+### Fixed
+
+- Package the semantic map fixture source, expected output and manifest/lock templates so the published crate can run its own fixture tests without a nested package being omitted by Cargo.
+
 ## 0.11.0 (2026-12-24)
 
 ### Added
