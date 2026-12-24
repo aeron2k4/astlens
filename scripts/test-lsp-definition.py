@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 
+sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("mcp", Path(__file__).with_name("test-lsp-idle-edit.py"))
 mcp_module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mcp_module)
@@ -105,6 +106,10 @@ while True:
             assert go.exists()
         elif case == "new":
             result = location("src/other.rs")
+        elif case == "timeout":
+            # A trusted test peer deliberately fails to answer; transport must
+            # cancel/retire it and enter workspace backoff.
+            time.sleep(12)
         send(dict(jsonrpc="2.0", id=msg["id"], result=result))
     elif method == "shutdown":
         send(dict(jsonrpc="2.0", id=msg["id"], result=None))
@@ -228,8 +233,11 @@ def run(binary, real):
                     if not seen.exists(): return
                     facade = root/"src/facade.rs"
                     stamp = facade.stat()
+                    before = ((root/PATH).read_bytes(), (root/FIRST).read_bytes(), (root/OTHER).read_bytes())
                     facade.write_text(files["src/facade.rs"].replace("first","other"))
                     os.utime(facade,ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
+                    assert facade.stat().st_size == stamp.st_size and facade.stat().st_mtime_ns == stamp.st_mtime_ns
+                    assert before == ((root/PATH).read_bytes(), (root/FIRST).read_bytes(), (root/OTHER).read_bytes())
                     go.write_text("changed")
                 worker = threading.Thread(target=mutate,daemon=True)
                 worker.start()
@@ -244,6 +252,14 @@ def run(binary, real):
                 os.utime(facade,ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
             recovered = expected(mcp,OTHER)
             assert recovered["generation"] != first["generation"], recovered
+            if not real:
+                mode.write_text("timeout")
+                timed_out = definition(mcp)
+                assert timed_out["status"] == "timeout", timed_out
+                events = [json.loads(line) for line in trace.read_text().splitlines()]
+                timed_out_pid = next(event["pid"] for event in reversed(events) if event["kind"] == "definition")
+                assert definition(mcp)["status"] == "backoff"
+                assert not Path(f"/proc/{timed_out_pid}").exists(), "timed out analyzer was not reaped"
         finally: mcp.close()
         if not real:
             mode.write_text("unsupported")
