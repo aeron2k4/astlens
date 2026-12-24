@@ -1232,10 +1232,21 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn rejects_unrepresentable_file_uri() {
+        #[cfg(target_os = "macos")]
+        use rustix::io::Errno;
         use std::os::unix::ffi::OsStringExt;
         let f = Fixture::new();
         let path = f.root.join(std::ffi::OsString::from_vec(vec![0xff]));
-        fs::write(&path, "").unwrap();
+        // Invalid UTF-8 cannot represent a file URI, regardless of whether
+        // the filesystem allows creating such a filename. macOS may reject
+        // invalid UTF-8 directory entries with EILSEQ.
+        assert_eq!(super::super::position::path_to_file_uri(&path), None);
+        match fs::write(&path, "") {
+            Ok(()) => {}
+            #[cfg(target_os = "macos")]
+            Err(error) if error.raw_os_error() == Some(Errno::ILSEQ.raw_os_error()) => {}
+            Err(error) => panic!("unexpected invalid-filename creation error: {error}"),
+        }
         assert_eq!(
             f.resolver.accept_result_path(&path),
             Err(ResolveError::InvalidPath)
