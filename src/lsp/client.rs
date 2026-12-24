@@ -767,6 +767,59 @@ impl Client {
         result
     }
 
+    /// A retained-process edit requires an exact document version
+    /// acknowledgement AND a fresh quiescent status after that acknowledgement.
+    /// Cached readiness, an unversioned notification or a different version
+    /// cannot authorize navigation. A missing acknowledgement closes the peer.
+    pub(super) fn confirm_document_change(
+        &mut self,
+        uri: &str,
+        version: i32,
+        change: Value,
+        timeout: Duration,
+    ) -> Result<(), LspError> {
+        let result = (|| {
+            let deadline = self.deadline(timeout)?;
+            self.wait_for_rust_analyzer_ready(remaining(deadline)?)?;
+            self.rust_analyzer_ready_accepted = false;
+            self.rust_analyzer_status = RustAnalyzerStatus::Missing;
+            self.send_notification("textDocument/didChange", json!({
+                "textDocument": {"uri": uri, "version": version},
+                "contentChanges": [change],
+            }), deadline)?;
+            let mut acknowledged = false;
+            for _ in 0..self.limits.max_messages_per_request {
+                let message = recv_before(&self.transport()?.input, deadline)??;
+                let map = rpc_object(&message)?;
+                if !acknowledged && versioned_diagnostics(map, uri, version) {
+                    acknowledged = true;
+                    // Require a readiness event observed AFTER this exact
+                    // version acknowledgement. Never reuse queued/cached Ready.
+                    self.rust_analyzer_status = RustAnalyzerStatus::Missing;
+                }
+                if !self.handle_server_method(map, deadline)? {
+                    return Err(LspError::Protocol("unexpected response during edit acknowledgement"));
+                }
+                match self.rust_analyzer_status {
+                    RustAnalyzerStatus::Unhealthy | RustAnalyzerStatus::Invalid => {
+                        return Err(LspError::Protocol("invalid status during edit acknowledgement"));
+                    }
+                    RustAnalyzerStatus::Ready if acknowledged => {
+                        if self.poll_ready_inner(deadline)? {
+                            self.rust_analyzer_ready_accepted = true;
+                            return Ok(());
+                        }
+                        return Err(LspError::Timeout);
+                    }
+                    _ => {}
+                }
+            }
+            Err(LspError::Protocol("edit acknowledgement message budget exceeded"))
+        })();
+        if result.is_err() { self.abort(); }
+        result
+    }
+
     fn request_inner(
         &mut self,
         method: &str,
@@ -963,6 +1016,16 @@ impl Client {
         self.transport = None;
         self.child.kill_and_reap();
     }
+}
+
+fn versioned_diagnostics(map: &serde_json::Map<String, Value>, uri: &str, version: i32) -> bool {
+    map.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
+        && !map.contains_key("id")
+        && map.get("params").is_some_and(|p| {
+            p.get("uri").and_then(Value::as_str) == Some(uri)
+                && p.get("version").and_then(Value::as_i64) == Some(i64::from(version))
+                && p.get("diagnostics").is_some_and(Value::is_array)
+        })
 }
 
 fn rpc_object(message: &Value) -> Result<&serde_json::Map<String, Value>, LspError> {
@@ -1434,6 +1497,42 @@ mod tests {
                 };
                 self.bytes = Cursor::new(bytes);
             }
+        }
+    }
+
+    #[test]
+    fn edit_ack_requires_exact_version_then_fresh_ready() {
+        for (version, fresh_ready, accepted) in [(Some(7), true, true), (Some(6), true, false),
+            (None, true, false), (Some(7), false, false)] {
+            let (feed, rx) = mpsc::sync_channel(1);
+            let reader = FeedReader {
+                bytes: Cursor::new([initialize_response(), status("ok", true)].iter().flat_map(frame).collect()),
+                feed: rx,
+            };
+            let (mut client, capture) = fake_client(reader, Limits::default());
+            let send = feed.clone();
+            let sender = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let saw_change = capture.0.lock().unwrap().windows(b"textDocument/didChange".len())
+                        .any(|w| w == b"textDocument/didChange");
+                    if saw_change { break; }
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(2));
+                }
+                let mut params = json!({"uri":"file:///demo/known.rs","diagnostics":[]});
+                if let Some(version) = version { params["version"] = json!(version); }
+                let mut messages = vec![status("ok",true), json!({"jsonrpc":"2.0",
+                    "method":"textDocument/publishDiagnostics","params":params})];
+                if fresh_ready { messages.push(status("ok",true)); }
+                send.send(messages.iter().flat_map(frame).collect()).unwrap();
+            });
+            let result = client.confirm_document_change("file:///demo/known.rs",7,json!({"text":"new"}),
+                Duration::from_millis(300));
+            sender.join().unwrap();
+            assert_eq!(result.is_ok(), accepted);
+            assert_eq!(client.is_closed(), !accepted);
+            drop(feed);
         }
     }
 
