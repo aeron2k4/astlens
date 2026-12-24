@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "description": "Predeclared source-reading labels. Each tuple: file, one-based line, token. Token must occur exactly once on line; target must be exact byte span. No measured output informs labels.",
+  "corpora": {
+    "tokio": {
+      "revision": "556820ff84030b37e74e11b86b7733f5795770ea",
+      "focus": ["tokio/src/runtime/builder.rs"],
+      "cases": [
+        ["current-thread dispatch", ["tokio/src/runtime/builder.rs",944,"build_current_thread_runtime"], ["tokio/src/runtime/builder.rs",1511,"build_current_thread_runtime"]],
+        ["current-thread components", ["tokio/src/runtime/builder.rs",1515,"build_current_thread_runtime_components"], ["tokio/src/runtime/builder.rs",1540,"build_current_thread_runtime_components"]],
+        ["driver constructor", ["tokio/src/runtime/builder.rs",1547,"new"], ["tokio/src/runtime/driver.rs",46,"new"]],
+        ["driver config", ["tokio/src/runtime/builder.rs",1547,"get_cfg"], ["tokio/src/runtime/builder.rs",984,"get_cfg"]],
+        ["blocking pool", ["tokio/src/runtime/builder.rs",1550,"create_blocking_pool"], ["tokio/src/runtime/blocking/mod.rs",24,"create_blocking_pool"]],
+        ["current-thread scheduler", ["tokio/src/runtime/builder.rs",1561,"new"], ["tokio/src/runtime/scheduler/current_thread/mod.rs",128,"new"]],
+        ["assemble runtime", ["tokio/src/runtime/builder.rs",1517,"from_parts"], ["tokio/src/runtime/runtime.rs",130,"from_parts"]]
+      ]
+    },
+    "astlens": {
+      "revision": "031437576a5824c32a3489b81becaa846da76eb8",
+      "focus": ["src/index/map.rs"],
+      "cases": [
+        ["AST mode wrapper", ["src/index/map.rs",255,"codebase_map_mode"], ["src/index/map.rs",258,"codebase_map_mode"]],
+        ["shallow file selector", ["src/index/map.rs",290,"shallowest"], ["src/index/map.rs",451,"shallowest"]],
+        ["rank cache input key", ["src/index/map.rs",328,"input_key"], ["src/index/map.rs",145,"input_key"]],
+        ["focus resolver", ["src/index/map.rs",355,"resolve"], ["src/index/map.rs",503,"resolve"]],
+        ["rank cache key", ["src/index/map.rs",360,"rank_key"], ["src/index/map.rs",160,"rank_key"]],
+        ["owner token", ["src/index/map.rs",669,"owner_token"], ["src/index/map.rs",633,"owner_token"]]
+      ]
+    },
+    "fixture": {
+      "revision": "n07-fixture-v1",
+      "focus": ["src/app.rs"],
+      "cases": [
+        ["re-exported duplicate", ["src/app.rs",1,"choose"], ["src/first.rs",1,"choose"]],
+        ["qualified other duplicate", ["src/app.rs",2,"choose"], ["src/other.rs",1,"choose"]],
+        ["local helper", ["src/app.rs",3,"helper"], ["src/app.rs",4,"helper"]],
+        ["main cross-module call", ["src/main.rs",2,"run"], ["src/app.rs",1,"run"]]
+      ]
+    }
+  }
+}
