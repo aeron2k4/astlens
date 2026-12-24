@@ -2,8 +2,8 @@
 """Opt-in Linux MCP idle-edit regression. Python stdlib is test-only.
 
 Provide a built astlens and canonical ASTLENS_LSP_CARGO / ASTLENS_LSP_RUSTC.
-The default fake analyzer exercises confirmed and unconfirmed edits with real
-Cargo metadata. --real uses ASTLENS_LSP_RUST_ANALYZER and reports whether the
+The default fake analyzer exercises confirmed and unconfirmed edits,
+unseen/topology changes and default-disabled retention with real Cargo metadata. --real uses ASTLENS_LSP_RUST_ANALYZER and reports whether the
 real server supplies the required version acknowledgement and fresh readiness.
 """
 import json
@@ -171,6 +171,10 @@ def run(binary, mode, real):
         env = dict(os.environ, ASTLENS_LSP_TRUSTED_ROOT=str(root), ASTLENS_LSP_CARGO_HOME=str(home),
                    ASTLENS_LSP_RUST_ANALYZER=str(server), ASTLENS_CACHE_DIR=str(cache),
                    ASTLENS_LOG="off", ASTLENS_MAX_FILES="3", ASTLENS_CACHE_MB="32")
+        if mode == "default":
+            env.pop("ASTLENS_LSP_INCREMENTAL_EDITS", None)
+        else:
+            env["ASTLENS_LSP_INCREMENTAL_EDITS"] = "1"
         env.pop("ASTLENS_ROOT_FILE", None)
         env.pop("ASTLENS_CLIENT", None)
         mcp = MCP(binary, root, env)
@@ -184,9 +188,25 @@ def run(binary, mode, real):
 
             app = src/"app.rs"
             stat = app.stat()
-            app.write_text(files["app.rs"].replace("first::", "other::"))
-            os.utime(app, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-            assert app.stat().st_ino == stat.st_ino and app.stat().st_size == stat.st_size
+            if mode == "unseen":
+                facade = src/"facade.rs"
+                before_stat = facade.stat()
+                facade.write_text(files["facade.rs"].replace("first::", "other::"))
+                os.utime(facade, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
+                assert facade.stat().st_ino == before_stat.st_ino
+                assert facade.stat().st_size == before_stat.st_size
+                expected_target = "first"
+            elif mode == "atomic":
+                replacement = src/"replacement.tmp"
+                replacement.write_text(files["app.rs"].replace("first::", "other::"))
+                os.replace(replacement, app)
+                assert app.stat().st_ino != stat.st_ino
+                expected_target = "other"
+            else:
+                app.write_text(files["app.rs"].replace("first::", "other::"))
+                os.utime(app, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                assert app.stat().st_ino == stat.st_ino and app.stat().st_size == stat.st_size
+                expected_target = "other"
             # Let the idle reaper observe its timer without consuming events
             # from the previously Ready process.
             time.sleep(1.15)
@@ -198,10 +218,37 @@ def run(binary, mode, real):
                 else:
                     assert "definition: src/app.rs:1 run -> src/first.rs:1 choose" not in after
                     print("REAL: no retained semantic result:", after.splitlines()[0], flush=True)
+                    for i in range(8):
+                        recovered = mcp.mapping(f"real-recovered-{i}")
+                        assert "definition: src/app.rs:1 run -> src/first.rs:1 choose" not in recovered
+                        if "definition: src/app.rs:1 run -> src/other.rs:1 choose" in recovered:
+                            assert "retained LSP (version-confirmed edit)" not in recovered
+                            print("REAL: recovered correct result through cold generation", flush=True)
+                            break
+                        time.sleep(.2)
+                    else:
+                        raise RuntimeError("real analyzer did not recover correct definition within bounded probe")
                 return
             events = [json.loads(line) for line in trace.read_text().splitlines()]
             old_pid = next(e["pid"] for e in events if e["kind"] == "initialize")
             changes = [e for e in events if e["kind"] == "change"]
+            if mode in ("unseen", "atomic", "default"):
+                assert not changes, events
+                assert "retained LSP (version-confirmed edit)" not in after, after
+                expected = f"definition: src/app.rs:1 run -> src/{expected_target}.rs:1 choose"
+                recovered = after
+                for i in range(6):
+                    if expected in recovered:
+                        break
+                    recovered = mcp.mapping(f"{mode}-cold-{i}")
+                    time.sleep(.2)
+                else:
+                    raise RuntimeError("cold restart did not recover on unexpected/default edit")
+                events = [json.loads(line) for line in trace.read_text().splitlines()]
+                new_pid = next(e["pid"] for e in events if e["kind"] == "initialize" and e["pid"] != old_pid)
+                assert not any(e["kind"] == "change" for e in events), events
+                print("PASS", mode, "cold restart, old PID", old_pid, "new PID", new_pid, flush=True)
+                return
             assert len(changes) == 1 and changes[0]["pid"] == old_pid, events
             old_open = next(e for e in events if e["kind"] == "open" and e["uri"].endswith("/app.rs"))
             assert changes[0]["version"] > old_open["version"], events
@@ -214,6 +261,7 @@ def run(binary, mode, real):
                 assert definitions and all(e["pid"] == old_pid and e["version"] == changes[0]["version"]
                                            for e in definitions), events
                 assert len([e for e in events if e["kind"] == "initialize"]) == 1, events
+                print("TRACE same PID", old_pid, "old version", old_open["version"], "new version", changes[0]["version"], flush=True)
             else:
                 expected = "edit_version_unconfirmed" if mode == "no_version" else "edit_readiness_unconfirmed"
                 assert f"AST fallback ({expected})" in after, after
@@ -225,7 +273,8 @@ def run(binary, mode, real):
                     time.sleep(.2)
                 else: raise RuntimeError("unconfirmed generation did not recover cold")
                 events = [json.loads(line) for line in trace.read_text().splitlines()]
-                assert any(e["kind"] == "initialize" and e["pid"] != old_pid for e in events), events
+                new_pid = next(e["pid"] for e in events if e["kind"] == "initialize" and e["pid"] != old_pid)
+                print("TRACE retired PID", old_pid, "new PID", new_pid, "attempted version", changes[0]["version"], flush=True)
             print("PASS", mode, "same PID + increasing version" if mode == "confirmed" else "fallback + new PID",
                   flush=True)
         finally:
@@ -237,9 +286,11 @@ if __name__ == "__main__":
         raise SystemExit("usage: python3 scripts/test-lsp-idle-edit.py /path/to/astlens [--real]")
     if not all(os.environ.get(key) for key in ("ASTLENS_LSP_CARGO","ASTLENS_LSP_RUSTC")):
         raise SystemExit("provide canonical ASTLENS_LSP_CARGO and ASTLENS_LSP_RUSTC")
-    real = len(sys.argv) == 3 and sys.argv[2] == "--real"
+    if len(sys.argv) == 3 and sys.argv[2] != "--real":
+        raise SystemExit("unknown option")
+    real = len(sys.argv) == 3
     if real:
         run(sys.argv[1], "real", True)
     else:
-        for mode in ("confirmed", "no_version", "no_ready"):
+        for mode in ("confirmed", "no_version", "no_ready", "unseen", "atomic", "default"):
             run(sys.argv[1], mode, False)
