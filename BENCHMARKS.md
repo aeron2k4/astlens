@@ -534,7 +534,7 @@ threshold. No automatic analyzer launch in default AST/off mode.
 | Probe | Observed result |
 |---|---|
 | managed-low, default 640 MiB / 20 s, small fixture | 12/12 warm definitions correct, P95 92.09 ms; peak group RSS 595.62 MiB / PSS 595.60 MiB; idle group reaped at about 20.19 s; next request starts a new PID |
-| managed-low, default 640 MiB, Tokio | Initial warming, sampled `resource_limit` then backoff; peak group RSS 641.53 MiB, PSS 611.89 MiB (sampled overshoot 1.53 MiB); 13 cooldown probes returned backoff before the next generation at observed gap 61.39 s |
+| managed-low, default 640 MiB, Tokio | Initial warming, sampled `resource_limit` then backoff; peak group RSS 641.53 MiB, PSS 611.89 MiB (sampled overshoot 1.53 MiB); 13/14 cooldown probes returned backoff; one new generation at observed gap 61.39 s |
 | managed-full, default 2048 MiB, Tokio | 70/70 direct warm definitions; no residual analyzer after MCP exit |
 | managed-full, Tokio, explicit 10 s idle override (intermediate optimized runtime 00438a2) | 21/21 warm correct, group RSS 1367.63 MiB / PSS 1367.33 MiB; combined peak 1407.95 MiB, then 40.32 MiB after group timeout; group gone about 10.29 s after last semantic response; new PID after idle |
 
@@ -542,8 +542,11 @@ Low mode is intended for small workspaces; inability to resolve Tokio inside
 the budget is an expected bounded failure, not successful coverage. Before
 enabling one-worker priming, low mode timed out below the threshold and
 could not resolve the small fixture. The final low mode uses one worker and
-full mode uses two. Both sampled runs observed at most one analyzer at a
-time and no helper residuals. Full-mode large-workspace memory remains
+full mode uses two. All sampled resource runs observed at most one analyzer at a
+time and no helper residuals. Observed CPU deltas (100 ticks/s, process
+tree, transient processes may be missed) were 1,014 ticks for low fixture,
+1,365 for low Tokio and 2,626 for the intermediate full Tokio resource
+run, with maximum simultaneous sampled descendants 8, 9 and 8 respectively. Full-mode large-workspace memory remains
 substantial; AST mode is the default and hybrid stays opt-in.
 
 **Hybrid fallback.** Exact final runtime, Tokio, 100 AST warm calls and 31
