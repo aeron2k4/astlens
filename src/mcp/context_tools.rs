@@ -141,9 +141,9 @@ impl Workspace {
     /// For explicit paths, preserve the existing canonical read grants
     /// (workspace or configured library). For discovered paths, callers
     /// additionally require the canonical path to equal the listed path.
-    fn context_open(&self, state: &RootState, path: &Path) -> Result<std::fs::File> {
+    fn context_anchor(&self, state: &RootState, path: &Path) -> Result<PathBuf> {
         self.ensure_context_root(state)?;
-        let anchor = if path.starts_with(&state.path) {
+        Ok(if path.starts_with(&state.path) {
             state.path.clone()
         } else {
             self.external_libraries(&state.path)
@@ -151,7 +151,11 @@ impl Workspace {
                 .filter(|dir| path.starts_with(dir))
                 .max_by_key(|dir| dir.components().count())
                 .context("path escapes the context read scope")?
-        };
+        })
+    }
+
+    fn context_open(&self, state: &RootState, path: &Path) -> Result<std::fs::File> {
+        let anchor = self.context_anchor(state, path)?;
         let relative = path.strip_prefix(&anchor)?;
         let tree = WorktreeRoot::new_canonical(&anchor)
             .context("context read scope moved or cannot be pinned")?;
@@ -323,6 +327,24 @@ struct Candidate {
     identity: Option<(String, Option<String>, SymbolKind)>,
 }
 
+fn verify_symbol_candidate<'a>(
+    file: &'a CachedFile,
+    candidate: &Candidate,
+    query: &Query,
+) -> Option<&'a Symbol> {
+    if content_digest(file.source.as_bytes()) != candidate.digest {
+        return None;
+    }
+    let names = SymbolNames::new(&file.parsed, &file.source);
+    let index = candidate.offset;
+    let (name, parent, kind) = candidate.identity.as_ref()?;
+    let matched = names.name(index) == Some(name.as_str())
+        && names.parent(index) == parent.as_deref()
+        && names.kind_and_line(index) == Some((*kind, candidate.line))
+        && query.score(name, parent.as_deref()) == Some(candidate.score);
+    file.parsed.symbols.get(index).filter(|_| matched)
+}
+
 struct Search {
     matcher: Matcher,
     kind: Option<SymbolKind>,
@@ -485,6 +507,24 @@ impl Workspace {
 
         for (scope, indexes) in groups {
             self.ensure_context_root(&state)?;
+            if remaining_files == 0 || Instant::now() >= deadline - Duration::from_secs(1) {
+                for i in indexes {
+                    searches[i].partial = true;
+                }
+                continue;
+            }
+            let anchor = self.context_anchor(&state, &scope)?;
+            let Some(tree) = WorktreeRoot::new_canonical(&anchor) else {
+                for i in indexes {
+                    searches[i].partial = true;
+                }
+                continue;
+            };
+            let open = |path: &Path| -> Result<std::fs::File> {
+                self.ensure_context_root(&state)?;
+                tree.open_for_verified_read(path.strip_prefix(&anchor)?)
+                    .context("cannot open a confined context file")
+            };
             let mut files = if scope.is_file() {
                 vec![scope.clone()]
             } else {
@@ -513,8 +553,7 @@ impl Workspace {
                         .iter()
                         .any(|&i| matches!(searches[i].matcher, Matcher::Symbol(_)))
                 {
-                    let names = self
-                        .context_open(&state, &path)
+                    let names = open(&path)
                         .and_then(|handle| Ok(self.cache.verified_symbol_names(&path, handle)?));
                     for &i in &indexes {
                         let search = &mut searches[i];
@@ -564,7 +603,7 @@ impl Workspace {
                     .iter()
                     .any(|&i| matches!(searches[i].matcher, Matcher::Text(_)))
                 {
-                    let raw = self.context_open(&state, &path).and_then(context_text);
+                    let raw = open(&path).and_then(context_text);
                     for &i in &indexes {
                         let search = &mut searches[i];
                         let Matcher::Text(pattern) = &search.matcher else {
@@ -657,16 +696,7 @@ impl Workspace {
                 {
                     let selected = match search.matcher {
                         Matcher::Symbol(ref query) => {
-                            let names = SymbolNames::new(&file.parsed, &file.source);
-                            let index = candidate.offset;
-                            let identity = candidate.identity.as_ref();
-                            let matched = identity.is_some_and(|(name, parent, kind)| {
-                                names.name(index) == Some(name.as_str())
-                                    && names.parent(index) == parent.as_deref()
-                                    && names.kind_and_line(index) == Some((*kind, candidate.line))
-                                    && query.score(name, parent.as_deref()) == Some(candidate.score)
-                            });
-                            file.parsed.symbols.get(index).filter(|_| matched)
+                            verify_symbol_candidate(file, &candidate, query)
                         }
                         Matcher::Text(_) => file
                             .parsed
@@ -895,5 +925,39 @@ mod tests {
         assert!(!batch.contains("fn secret()"), "{batch}");
         let result = search(&ws, serde_json::json!({"queries":[{"query":"secret"}]}));
         assert!(!result.contains("fn secret()"), "{result}");
+    }
+    #[test]
+    fn same_byte_same_line_candidate_revalidation_rejects_wrong_identity() {
+        let (root, ws) = fixture();
+        let path = root.path().join("same.rs");
+        fs::write(&path, "fn first() {} fn second() {}").unwrap();
+        let state = ws.root_state();
+        let path = path.canonicalize().unwrap();
+        let file = ws.context_snapshot(&state, &path).unwrap();
+        let query = Query::new("first");
+        let mut candidate = Candidate {
+            path,
+            digest: content_digest(file.source.as_bytes()),
+            score: 0,
+            line: 1,
+            offset: 0,
+            identity: Some(("first".to_owned(), None, SymbolKind::Function)),
+        };
+        assert!(verify_symbol_candidate(&file, &candidate, &query).is_some());
+        candidate.offset = 1;
+        assert!(verify_symbol_candidate(&file, &candidate, &query).is_none());
+        candidate.offset = 0;
+        candidate.digest = [0; 32];
+        assert!(verify_symbol_candidate(&file, &candidate, &query).is_none());
+    }
+
+    #[test]
+    fn nearby_omission_never_becomes_seen_and_body_remains_whole() {
+        let mut out = ContextOutput::new(Some(256));
+        let path = Path::new("test.rs");
+        let raw = "x".repeat(860);
+        out.nearby(path, "test.rs", &raw, 1);
+        assert!(out.seen.is_empty());
+        assert!(!out.finish().contains(&raw));
     }
 }
