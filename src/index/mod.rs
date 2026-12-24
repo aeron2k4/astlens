@@ -126,7 +126,7 @@ where
     // needs no thread at all; on multi-core systems it avoids an idle caller
     // and one allocation/spawn/join per batch of work.
     let mut done: Vec<(usize, Vec<T>)> = std::thread::scope(|s| {
-        let handles: Vec<_> = (1..workers).map(|_| s.spawn(&run)).collect();
+        let handles: Vec<_> = (1..workers).map(|_| s.spawn(run)).collect();
         let mut done = run();
         // A panic becomes a tool error, not hits missing without a word.
         for h in handles {
