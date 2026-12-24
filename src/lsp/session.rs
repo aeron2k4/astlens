@@ -191,6 +191,22 @@ impl<S> SessionManager<S> {
         self.lock().state(now)
     }
 
+    /// Snapshot the exact identity and sticky process marker before an
+    /// operation that could implicitly retire an idle session. The marker
+    /// outlives process destruction, so a concurrent watchdog trip between
+    /// a precheck and disarm is still observable after the operation.
+    pub fn idle_marker<M>(&self, mark: impl FnOnce(&S) -> M) -> Option<(SessionIdentity, M)> {
+        let inner = self.lock();
+        Some((
+            inner.identity.clone()?,
+            mark(inner.slot.as_ref()?.value.as_ref()?),
+        ))
+    }
+
+    pub fn record_resource_failure(&self, identity: SessionIdentity, now: Instant) {
+        self.lock().cooldown_for(identity, now);
+    }
+
     /// Inspect an idle stored process before expiry or reselection can
     /// discard its sticky resource trip. Active reservations own their
     /// process and report independently. Preserve the original workspace

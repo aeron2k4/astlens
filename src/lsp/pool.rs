@@ -253,6 +253,32 @@ struct Service {
     manager: SessionManager<RustSession>,
     authority: Mutex<Option<Arc<Authority>>>,
 }
+impl Service {
+    fn track_idle<T>(&self, action: impl FnOnce() -> T) -> T {
+        let marker = self.manager.idle_marker(RustSession::resource_trip);
+        let result = action();
+        if let Some((identity, trip)) = marker
+            && trip.failure().is_some()
+        {
+            self.manager
+                .record_resource_failure(identity, Instant::now());
+        }
+        result
+    }
+    fn select(&self, identity: Option<SessionIdentity>) {
+        self.track_idle(|| self.manager.select(identity));
+    }
+    fn reap(&self, now: Instant) -> SessionState {
+        self.track_idle(|| self.manager.reap(now))
+    }
+    fn checkout(
+        &self,
+        now: Instant,
+        readiness: bool,
+    ) -> Result<Reservation<RustSession>, SessionState> {
+        self.track_idle(|| self.manager.checkout(now, readiness))
+    }
+}
 static SERVICE: OnceLock<Service> = OnceLock::new();
 static REAPER: OnceLock<bool> = OnceLock::new();
 
@@ -290,7 +316,7 @@ fn ensure_reaper() -> bool {
                         service
                             .manager
                             .retire_failed_idle(now, RustSession::resource_error);
-                        let state = service.manager.reap(now);
+                        let state = service.reap(now);
                         // A Ready owned idle process has no in-flight reply.
                         // Preserve its queued events for exclusive checkout
                         // classification. Other states remain fail-closed.
@@ -300,7 +326,7 @@ fn ensure_reaper() -> bool {
                                 || ((state != SessionState::Ready || !incremental_edits_enabled())
                                     && !a.current(&a.trusted.root))
                         }) {
-                            service.manager.select(None);
+                            service.select(None);
                             *authority = None;
                         }
                         if state == SessionState::Disabled {
@@ -318,7 +344,7 @@ pub fn clear_idle_session() {
         service
             .manager
             .retire_failed_idle(Instant::now(), RustSession::resource_error);
-        service.manager.select(None);
+        service.select(None);
         if let Ok(mut authority) = service.authority.try_lock() {
             *authority = None;
         }
@@ -394,11 +420,11 @@ impl RustLease {
         }
         let epoch = service.epoch.load(Ordering::Acquire);
         let trusted = TrustedConfig::from_env(scope).inspect_err(|_| {
-            service.manager.select(None);
+            service.select(None);
             *cached = None;
         })?;
         let tools = Toolchain::from_env().inspect_err(|_| {
-            service.manager.select(None);
+            service.select(None);
             *cached = None;
         })?;
         if cached.as_ref().is_some_and(|a| {
@@ -408,21 +434,18 @@ impl RustLease {
                 || !a.config_current(scope)
                 || !a.covers_source(scope, source)
         }) {
-            service.manager.select(None);
+            service.select(None);
             *cached = None;
         }
         let mut prepared = None;
         let mut synchronized_edit = false;
         if let Some(authority) = cached.as_ref().cloned() {
             let now = Instant::now();
-            if service.manager.reap(now) == SessionState::Ready && incremental_edits_enabled() {
+            if service.reap(now) == SessionState::Ready && incremental_edits_enabled() {
                 // Reserve before consuming any events. No mutable access to
                 // the process, reaper or other requester can race this idle
                 // classification while the authority lock is held.
-                let mut candidate = service
-                    .manager
-                    .checkout(now, false)
-                    .map_err(adapter_state)?;
+                let mut candidate = service.checkout(now, false).map_err(adapter_state)?;
                 let known = candidate
                     .session(Instant::now())
                     .ok_or(AdapterError::Stale)?
@@ -475,7 +498,7 @@ impl RustLease {
                                 service.manager.invalidate_if(candidate.stamp());
                                 drop(candidate);
                             }
-                            service.manager.select(None);
+                            service.select(None);
                             *cached = None;
                             return Err(error);
                         }
@@ -485,12 +508,12 @@ impl RustLease {
                     IdleEdit::Invalid => {
                         service.manager.invalidate_if(candidate.stamp());
                         drop(candidate);
-                        service.manager.select(None);
+                        service.select(None);
                         *cached = None;
                     }
                 }
             } else if !authority.current(scope) {
-                service.manager.select(None);
+                service.select(None);
                 *cached = None;
             }
         }
@@ -507,17 +530,17 @@ impl RustLease {
             {
                 return Err(AdapterError::Stale);
             }
-            service.manager.select(Some(authority.identity.clone()));
+            service.select(Some(authority.identity.clone()));
             *cached = Some(Arc::new(authority));
         }
         let authority = cached.as_ref().expect("established authority").clone();
         if authority.service_epoch != service.epoch.load(Ordering::Acquire) {
-            service.manager.select(None);
+            service.select(None);
             *cached = None;
             return Err(AdapterError::Stale);
         }
         let now = Instant::now();
-        let mut state = service.manager.reap(now);
+        let mut state = service.reap(now);
         let reused =
             prepared.is_some() || matches!(state, SessionState::Ready | SessionState::Indexing);
         let resumed_warming = prepared.is_none() && state == SessionState::Indexing;
