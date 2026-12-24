@@ -250,6 +250,7 @@ impl Authority {
 }
 struct Service {
     epoch: AtomicU64,
+    shutting_down: AtomicBool,
     manager: SessionManager<RustSession>,
     authority: Mutex<Option<Arc<Authority>>>,
 }
@@ -295,6 +296,7 @@ fn incremental_edits_enabled() -> bool {
 fn service() -> &'static Service {
     SERVICE.get_or_init(|| Service {
         epoch: AtomicU64::new(0),
+        shutting_down: AtomicBool::new(false),
         manager: SessionManager::new(SessionLimits {
             idle: Profile::enabled().expect("enabled profile").idle(),
             ..SessionLimits::default()
@@ -350,6 +352,128 @@ pub fn clear_idle_session() {
         }
     }
 }
+#[derive(Default)]
+struct WarmState {
+    worker: Option<thread::JoinHandle<()>>,
+    failure: Option<(u64, Instant, AdapterError)>,
+}
+static WARM: OnceLock<Mutex<WarmState>> = OnceLock::new();
+fn warm_state() -> &'static Mutex<WarmState> {
+    WARM.get_or_init(|| Mutex::new(WarmState::default()))
+}
+
+fn schedule_warmup(scope: &Path, source: &Path) -> Result<RustLease, AdapterError> {
+    // Fast trust check: no child starts if explicit trust is absent.
+    TrustedConfig::from_env(scope)?;
+    let service = service();
+    let epoch = service.epoch.load(Ordering::Acquire);
+    let mut state = warm_state().try_lock().map_err(|e| match e {
+        TryLockError::WouldBlock => AdapterError::Warming,
+        TryLockError::Poisoned(_) => AdapterError::Transport,
+    })?;
+    if service.shutting_down.load(Ordering::Acquire) {
+        return Err(AdapterError::Stale);
+    }
+    if state
+        .worker
+        .as_ref()
+        .is_some_and(|worker| !worker.is_finished())
+    {
+        return Err(AdapterError::Warming);
+    }
+    if let Some(worker) = state.worker.take() {
+        let _ = worker.join();
+    }
+    if let Some((previous, until, error)) = state.failure
+        && previous == epoch
+        && Instant::now() < until
+    {
+        return Err(error);
+    }
+    state.failure = None;
+    let scope = scope.to_owned();
+    let source = source.to_owned();
+    state.worker = Some(
+        thread::Builder::new()
+            .name("astlens-lsp-warm".into())
+            .spawn(move || {
+                let result = warm_background(&scope, &source, epoch);
+                if let Err(error) = result {
+                    if let Ok(mut state) = warm_state().lock() {
+                        // A root change supersedes this failure. Other failures
+                        // are sticky briefly, preventing repeated cold metadata or
+                        // startup when every map arrives while the peer is invalid.
+                        let delay = match error {
+                            AdapterError::Busy | AdapterError::Stale => Duration::from_secs(1),
+                            _ => Duration::from_secs(60),
+                        };
+                        state.failure = Some((epoch, Instant::now() + delay, error));
+                    }
+                }
+            })
+            .map_err(|_| AdapterError::Transport)?,
+    );
+    Err(AdapterError::Warming)
+}
+
+fn warm_background(scope: &Path, source: &Path, epoch: u64) -> Result<(), AdapterError> {
+    let until = Instant::now() + SessionLimits::default().startup;
+    let mut generation = None;
+    loop {
+        let service = service();
+        if service.shutting_down.load(Ordering::Acquire)
+            || service.epoch.load(Ordering::Acquire) != epoch
+        {
+            return Err(AdapterError::Stale);
+        }
+        remaining(until)?;
+        let deadline = until.min(Instant::now() + MAX_SESSION_TIME);
+        let mut lease = RustLease::checkout_internal(
+            scope,
+            source,
+            deadline,
+            Some(epoch),
+            generation.is_none(),
+        )?;
+        let current = lease.generation();
+        if generation.is_some_and(|old| old != current) {
+            let _ = lease.finish(false, deadline);
+            return Err(AdapterError::Stale);
+        }
+        generation = Some(current);
+        let query_until = deadline
+            .checked_sub(Duration::from_millis(100))
+            .ok_or(AdapterError::Timeout)?;
+        let result = lease.warm_document(source, query_until);
+        let pending = result == Err(AdapterError::Warming);
+        let finished = lease.finish(result.is_ok() || pending, deadline);
+        if pending {
+            finished?;
+            thread::sleep(Duration::from_millis(25));
+        } else {
+            result?;
+            return finished;
+        }
+    }
+}
+
+/// MCP exit (not a root switch) waits for the one background warm job to
+/// relinquish its owned child before process teardown. The job's request
+/// deadlines and revoked epoch remain bounded; no new work is admitted.
+pub fn shutdown_sessions() {
+    if let Some(service) = SERVICE.get() {
+        service.shutting_down.store(true, Ordering::Release);
+        clear_idle_session();
+    }
+    let worker = WARM
+        .get()
+        .and_then(|state| state.lock().ok()?.worker.take());
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
+    clear_idle_session();
+}
+
 fn adapter_state(state: SessionState) -> AdapterError {
     match state {
         SessionState::Disabled => AdapterError::Disabled,
@@ -404,7 +528,20 @@ pub struct RustLease {
 }
 impl RustLease {
     pub fn checkout(scope: &Path, source: &Path, deadline: Instant) -> Result<Self, AdapterError> {
+        Self::checkout_internal(scope, source, deadline, None, true)
+    }
+
+    fn checkout_internal(
+        scope: &Path,
+        source: &Path,
+        deadline: Instant,
+        expected_epoch: Option<u64>,
+        allow_start: bool,
+    ) -> Result<Self, AdapterError> {
         Profile::enabled()?;
+        if quarantined() {
+            return Err(AdapterError::ResourceEscape);
+        }
         let deadline = deadline.min(Instant::now() + MAX_SESSION_TIME);
         remaining(deadline)?;
         let service = service();
@@ -419,6 +556,11 @@ impl RustLease {
             return Err(error);
         }
         let epoch = service.epoch.load(Ordering::Acquire);
+        if service.shutting_down.load(Ordering::Acquire)
+            || expected_epoch.is_some_and(|e| e != epoch)
+        {
+            return Err(AdapterError::Stale);
+        }
         let trusted = TrustedConfig::from_env(scope).inspect_err(|_| {
             service.select(None);
             *cached = None;
@@ -518,6 +660,9 @@ impl RustLease {
             }
         }
         if cached.is_none() {
+            if !allow_start {
+                return Err(AdapterError::Stale);
+            }
             if service.manager.has_slot() {
                 return Err(AdapterError::Busy);
             }
@@ -545,6 +690,12 @@ impl RustLease {
             prepared.is_some() || matches!(state, SessionState::Ready | SessionState::Indexing);
         let resumed_warming = prepared.is_none() && state == SessionState::Indexing;
         if prepared.is_none() && matches!(state, SessionState::Stopped | SessionState::Stale) {
+            if !allow_start
+                || service.shutting_down.load(Ordering::Acquire)
+                || service.epoch.load(Ordering::Acquire) != epoch
+            {
+                return Err(AdapterError::Stale);
+            }
             let mut start = service.manager.start(now).map_err(adapter_state)?;
             let (config, server) = authority.server()?;
             let session = match RustSession::start_with(config, server, deadline) {
@@ -595,6 +746,7 @@ impl RustLease {
         }
         let trip = session.resource_trip();
         session.deadline = deadline;
+        session.query_window = MIN_QUERY_WINDOW;
         session.definitions = 0;
         session.check_ready_on_query = true;
         Ok(Self {
@@ -609,6 +761,132 @@ impl RustLease {
             trip,
         })
     }
+    /// Hybrid maps may borrow an already-Ready peer only. No cold
+    /// metadata, executable hashing, startup or edit acknowledgement waits
+    /// run on the caller. A single background worker warms explicit focus.
+    pub fn checkout_hybrid(
+        scope: &Path,
+        source: &Path,
+        deadline: Instant,
+    ) -> Result<Self, AdapterError> {
+        Profile::enabled()?;
+        if quarantined() {
+            return Err(AdapterError::ResourceEscape);
+        }
+        match Self::checkout_ready(scope, source, deadline) {
+            Err(AdapterError::Warming | AdapterError::Stale) => schedule_warmup(scope, source),
+            other => other,
+        }
+    }
+    fn checkout_ready(
+        scope: &Path,
+        source: &Path,
+        deadline: Instant,
+    ) -> Result<Self, AdapterError> {
+        remaining(deadline)?;
+        let service = service();
+        if service.shutting_down.load(Ordering::Acquire) {
+            return Err(AdapterError::Stale);
+        }
+        let cached = service.authority.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => AdapterError::Busy,
+            TryLockError::Poisoned(_) => AdapterError::Transport,
+        })?;
+        let Some(authority) = cached.as_ref().cloned() else {
+            return Err(AdapterError::Warming);
+        };
+        if let Some(error) = service
+            .manager
+            .retire_failed_idle(Instant::now(), RustSession::resource_error)
+        {
+            return Err(error);
+        }
+        let epoch = service.epoch.load(Ordering::Acquire);
+        let state = service.reap(Instant::now());
+        if state != SessionState::Ready {
+            return Err(match state {
+                SessionState::Stopped | SessionState::Stale | SessionState::Disabled => {
+                    AdapterError::Warming
+                }
+                other => adapter_state(other),
+            });
+        }
+        if authority.service_epoch != epoch
+            || !authority.current(scope)
+            || !authority.covers_source(scope, source)
+        {
+            // The background/direct path retires or synchronizes. Never
+            // consume edit acknowledgement time on the map request.
+            return Err(AdapterError::Stale);
+        }
+        remaining(deadline)?;
+        let mut reservation = service
+            .checkout(Instant::now(), false)
+            .map_err(adapter_state)?;
+        let session = reservation
+            .session_mut(Instant::now())
+            .ok_or(AdapterError::Stale)?;
+        if let Some(error) = session.resource_error() {
+            reservation.resource_failure(Instant::now());
+            return Err(error);
+        }
+        if session.is_closed() {
+            reservation.resource_failure(Instant::now());
+            return Err(AdapterError::Transport);
+        }
+        let trip = session.resource_trip();
+        session.deadline = deadline;
+        session.query_window = Duration::from_millis(25);
+        session.definitions = 0;
+        session.check_ready_on_query = true;
+        Ok(Self {
+            reservation,
+            authority,
+            scope: scope.to_owned(),
+            reused: true,
+            resumed_warming: false,
+            synchronized_edit: false,
+            state: LeaseState::Healthy,
+            resource_failed: None,
+            trip,
+        })
+    }
+
+    /// Background work synchronizes an approved focused source and confirms
+    /// readiness, but never sends a definition RPC or returns semantic evidence.
+    fn warm_document(&mut self, path: &Path, deadline: Instant) -> Result<(), AdapterError> {
+        let result = (|| {
+            if let Some(error) = trip_error(&self.trip) {
+                return Err(error);
+            }
+            if !self.fresh() || !self.authority.covers_source(&self.scope, path) {
+                return Err(AdapterError::Stale);
+            }
+            let (source, _) =
+                read_open_snapshot(&self.authority.resolved.workspace_root, path, deadline)?;
+            if !self.fresh() || !self.reservation.begin_indexing(Instant::now()) {
+                return Err(AdapterError::Stale);
+            }
+            let session = self
+                .reservation
+                .session_mut(Instant::now())
+                .ok_or(AdapterError::Stale)?;
+            session.prepare_definition(path, &source, 0, deadline)?;
+            if !self.fresh() || !self.reservation.mark_ready(Instant::now()) {
+                return Err(AdapterError::Stale);
+            }
+            Ok(())
+        })();
+        let result = trip_error(&self.trip).map_or(result, Err);
+        self.state.observe(&result);
+        if let Err(error) = result.as_ref()
+            && is_resource_failure(*error)
+        {
+            self.resource_failed = Some(*error);
+        }
+        result
+    }
+
     pub fn reused(&self) -> bool {
         self.reused
     }

@@ -15,7 +15,7 @@ use super::position::{
     workspace_file_uri,
 };
 use super::watch::{KnownDocument, regular_identity};
-use super::watchdog::{ResourceFailure, Trip};
+use super::watchdog::{ResourceFailure, Trip, quarantined};
 use crate::index::{stamp::FileStamp, worktree::WorktreeRoot};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 mod pool;
 #[path = "profile.rs"]
 mod profile;
-pub use pool::{RustLease, clear_idle_session};
+pub use pool::{RustLease, clear_idle_session, shutdown_sessions};
 use profile::Profile;
 
 #[path = "definition.rs"]
@@ -561,6 +561,7 @@ pub struct RustSession {
     pending_since: Option<Instant>,
     deadline: Instant,
     definitions: usize,
+    query_window: Duration,
 }
 
 impl RustSession {
@@ -619,6 +620,7 @@ impl RustSession {
             pending_since: None,
             deadline,
             definitions: 0,
+            query_window: MIN_QUERY_WINDOW,
         })
     }
 
@@ -793,7 +795,7 @@ impl RustSession {
             // second didOpen, but it MUST complete readiness before any
             // semantic query. A passive receive timeout is not an RPC
             // failure; it may be parked by an explicitly permitting caller.
-            let wait = remaining(deadline)?.saturating_sub(MIN_QUERY_WINDOW);
+            let wait = remaining(deadline)?.saturating_sub(self.query_window);
             if wait.is_zero() || !self.client.poll_rust_analyzer_ready(wait)? {
                 return Err(AdapterError::Warming);
             }

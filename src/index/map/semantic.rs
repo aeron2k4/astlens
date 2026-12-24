@@ -19,8 +19,11 @@ const MAX_SOURCE_FILES: usize = 8;
 const MAX_QUERIES_PER_FILE: usize = 8;
 const MAX_CALL_CANDIDATES: usize = 512;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
-const MAX_WORK: Duration = Duration::from_secs(5);
-const VALIDATE_RESERVE: Duration = Duration::from_millis(250);
+// Unready/busy/cold fallback must not block the AST map. Ready-only
+// enrichment has a small end-to-end semantic budget; final validation
+// retains a distinct reserve.
+const MAX_WORK: Duration = Duration::from_millis(90);
+const VALIDATE_RESERVE: Duration = Duration::from_millis(30);
 
 pub(super) struct SemanticResult {
     pub(super) evidence: Evidence,
@@ -192,17 +195,19 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
     if !dir.starts_with(root) || paths.len() != digests.len() {
         return fallback("workspace scope required");
     }
-    let Some(source) = paths
+    let Some(source) = focus
+        .files
         .iter()
+        .map(|&f| &paths[f])
         .find(|p| Lang::from_path(p) == Some(Lang::Rust))
     else {
-        return fallback("no sampled Rust files");
+        return fallback("explicit Rust file or directory focus required");
     };
     let deadline = Instant::now() + MAX_WORK;
     let Some(query_deadline) = deadline.checked_sub(VALIDATE_RESERVE) else {
         return fallback("time budget unavailable");
     };
-    let mut session = match RustLease::checkout(dir, &root.join(source), query_deadline) {
+    let mut session = match RustLease::checkout_hybrid(dir, &root.join(source), query_deadline) {
         Ok(session) => session,
         Err(error) => return fallback(error.code()),
     };
@@ -353,9 +358,8 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
         }
     }
     let healthy = snapshot_ok
-        && (reason.is_none_or(|r| r == "sampling budget reached")
-            && Instant::now() < query_deadline
-            || reason == Some("warming") && Instant::now() < deadline);
+        && reason.is_none_or(|r| r == "sampling budget reached" || r == "warming")
+        && Instant::now() < deadline;
     if let Err(error) = session.finish(healthy, deadline) {
         return fallback(error.code());
     }

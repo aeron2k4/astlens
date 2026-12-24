@@ -170,7 +170,7 @@ async fn serve(root: Option<PathBuf>) -> Result<()> {
         .await
         .inspect_err(|err| tracing::error!(%err, "failed to start MCP server"))?;
     let result = service.waiting().await;
-    astlens::lsp::rust::clear_idle_session();
+    astlens::lsp::rust::shutdown_sessions();
     result?;
     tracing::info!("client disconnected, shutting down");
     // Before the cache's last flush, so the two never walk and clear the store

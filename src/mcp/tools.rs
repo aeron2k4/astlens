@@ -2301,7 +2301,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Map of a codebase for a first look: the symbols the rest of the code uses most (ranked by references between files), with signatures and line ranges, grouped by file, within a token budget. `focus` ranks around given files, directories or identifiers. `mode` defaults to ast; experimental hybrid samples verified Rust definition locations through a locally configured, trusted LSP, and falls back to AST if unavailable.",
+        description = "Map of a codebase for a first look: the symbols the rest of the code uses most (ranked by references between files), with signatures and line ranges, grouped by file, within a token budget. `focus` ranks around given files, directories or identifiers. `mode` defaults to ast; experimental hybrid requires an explicit Rust file or directory focus and only samples a ready, locally configured trusted LSP; it starts at most one bounded background warmup and returns AST immediately if unavailable.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
