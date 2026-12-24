@@ -3,13 +3,21 @@
 All notable changes to astlens. Versions follow [Semantic Versioning](https://semver.org/).
 Each entry ends with the commits that made it.
 
-## Unreleased
+## 0.12.0 (2026-12-25)
 
 ### Added
 
-- Experimental Rust hybrid codebase map: sample LSP definition locations in an explicitly trusted workspace, verify source and target snapshots, and combine normalized semantic ranking with the existing AST map. Default AST output remains unchanged.
-- Bounded read-only LSP transport with readiness, capability, position/URI, request deadline and process cleanup controls. Warm analyzer reuse is restricted to matching complete root inventories and configuration, with idle reclamation; ineligible requests fall back or use a transient session.
-- Reproducible semantic map quality fixture and MCP hybrid benchmark, with visible coverage/fallback and measured cold/warm latency.
+- Keep AST-first navigation fast and independent of a language server. Reserve explicit file/directory focus before map limits, honor scope and ignore rules, report omitted focus and add bounded module/entrypoint ranking hints.
+- Add experimental, read-only Rust `find_definition` for exact one-based source positions on explicitly trusted Linux workspaces. Validate source and target declaration ranges, exact bytes, SHA-256, workspace generation and document version. Distinguish ambiguous, unresolved, unsupported, stale and other bounded failures from verified results.
+- Add a common managed Rust analyzer lifecycle with offline, bounded Cargo workspace resolution, explicit executable/environment trust, one owned analyzer at a time, readiness and freshness fences, document version checks, process cleanup and cooldown.
+- Add explicit `off` (default), `managed-low` (640 MiB sampled RSS goal, 20 s idle TTL, one worker) and `managed-full` (2048 MiB, 90 s, two workers) profiles. Linux process-group RSS sampling, idle reclamation and per-workspace 60 s resource cooldown are cooperative safeguards, not an OS-enforced RAM cap or sandbox.
+
+### Changed
+
+- Keep the existing experimental `codebase_map` hybrid mode opt-in; require explicit Rust file/directory focus. Return AST fallback promptly while cold, busy or indexing, and bound ready semantic enrichment. Never present stale/incomplete evidence as resolved or cache semantic answers.
+- Restart by default after workspace changes. Experimental `ASTLENS_LSP_INCREMENTAL_EDITS=1` for direct lookup retains a peer only after exact version acknowledgement and fresh readiness; the tested real rust-analyzer did not supply that ACK, so no retained-edit speedup is claimed.
+- Retain default AST output compatibility. Linux/cloud benchmarks on pinned corpora resolved 170/170 predeclared warm Rust targets, with P95 46.35 ms (small fixture), 49.65 ms (astlens) and 81.96 ms (Tokio). Paired AST P95 stayed within 110% of baseline and the separate AST resource pass sampled under 39 MiB RSS, no analyzer spawned. Tokio hybrid fallback P95 added 42.92 ms against AST; managed-low reached its resource limit on Tokio and backed off, while the small fixture resolved 12/12 warm requests.
+- These results concern the tested workloads and Linux runtime; see [BENCHMARKS.md](https://github.com/aeron2k4/astlens/blob/v0.12.0/BENCHMARKS.md) for reproducible measurements, sampling limits, cold starts and failure coverage. Semantic references, stable Rust navigation and broader focused hybrid ranking remain future gates. On other platforms AST remains available without managed LSP.
 
 ## 0.11.0 (2026-12-24)
 
