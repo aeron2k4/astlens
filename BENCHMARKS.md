@@ -321,3 +321,52 @@ Reproduce with `tests/fixtures/map_benchmarks` labels and the opt-in
 7 integration tests pass, plus the two ignored tests explicitly run for
 actual rank and Cargo metadata; fmt, Clippy -D warnings and guard pass.
 No default semantic behavior or version release has changed.
+
+### AST hot-path follow-up (2026-12-24)
+
+On a fresh Linux cloud instance, rebuilt all three source revisions with the
+same Rust 1.101.0 toolchain and locked dependencies. Baseline: `0314375`;
+PR #14 before optimizations: `c1dbbb9`; optimized code: `8bcf8d3`.
+Explicitly cleaned the astlens **release** package before switching worktrees,
+confirmed distinct binary SHA-256s, and ran four independent MCP processes
+per revision/corpus, 100 warm calls each (first cold call excluded), in the
+interleaved order B/P/O/O/P/B/P/O/B/B/O/P. No concurrent build or active RSS
+sampler. Same pinned corpora, focus paths and 2,000-token/20,000-file budgets
+as above. Quantiles are nearest-rank across all 400 warm calls per cell.
+
+| Corpus | Baseline p50/p95 | PR #14 p50/p95 | Optimized p50/p95 | Optimized p95 vs baseline |
+| --- | ---: | ---: | ---: | ---: |
+| Tokio builder | 4.40 / 9.26 ms | 4.40 / 8.17 ms | 4.18 / 7.42 ms | −19.9% |
+| astlens map | 3.18 / 23.10 ms | 3.55 / 24.37 ms | 2.92 / 22.37 ms | −3.2% |
+
+All 2,424 cold and warm outputs are identical **within each corpus** across
+these three revisions (Tokio body SHA-256
+`870ec82755998cc6e2f2644fdd8aaaf126864f32fec3e36ac6df91a89768e909`,
+astlens body SHA-256
+`d58ecbfa039a3e76d2352179f977b03dee2bcb5bcc22cf674e13ec3bfca56183`).
+Post-run parent RSS was approximately 39.2–39.9 MiB (Tokio optimized) and
+27.0–27.5 MiB (astlens optimized); these are not peak RSS measurements.
+The paired benchmark meets the AST p95 ≤110% baseline gate on both corpora,
+not an unconditional speed guarantee, and not the full LSP release gate.
+Host variance remains visible across sessions. The previous cloud results
+are retained above rather than overwritten.
+
+The changes retain byte-by-byte content verification and the confined
+handle's pre/post read checks. They eliminate duplicate metadata reads,
+let the calling thread share parallel batches, reuse the last fitting
+render, and avoid reallocation of already-root-relative file paths.
+
+Reproduce a single 100-call session (repeat in the order above with each
+separately built binary and each pinned corpus):
+
+```sh
+BENCH_AST_MAP_ONLY=1 BENCH_MAP_DETAIL=1 BENCH_ROUNDS=100 \
+  BENCH_ROOT=/path/to/pinned/tokio BENCH_MAP_FOCUS=tokio/src/runtime/builder.rs \
+  BENCH_MAP_TOKENS=2000 BENCH_MAX_FILES=20000 \
+  /path/to/mcp_bench /path/to/astlens
+```
+
+Release binary SHA-256:
+- baseline: `d741e464bc2e49447e54aced0d8acd957057099943f988884b94567546c9aba4`
+- PR #14: `bfd431a6a08c7fc44dcefb8fa51eeb77e2fc2faddb89fedc1d17c7657f56d72a`
+- optimized: `8c3d0b8f8edf58496ae6cb1a2b2f8ac7d735a8e10e185a386791d563525f157c`
