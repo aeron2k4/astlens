@@ -254,7 +254,9 @@ one command that uses the network.
 | `codebase_map`     | The symbols the rest of the code uses most, by file, within `max_tokens`         | read   |
 | `get_file_outline` | Symbols in a file with signatures and line ranges                                | read   |
 | `search_symbols`   | Ranked name search across the workspace (exact > prefix > substring)             | read   |
+| `get_context`      | Search and read relevant definitions from several symbol or text queries in one budgeted response | read   |
 | `read_symbol`      | Exact source of one or more definitions in a file, line-numbered                 | read   |
+| `read_symbols`     | Batch exact definition reads across files with one shared token budget         | read   |
 | `read_lines`       | A line range of a file, line-numbered, at most 400 lines per call                | read   |
 | `replace_symbol`   | Rewrite or delete one definition without reading the file; rejects syntax errors | write  |
 | `replace_text`     | Exact-text edits, each matching once, applied all or none; rejects syntax errors | write  |
@@ -277,8 +279,56 @@ means `readOnlyHint: true`. `write` means `readOnlyHint: false`, and
 throughout. `update` is a command, not a tool, and is the only thing that
 does.
 
+### Fewer round trips for coding agents
+
+Start with the narrowest operation that returns enough code to act on. Use
+`get_context` when you know likely symbol names or text patterns but still
+need their definitions. Group related queries into one request, scoped with
+`dir`, and set a shared approximate token budget. The default query mode is
+`symbol`; choose `text` for a literal or `regex` for a regular expression.
+
+For example, arguments for one `get_context` call:
+
+```json
+{
+  "queries": [
+    {"query": "parse_config", "dir": "src"},
+    {"query": "invalid configuration", "mode": "text", "dir": "src"}
+  ],
+  "max_tokens": 2000
+}
+```
+
+When the relevant files and names are already known, use `read_symbols`
+instead of separate reads in each file:
+
+```json
+{
+  "items": [
+    {"path": "src/config.rs", "name": "parse_config"},
+    {"path": "src/runtime.rs", "name": "start", "line": 42}
+  ],
+  "max_tokens": 2000
+}
+```
+
+Omit `line` unless needed to identify the declaration by its starting line.
+For both tools, inspect candidate, missing, ambiguity and budget notices.
+Search candidates and optional syntax references are not proof of semantic
+binding. Narrow an ambiguous query or request an exact path/name/line; do
+not assume omitted results mean no matches. Neither tool invokes LSP.
+
+Use `codebase_map` for a first look only when the architecture is unfamiliar
+(with `focus` where available). If you need just an inventory, use
+`search_symbols` or `get_file_outline`; if you want a specific known line range,
+use `read_lines`. Reuse the returned exact source for edits rather than
+asking for another outline or reading the same body again. Keep the existing
+scope and exact-text/stale-write checks; use ordinary tools when needed for
+non-code or unsupported files.
+
 `replace_symbol` accepts optional `expected_source`: the exact source from
-`read_symbol`, without headers or line numbers, including indentation and attached
+`read_symbol` (or a complete exact definition returned by a batched/context
+lookup), without headers or line numbers, including indentation and attached
 comments. A mismatch refuses the write, protecting edits made since that read.
 Without it, the symbol is replaced using its current name and optional start line.
 Edit locks serialize calls within one server process; the pre-write content check
