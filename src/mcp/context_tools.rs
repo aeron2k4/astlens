@@ -1371,8 +1371,6 @@ mod tests {
         )
         .unwrap();
         fs::write(dir.join(".gitignore"), "ignore.rs\n").unwrap();
-        // Existing inventory respects ignore rules in a repository.
-        fs::create_dir(dir.join(".git")).unwrap();
         let ws = Workspace::new(dir).unwrap();
         let out = search(
             &ws,
@@ -1429,5 +1427,37 @@ mod tests {
         );
         assert!(out.contains("incomplete search"), "{out}");
         assert!(!out.contains("fn target()"), "{out}");
+    }
+    #[test]
+    fn task_candidate_same_digest_rejects_wrong_span_and_omission_is_visible() {
+        let (root, ws) = fixture();
+        let path = root.path().join("a.rs").canonicalize().unwrap();
+        let file = ws.context_snapshot(&ws.root_state(), &path).unwrap();
+        let sym = &file.parsed.symbols[0];
+        let query = TaskQuery::new("exact café marker").unwrap();
+        let hit = TaskIndex::new(&query, &path, &file.source)
+            .rank(sym)
+            .unwrap();
+        let mut candidate = Candidate {
+            path: path.clone(),
+            digest: content_digest(file.source.as_bytes()),
+            score: hit.score,
+            line: sym.start_line,
+            offset: 0,
+            identity: Some((sym.name.clone(), sym.parent.clone(), sym.kind)),
+            task: Some((hit, (sym.start_byte, sym.end_byte))),
+        };
+        assert!(verify_task_candidate(&file, &candidate).is_some());
+        candidate.task = Some((hit, (sym.start_byte + 1, sym.end_byte)));
+        assert!(verify_task_candidate(&file, &candidate).is_none());
+        candidate.task = Some((hit, (sym.start_byte, sym.end_byte)));
+        candidate.digest = [0; 32];
+        assert!(verify_task_candidate(&file, &candidate).is_none());
+
+        let mut out = ContextOutput::new(Some(256));
+        let almost_full = "x".repeat(out.remaining() - 1);
+        assert!(out.note(almost_full));
+        assert!(!out.task_body(&path, "a.rs", &file, sym, &query, hit));
+        assert!(out.finish().contains("omitted by budget"));
     }
 }

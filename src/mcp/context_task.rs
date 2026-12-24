@@ -7,6 +7,7 @@ const MAX_TERMS: usize = 12;
 const MAX_TERM_BYTES: usize = 48;
 pub(super) const MAX_TASK_SCAN_BYTES: usize = 48 * 1024 * 1024;
 const MAX_SYMBOL_LINE_VISITS: usize = 200_000;
+const MAX_BOUNDARY_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const TASK_ITEM_BYTES: usize = 2800;
 
 #[derive(Debug)]
@@ -225,6 +226,7 @@ pub(super) struct TaskIndex<'a> {
     path_mask: u16,
     test_path: bool,
     visits: usize,
+    boundary_bytes: usize,
     pub(super) partial: bool,
 }
 
@@ -237,30 +239,47 @@ impl<'a> TaskIndex<'a> {
             path_mask: query.mask(&path.to_string_lossy()),
             test_path: test_path(path),
             visits: 0,
+            boundary_bytes: 0,
             partial: false,
         }
     }
 
     pub(super) fn rank(&mut self, sym: &Symbol) -> Option<TaskHit> {
-        let name = self.query.mask(&sym.name);
-        let parent = sym.parent.as_ref().map_or(0, |p| self.query.mask(p));
-        let signature = self.query.mask(&sym.signature);
         let first = sym.start_line.checked_sub(1)?;
         let last = sym.end_line.min(self.lines.len());
         let lines = self.lines.get(first..last)?;
-        // Prevent nested containers from multiplying scans without bound.
         let remaining = MAX_SYMBOL_LINE_VISITS.saturating_sub(self.visits);
+        if remaining == 0 || self.boundary_bytes >= MAX_BOUNDARY_BYTES {
+            self.partial = true;
+            return None;
+        }
         let inspected = lines.len().min(remaining);
         self.visits += inspected;
         self.partial |= inspected < lines.len();
         let lines = &lines[..inspected];
         let exact = self.source.get(sym.start_byte..sym.end_byte)?;
-        let first_mask = self
-            .query
-            .mask(exact.split_once('\n').map_or(exact, |(line, _)| line));
-        let last_mask = self
-            .query
-            .mask(exact.rsplit_once('\n').map_or(exact, |(_, line)| line));
+        let first_text = exact.split_once('\n').map_or(exact, |(line, _)| line);
+        let last_text = exact.rsplit_once('\n').map_or(exact, |(_, line)| line);
+        // Signature and boundary re-tokenization are separately bounded. A
+        // minified file may contain many nested symbols on a single line.
+        let cost = sym
+            .name
+            .len()
+            .saturating_add(sym.parent.as_ref().map_or(0, String::len))
+            .saturating_add(sym.signature.len())
+            .saturating_add(first_text.len())
+            .saturating_add(last_text.len());
+        if cost > MAX_BOUNDARY_BYTES.saturating_sub(self.boundary_bytes) {
+            self.boundary_bytes = MAX_BOUNDARY_BYTES;
+            self.partial = true;
+            return None;
+        }
+        self.boundary_bytes += cost;
+        let name = self.query.mask(&sym.name);
+        let parent = sym.parent.as_ref().map_or(0, |p| self.query.mask(p));
+        let signature = self.query.mask(&sym.signature);
+        let first_mask = self.query.mask(first_text);
+        let last_mask = self.query.mask(last_text);
         let line_mask = |i: usize| {
             if i == 0 {
                 first_mask
@@ -332,5 +351,19 @@ impl<'a> TaskIndex<'a> {
             mask,
             is_test,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_terms_normalize_bound_and_preserve_unicode() {
+        let q = TaskQuery::new("stale cache restored timestamp café cache").unwrap();
+        assert_eq!(q.mask("staleCache restore_timestamp CAFÉ").count_ones(), 5);
+        let q = TaskQuery::new("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar").unwrap();
+        assert_eq!(q.mask("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar").count_ones(), MAX_TERMS as u32);
+        assert!(TaskQuery::new("the and the").is_err());
     }
 }
