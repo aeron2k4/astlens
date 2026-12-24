@@ -10,7 +10,7 @@ result={}
 for corpus in ('tokio','astlens'):
     modes={}
     for mode in ('baseline','candidate'):
-        dirs=sorted(a.directory.glob(f'{corpus}-{mode}-*'))
+        dirs=sorted(d for d in a.directory.glob(f'{corpus}-{mode}-*') if d.is_dir())
         warm=[];digests=[];shas=set();peaks=[]
         for d in dirs:
             m=json.loads((d/'manifest.json').read_text());shas.add(m['binary_sha256'])
