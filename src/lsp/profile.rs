@@ -16,13 +16,12 @@ impl Profile {
         rss: Option<&OsStr>,
         idle: Option<&OsStr>,
     ) -> Result<Self, AdapterError> {
-        let (low, default_rss, default_idle, max_rss, max_idle) =
-            match mode.map(OsStr::to_str) {
-                None | Some(Some("off")) => return Err(AdapterError::Disabled),
-                Some(Some("managed-low")) => (true, 640, 20, 768, 30),
-                Some(Some("managed-full")) => (false, 2048, 90, 8192, 120),
-                _ => return Err(AdapterError::InvalidConfig),
-            };
+        let (low, default_rss, default_idle, max_rss, max_idle) = match mode.map(OsStr::to_str) {
+            None | Some(Some("off")) => return Err(AdapterError::Disabled),
+            Some(Some("managed-low")) => (true, 640, 20, 768, 30),
+            Some(Some("managed-full")) => (false, 2048, 90, 8192, 120),
+            _ => return Err(AdapterError::InvalidConfig),
+        };
         let bounded = |value: Option<&OsStr>, default, min, max| {
             let value = match value {
                 None => default,
@@ -66,22 +65,60 @@ impl Profile {
 mod tests {
     use super::*;
     fn parse(mode: &str, rss: Option<&str>, idle: Option<&str>) -> Result<Profile, AdapterError> {
-        Profile::parse(Some(OsStr::new(mode)), rss.map(OsStr::new), idle.map(OsStr::new))
+        Profile::parse(
+            Some(OsStr::new(mode)),
+            rss.map(OsStr::new),
+            idle.map(OsStr::new),
+        )
     }
     #[test]
     fn profile_off_by_default_and_invalid_fail_closed() {
-        assert_eq!(Profile::parse(None, None, None), Err(AdapterError::Disabled));
+        assert_eq!(
+            Profile::parse(None, None, None),
+            Err(AdapterError::Disabled)
+        );
         assert_eq!(parse("off", None, None), Err(AdapterError::Disabled));
         assert_eq!(parse("full", None, None), Err(AdapterError::InvalidConfig));
-        assert_eq!(parse("managed-low", Some("769"), None), Err(AdapterError::InvalidConfig));
-        assert_eq!(parse("managed-full", None, Some("121")), Err(AdapterError::InvalidConfig));
-        assert_eq!(parse("managed-low", Some("0"), None), Err(AdapterError::InvalidConfig));
-        assert_eq!(parse("managed-full", Some("abc"), None), Err(AdapterError::InvalidConfig));
+        assert_eq!(
+            parse("managed-low", Some("769"), None),
+            Err(AdapterError::InvalidConfig)
+        );
+        assert_eq!(
+            parse("managed-full", None, Some("121")),
+            Err(AdapterError::InvalidConfig)
+        );
+        assert_eq!(
+            parse("managed-low", Some("0"), None),
+            Err(AdapterError::InvalidConfig)
+        );
+        assert_eq!(
+            parse("managed-full", Some("abc"), None),
+            Err(AdapterError::InvalidConfig)
+        );
     }
     #[test]
     fn explicit_bounded_profiles() {
-        assert_eq!(parse("managed-low", None, None).unwrap(), Profile{rss_mib:640,idle_secs:20,low:true});
-        assert_eq!(parse("managed-full", None, None).unwrap(), Profile{rss_mib:2048,idle_secs:90,low:false});
-        assert_eq!(parse("managed-full",Some("3072"),Some("120")).unwrap().rss_mib,3072);
+        assert_eq!(
+            parse("managed-low", None, None).unwrap(),
+            Profile {
+                rss_mib: 640,
+                idle_secs: 20,
+                low: true
+            }
+        );
+        assert_eq!(
+            parse("managed-full", None, None).unwrap(),
+            Profile {
+                rss_mib: 2048,
+                idle_secs: 90,
+                low: false
+            }
+        );
+        assert_eq!(
+            parse("managed-full", Some("3072"), Some("120"))
+                .unwrap()
+                .rss_mib,
+            3072
+        );
     }
 }

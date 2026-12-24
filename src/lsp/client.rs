@@ -10,6 +10,7 @@
 //! Resource/authorization policies for a running language server (including
 //! its possible child processes) belong to the adapter and host sandbox.
 
+use super::watchdog::{ResourceFailure, Trip, Watchdog};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -96,6 +97,10 @@ pub enum LspError {
     Closed,
     #[error("another language server process is still active")]
     Busy,
+    #[error("language server exceeded sampled RSS budget")]
+    ResourceLimit,
+    #[error("language server process-tree resource census unavailable")]
+    ResourceUnavailable,
     #[error("language server capability unavailable")]
     Unsupported,
     // Never expose untrusted server error messages, data, or source.
@@ -103,6 +108,14 @@ pub enum LspError {
     Remote(i64),
 }
 
+impl From<ResourceFailure> for LspError {
+    fn from(failure: ResourceFailure) -> Self {
+        match failure {
+            ResourceFailure::Limit => Self::ResourceLimit,
+            ResourceFailure::Unobservable => Self::ResourceUnavailable,
+        }
+    }
+}
 /// An allowlist, not an arbitrary JSON-RPC command interface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Query {
@@ -377,11 +390,36 @@ impl Drop for ProcessPermit {
     }
 }
 
-struct OwnedChild(Option<(Child, ProcessPermit)>);
+struct OwnedChild {
+    child: Option<(Child, ProcessPermit)>,
+    watchdog: Option<Watchdog>,
+    trip: Trip,
+}
 
 impl OwnedChild {
+    fn new(child: Child, permit: ProcessPermit, rss_mib: u64) -> Result<Self, LspError> {
+        let pid = child.id();
+        let mut owned = Self {
+            child: Some((child, permit)),
+            watchdog: None,
+            trip: Trip::default(),
+        };
+        owned.watchdog = Some(Watchdog::start(pid, rss_mib, owned.trip.clone())?);
+        Ok(owned)
+    }
+    #[cfg(test)]
+    fn unmonitored(child: Option<(Child, ProcessPermit)>) -> Self {
+        Self {
+            child,
+            watchdog: None,
+            trip: Trip::default(),
+        }
+    }
     fn kill_and_reap(&mut self) {
-        let Some((mut child, permit)) = self.0.take() else {
+        // Disarm synchronizes with the watchdog's signal gate first.
+        // The worker can finish scanning but cannot signal after reap.
+        drop(self.watchdog.take());
+        let Some((mut child, permit)) = self.child.take() else {
             return;
         };
         // The process group was created at spawn. Signal it before reaping
@@ -541,13 +579,14 @@ impl Client {
         initialize_params: Value,
         configuration: Value,
         limits: Limits,
+        rss_mib: u64,
     ) -> Result<Self, LspError> {
         let limits = limits.validate()?;
         // Reject oversized/invalid inputs before a process is started.
         Self::validate_initialize(&initialize_params, &configuration, limits)?;
         let permit = ProcessPermit::take()?;
-        let mut child = OwnedChild(Some((server.spawn()?, permit)));
-        let (process, _) = child.0.as_mut().ok_or(LspError::Closed)?;
+        let mut child = OwnedChild::new(server.spawn()?, permit, rss_mib)?;
+        let (process, _) = child.child.as_mut().ok_or(LspError::Closed)?;
         let input = process.stdout.take().ok_or(LspError::Closed)?;
         let output = process.stdin.take().ok_or(LspError::Closed)?;
         let transport = Transport::start(input, output, limits)?;
@@ -603,7 +642,19 @@ impl Client {
             .ok_or(LspError::Protocol("initialize missing capabilities"))?;
         client.capabilities = caps.clone();
         client.send_notification("initialized", json!({}), deadline)?;
+        client.check_resource()?;
         Ok(client)
+    }
+
+    pub(super) fn resource_trip(&self) -> Trip {
+        self.child.trip.clone()
+    }
+
+    fn check_resource(&self) -> Result<(), LspError> {
+        self.child
+            .trip
+            .failure()
+            .map_or(Ok(()), |failure| Err(failure.into()))
     }
 
     pub fn capabilities(&self) -> &Value {
@@ -630,6 +681,7 @@ impl Client {
     }
 
     fn transport(&self) -> Result<&Transport, LspError> {
+        self.check_resource()?;
         self.transport.as_ref().ok_or(LspError::Closed)
     }
 
@@ -683,6 +735,7 @@ impl Client {
             self.transport()?;
             self.poll_ready_inner(deadline)
         });
+        let result = self.check_resource().and(result);
         match result {
             Ok(ready) => {
                 self.rust_analyzer_ready_accepted = ready;
@@ -765,6 +818,7 @@ impl Client {
         }
         let deadline = self.deadline(timeout)?;
         let result = self.send_notification(kind.method(), params, deadline);
+        let result = self.check_resource().and(result);
         if result.is_err() {
             self.abort();
         }
@@ -857,6 +911,7 @@ impl Client {
                 "edit acknowledgement message budget exceeded",
             ))
         })();
+        let result = self.check_resource().and(result);
         if result.is_err() {
             self.abort();
         }
@@ -871,7 +926,8 @@ impl Client {
     ) -> Result<Value, LspError> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(LspError::Closed)?;
-        let mut result = self.exchange(method, params, id, deadline);
+        let result = self.exchange(method, params, id, deadline);
+        let mut result = self.check_resource().and(result);
         if self.require_rust_analyzer_ready
             && method != "shutdown"
             && let Err(status) = self.rust_analyzer_status.check()
@@ -1111,7 +1167,7 @@ mod tests {
                 .read_line(&mut line)
                 .unwrap();
             let helper: u32 = line.trim().parse().unwrap();
-            let mut owned = OwnedChild(Some((child, permit)));
+            let mut owned = OwnedChild::unmonitored(Some((child, permit)));
             owned.kill_and_reap();
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
@@ -1198,7 +1254,7 @@ mod tests {
         let capture = Capture::default();
         let transport = Transport::start(reader, capture.clone(), limits).unwrap();
         let client = Client::initialize(
-            OwnedChild(None),
+            OwnedChild::unmonitored(None),
             transport,
             json!({"workspaceFolders":[{"uri":"file:///demo","name":"demo"}]}),
             json!({"rust-analyzer":{"cargo":{"buildScripts":{"enable":false}}}}),
@@ -1725,8 +1781,14 @@ mod tests {
             limits,
         )
         .unwrap();
-        let mut client =
-            Client::initialize(OwnedChild(None), transport, json!({}), json!({}), limits).unwrap();
+        let mut client = Client::initialize(
+            OwnedChild::unmonitored(None),
+            transport,
+            json!({}),
+            json!({}),
+            limits,
+        )
+        .unwrap();
         stalled.store(true, std::sync::atomic::Ordering::Release);
         assert!(matches!(
             client.poll_rust_analyzer_ready(Duration::from_millis(100)),
@@ -1882,8 +1944,14 @@ mod tests {
             limits,
         )
         .unwrap();
-        let mut client =
-            Client::initialize(OwnedChild(None), transport, json!({}), json!({}), limits).unwrap();
+        let mut client = Client::initialize(
+            OwnedChild::unmonitored(None),
+            transport,
+            json!({}),
+            json!({}),
+            limits,
+        )
+        .unwrap();
         stalled.store(true, std::sync::atomic::Ordering::Release);
         let before = Instant::now();
         assert!(matches!(

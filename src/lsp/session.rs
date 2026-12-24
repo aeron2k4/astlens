@@ -191,6 +191,29 @@ impl<S> SessionManager<S> {
         self.lock().state(now)
     }
 
+    /// Inspect an idle stored process before expiry or reselection can
+    /// discard its sticky resource trip. Active reservations own their
+    /// process and report independently. Preserve the original workspace
+    /// cooldown before terminating the process.
+    pub fn retire_failed_idle<E>(
+        &self,
+        now: Instant,
+        check: impl FnOnce(&S) -> Option<E>,
+    ) -> Option<E> {
+        let mut inner = self.lock();
+        let error = inner.slot.as_ref()?.value.as_ref().and_then(check)?;
+        if let Some(identity) = inner.identity.clone() {
+            inner.cooldown_for(identity, now);
+        }
+        inner.retire();
+        inner.vacant = if inner.identity.is_some() {
+            SessionState::Stopped
+        } else {
+            SessionState::Disabled
+        };
+        Some(error)
+    }
+
     /// Reserve the only process slot. Simultaneous calls see Starting instead
     /// of launching duplicates. A permit may not spawn twice.
     pub fn start(&self, now: Instant) -> Result<Reservation<S>, SessionState> {
@@ -216,6 +239,7 @@ impl<S> SessionManager<S> {
         });
         Ok(Reservation::new(
             self.clone(),
+            inner.identity.clone().expect("selected workspace"),
             stamp,
             None,
             SessionState::Starting,
@@ -241,6 +265,7 @@ impl<S> SessionManager<S> {
             return Err(state);
         }
         let busy_until = now + inner.limits.busy;
+        let identity = inner.identity.clone().expect("selected workspace");
         let slot = inner.slot.as_mut().expect("session slot missing");
         let Some(value) = slot.value.take() else {
             return Err(SessionState::Busy);
@@ -251,6 +276,7 @@ impl<S> SessionManager<S> {
         }
         Ok(Reservation::new(
             self.clone(),
+            identity,
             slot.stamp,
             Some(value),
             slot.phase,
@@ -305,10 +331,7 @@ impl<S> Inner<S> {
         self.vacant
     }
 
-    fn cooldown(&mut self, now: Instant) {
-        let Some(identity) = self.identity.clone() else {
-            return;
-        };
+    fn cooldown_for(&mut self, identity: SessionIdentity, now: Instant) {
         let until = now + self.limits.cooldown;
         self.cooldowns
             .retain(|(key, expiry)| now < *expiry && !key.same_workspace(&identity));
@@ -333,6 +356,7 @@ impl<S> Inner<S> {
 /// destroys its process before clearing the slot.
 pub struct Reservation<S> {
     manager: SessionManager<S>,
+    identity: SessionIdentity,
     stamp: SessionStamp,
     value: Option<S>,
     phase: SessionState,
@@ -343,6 +367,7 @@ pub struct Reservation<S> {
 impl<S> Reservation<S> {
     fn new(
         manager: SessionManager<S>,
+        identity: SessionIdentity,
         stamp: SessionStamp,
         value: Option<S>,
         phase: SessionState,
@@ -350,6 +375,7 @@ impl<S> Reservation<S> {
     ) -> Self {
         Self {
             manager,
+            identity,
             stamp,
             value,
             phase,
@@ -510,14 +536,14 @@ impl<S> Reservation<S> {
     /// A stale owner cannot penalize the newly selected workspace.
     pub fn resource_failure(self, now: Instant) {
         let mut inner = self.manager.lock();
-        if inner.identity.is_some()
-            && self.stamp.epoch == inner.epoch
-            && inner
-                .slot
-                .as_ref()
-                .is_some_and(|slot| slot.stamp == self.stamp)
+        if inner
+            .slot
+            .as_ref()
+            .is_some_and(|slot| slot.stamp == self.stamp)
         {
-            inner.cooldown(now);
+            // A concurrent root switch must not erase a trip on the old
+            // process, nor apply its cooldown to the newly selected root.
+            inner.cooldown_for(self.identity.clone(), now);
         }
     }
 }

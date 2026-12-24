@@ -286,7 +286,11 @@ fn ensure_reaper() -> bool {
                     let service = service();
                     // Preserve lock order authority -> lifecycle.
                     if let Ok(mut authority) = service.authority.try_lock() {
-                        let state = service.manager.reap(Instant::now());
+                        let now = Instant::now();
+                        service
+                            .manager
+                            .retire_failed_idle(now, RustSession::resource_error);
+                        let state = service.manager.reap(now);
                         // A Ready owned idle process has no in-flight reply.
                         // Preserve its queued events for exclusive checkout
                         // classification. Other states remain fail-closed.
@@ -311,6 +315,9 @@ fn ensure_reaper() -> bool {
 pub fn clear_idle_session() {
     if let Some(service) = SERVICE.get() {
         service.epoch.fetch_add(1, Ordering::AcqRel);
+        service
+            .manager
+            .retire_failed_idle(Instant::now(), RustSession::resource_error);
         service.manager.select(None);
         if let Ok(mut authority) = service.authority.try_lock() {
             *authority = None;
@@ -366,7 +373,8 @@ pub struct RustLease {
     resumed_warming: bool,
     synchronized_edit: bool,
     state: LeaseState,
-    resource_failed: bool,
+    resource_failed: Option<AdapterError>,
+    trip: Trip,
 }
 impl RustLease {
     pub fn checkout(scope: &Path, source: &Path, deadline: Instant) -> Result<Self, AdapterError> {
@@ -378,6 +386,12 @@ impl RustLease {
             TryLockError::WouldBlock => AdapterError::Busy,
             TryLockError::Poisoned(_) => AdapterError::Transport,
         })?;
+        if let Some(error) = service
+            .manager
+            .retire_failed_idle(Instant::now(), RustSession::resource_error)
+        {
+            return Err(error);
+        }
         let epoch = service.epoch.load(Ordering::Acquire);
         let trusted = TrustedConfig::from_env(scope).inspect_err(|_| {
             service.manager.select(None);
@@ -455,8 +469,12 @@ impl RustLease {
                         // failure retires this process and drops authority;
                         // the next call must establish a fresh generation.
                         if let Err(error) = result {
-                            service.manager.invalidate_if(candidate.stamp());
-                            drop(candidate);
+                            if is_resource_failure(error) {
+                                candidate.resource_failure(Instant::now());
+                            } else {
+                                service.manager.invalidate_if(candidate.stamp());
+                                drop(candidate);
+                            }
                             service.manager.select(None);
                             *cached = None;
                             return Err(error);
@@ -509,7 +527,7 @@ impl RustLease {
             let session = match RustSession::start_with(config, server, deadline) {
                 Ok(session) => session,
                 Err(error) => {
-                    if matches!(error, AdapterError::Timeout | AdapterError::Transport) {
+                    if is_resource_failure(error) {
                         start.resource_failure(Instant::now());
                     }
                     return Err(error);
@@ -544,9 +562,15 @@ impl RustLease {
         let session = reservation
             .session_mut(Instant::now())
             .ok_or(AdapterError::Stale)?;
+        if let Some(error) = session.resource_error() {
+            reservation.resource_failure(Instant::now());
+            return Err(error);
+        }
         if session.is_closed() {
+            reservation.resource_failure(Instant::now());
             return Err(AdapterError::Transport);
         }
+        let trip = session.resource_trip();
         session.deadline = deadline;
         session.definitions = 0;
         session.check_ready_on_query = true;
@@ -558,7 +582,8 @@ impl RustLease {
             resumed_warming,
             synchronized_edit,
             state: LeaseState::Warming,
-            resource_failed: false,
+            resource_failed: None,
+            trip,
         })
     }
     pub fn reused(&self) -> bool {
@@ -606,12 +631,18 @@ impl RustLease {
         byte_offset: usize,
         deadline: Instant,
     ) -> Result<(DefinitionOutcome, Option<i32>), AdapterError> {
-        let result = self.definition_inner(path, source, byte_offset, deadline);
+        let result = if let Some(error) = trip_error(&self.trip) {
+            Err(error)
+        } else {
+            self.definition_inner(path, source, byte_offset, deadline)
+        };
+        let result = trip_error(&self.trip).map_or(result, Err);
         self.state.observe(&result);
-        self.resource_failed |= matches!(
-            &result,
-            Err(AdapterError::Timeout | AdapterError::Transport)
-        );
+        if let Err(error) = result.as_ref()
+            && is_resource_failure(*error)
+        {
+            self.resource_failed = Some(*error);
+        }
         result
     }
     fn definition_inner(
@@ -665,9 +696,9 @@ impl RustLease {
     /// Every semantic edge must be discarded on failure, even when endpoint
     /// bytes match, because an unseen module may have changed.
     pub fn finish(mut self, healthy: bool, deadline: Instant) -> Result<(), AdapterError> {
-        if self.resource_failed {
+        if let Some(error) = trip_error(&self.trip).or(self.resource_failed) {
             self.reservation.resource_failure(Instant::now());
-            return Err(AdapterError::Transport);
+            return Err(error);
         }
         remaining(deadline)?;
         if !self.fresh() {
@@ -679,15 +710,31 @@ impl RustLease {
         }
         let ready = self.state == LeaseState::Healthy;
         if ready {
-            self.reservation
+            let result = self
+                .reservation
                 .session_mut(Instant::now())
                 .ok_or(AdapterError::Stale)?
                 .client
-                .wait_for_rust_analyzer_ready(remaining(deadline)?)?;
+                .wait_for_rust_analyzer_ready(remaining(deadline)?)
+                .map_err(AdapterError::from);
+            if let Err(error) = trip_error(&self.trip).map_or(result, Err) {
+                if is_resource_failure(error) {
+                    self.reservation.resource_failure(Instant::now());
+                }
+                return Err(error);
+            }
+        }
+        if let Some(error) = trip_error(&self.trip) {
+            self.reservation.resource_failure(Instant::now());
+            return Err(error);
         }
         if !self.fresh() {
             self.invalidate();
             return Err(AdapterError::Stale);
+        }
+        if let Some(error) = trip_error(&self.trip) {
+            self.reservation.resource_failure(Instant::now());
+            return Err(error);
         }
         if self.reservation.release(Instant::now(), ready) {
             Ok(())

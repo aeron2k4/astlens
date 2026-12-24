@@ -15,6 +15,7 @@ use super::position::{
     workspace_file_uri,
 };
 use super::watch::{KnownDocument, regular_identity};
+use super::watchdog::{ResourceFailure, Trip};
 use crate::index::{stamp::FileStamp, worktree::WorktreeRoot};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -29,8 +30,8 @@ use std::time::{Duration, Instant};
 mod pool;
 #[path = "profile.rs"]
 mod profile;
-use profile::Profile;
 pub use pool::{RustLease, clear_idle_session};
+use profile::Profile;
 
 #[path = "definition.rs"]
 mod definition;
@@ -80,6 +81,10 @@ pub enum AdapterError {
     SourceLimit,
     #[error("language-server query budget exceeded")]
     QueryLimit,
+    #[error("sampled language-server RSS limit exceeded")]
+    ResourceLimit,
+    #[error("language-server resource census unavailable")]
+    ResourceUnavailable,
     #[error("invalid language-server response")]
     InvalidResponse,
     #[error("language-server transport failed")]
@@ -103,16 +108,35 @@ impl AdapterError {
             Self::InvalidPosition => "invalid_position",
             Self::SourceLimit => "source_limit",
             Self::QueryLimit => "query_limit",
+            Self::ResourceLimit => "resource_limit",
+            Self::ResourceUnavailable => "resource_unavailable",
             Self::InvalidResponse => "invalid_response",
             Self::Transport => "transport",
         }
     }
 }
 
+fn trip_error(trip: &Trip) -> Option<AdapterError> {
+    trip.failure().map(|failure| match failure {
+        ResourceFailure::Limit => AdapterError::ResourceLimit,
+        ResourceFailure::Unobservable => AdapterError::ResourceUnavailable,
+    })
+}
+fn is_resource_failure(error: AdapterError) -> bool {
+    matches!(
+        error,
+        AdapterError::ResourceLimit
+            | AdapterError::ResourceUnavailable
+            | AdapterError::Timeout
+            | AdapterError::Transport
+    )
+}
 impl From<LspError> for AdapterError {
     fn from(error: LspError) -> Self {
         match error {
             LspError::Timeout => Self::Timeout,
+            LspError::ResourceLimit => Self::ResourceLimit,
+            LspError::ResourceUnavailable => Self::ResourceUnavailable,
             LspError::EditVersionUnconfirmed => Self::EditVersionUnconfirmed,
             LspError::EditReadinessUnconfirmed => Self::EditReadinessUnconfirmed,
             LspError::Unsupported => Self::Unsupported,
@@ -564,7 +588,13 @@ impl RustSession {
             max_request_timeout: remaining(deadline)?,
             ..Limits::default()
         };
-        let client = Client::launch(server, params, configuration, limits)?;
+        let client = Client::launch(
+            server,
+            params,
+            configuration,
+            limits,
+            Profile::enabled()?.rss_mib,
+        )?;
         remaining(deadline)?;
         if !client.supports(Query::Definition) {
             return Err(AdapterError::Unsupported);
@@ -588,6 +618,12 @@ impl RustSession {
 
     pub fn is_closed(&self) -> bool {
         self.client.is_closed()
+    }
+    fn resource_trip(&self) -> Trip {
+        self.client.resource_trip()
+    }
+    fn resource_error(&self) -> Option<AdapterError> {
+        trip_error(&self.resource_trip())
     }
 
     fn close_document(&mut self, doc: OpenDocument, deadline: Instant) -> Result<(), AdapterError> {
