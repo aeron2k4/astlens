@@ -595,4 +595,19 @@ mod tests {
         assert_eq!(q.mask("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango").count_ones(), MAX_TERMS as u32);
         assert!(TaskQuery::new("the and the").is_err());
     }
+    #[test]
+    fn short_technical_terms_compounds_rarity_and_focus_stem_survive() {
+        let q = TaskQuery::new("A long task description concerning inconsistent behavior and changing results with a specific io_queue build_map focus after cache reuse").unwrap();
+        assert_ne!(q.anchor_mask("io_queue build_map"), 0);
+        assert_eq!(q.mask("io queue map"), q.mask("io_queue map"));
+        assert!(q.mask("io queue map").count_ones() >= 3);
+        let q = TaskQuery::new("focus timestamp").unwrap();
+        assert_eq!(q.mask("focus"), q.mask("focused"));
+        let mut stats = TaskStats::default();
+        for _ in 0..9 {
+            stats.observe(q.mask("focus"));
+        }
+        stats.observe(q.mask("focus timestamp"));
+        assert!(stats.weights(&q)[1] > stats.weights(&q)[0]);
+    }
 }

@@ -285,8 +285,10 @@ Start with the narrowest operation that returns enough code to act on. Use
 `get_context` with `mode: "task"` first for bug reports and concrete tasks:
 pass the symptom and distinctive technical keywords instead of guessing
 function names or reading the whole file. It ranks AST definitions using
-lexical term coverage and co-occurrence in names, signatures, paths, and
-bodies. This is heuristic, not semantic binding or root-cause proof.
+lexical term rarity within the scanned scope, compound identifier anchors,
+path/name affinity and co-occurrence in signatures and bodies. Invalid directory,
+kind or regex errors are reported individually; valid sibling queries continue,
+while unauthorized scopes or root changes fail closed. This is heuristic, not semantic binding or root-cause proof.
 Candidates are bounded and large definitions return **explicitly labeled
 partial excerpts** with exact numbered source, signature and full declaration
 range. Reuse an exact excerpt for `replace_text` or batch any missing exact

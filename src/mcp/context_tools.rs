@@ -583,7 +583,7 @@ impl ContextOutput {
         } else {
             "[signature omitted: oversized]"
         };
-        for radius in (0usize..=8).rev() {
+        for radius in (0usize..=14).rev() {
             let first = focus.saturating_sub(radius).max(sym.start_line);
             let last = focus.saturating_add(radius).min(sym.end_line);
             let mut section = format!(
@@ -1372,15 +1372,11 @@ mod tests {
             out.contains("3\tplain marker") && out.contains("nearby lines"),
             "{out}"
         );
-        assert!(
-            ws.get_context(
-                &serde_json::from_value(
-                    serde_json::json!({"queries":[{"query":"[","mode":"regex"}]})
-                )
-                .unwrap()
-            )
-            .is_err()
+        let bad = search(
+            &ws,
+            serde_json::json!({"queries":[{"query":"[","mode":"regex"}]}),
         );
+        assert!(bad.contains("invalid or oversized regex pattern"), "{bad}");
     }
 
     #[test]
@@ -1569,14 +1565,13 @@ mod tests {
             serde_json::json!({"queries":[{"mode":"task","query":"stale exact"}]}),
         );
         assert!(out.contains("incomplete search"), "{out}");
+        let bad = search(
+            &ws,
+            serde_json::json!({"queries":[{"mode":"task","query":"a the and"}]}),
+        );
         assert!(
-            ws.get_context(
-                &serde_json::from_value(
-                    serde_json::json!({"queries":[{"mode":"task","query":"a the and"}]})
-                )
-                .unwrap()
-            )
-            .is_err()
+            bad.contains("task query needs nontrivial technical keywords"),
+            "{bad}"
         );
         let out = search(
             &ws,
@@ -1616,5 +1611,75 @@ mod tests {
         assert!(out.note(almost_full));
         assert!(!out.task_body(&path, "a.rs", &file, sym, &query, hit));
         assert!(out.finish().contains("omitted by budget"));
+    }
+    #[test]
+    fn context_bad_siblings_do_not_discard_valid_queries_but_scope_escape_fails() {
+        let (_root, ws) = fixture();
+        let out = search(
+            &ws,
+            serde_json::json!({"queries":[
+                {"query":"exact","dir":"a.rs"},
+                {"query":"missing","dir":"nonexistent"},
+                {"query":"[","mode":"regex"},
+                {"query":"exact","kind":"made_up"},
+                {"query":"marker","mode":"text","kind":"function"},
+                {"query":"common","dir":"a.rs","kind":"method"},
+                {"query":"helper","dir":"b.rs"}
+            ]}),
+        );
+        assert!(
+            out.contains("fn exact()") && out.contains("fn helper()"),
+            "{out}"
+        );
+        assert!(
+            out.contains("query 2 invalid: dir missing or unreadable"),
+            "{out}"
+        );
+        assert!(
+            out.contains("query 3 invalid: invalid or oversized regex pattern"),
+            "{out}"
+        );
+        assert!(
+            out.contains("query 4 invalid: unknown symbol kind"),
+            "{out}"
+        );
+        assert!(out.contains("query 5 invalid: kind applies only"), "{out}");
+        assert!(out.contains("ambiguous"), "{out}");
+        let outside = tempfile::tempdir().unwrap();
+        let params = serde_json::from_value(serde_json::json!({"queries":[
+            {"query":"exact","dir":"a.rs"},
+            {"query":"secret","dir":outside.path()}
+        ]}))
+        .unwrap();
+        assert!(ws.get_context(&params).is_err());
+    }
+
+    #[test]
+    fn task_affinity_keeps_code_compounds_and_downweights_prose_constants() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        fs::create_dir(dir.join("queue")).unwrap();
+        fs::write(dir.join("queue/worker.rs"), "fn reject_full() { let limit = io_queue.capacity(); let timeout = deadline(); if limit == 0 { cancel_pending(timeout); } }").unwrap();
+        fs::write(dir.join("instructions.rs"), "const HELP: &str = \"io_queue capacity timeout deadline reject pending cancellation limit worker bounded\";").unwrap();
+        for i in 0..5 {
+            fs::write(
+                dir.join(format!("common{i}.rs")),
+                "fn ordinary() { let _ = capacity(); }",
+            )
+            .unwrap();
+        }
+        let ws = Workspace::new(dir).unwrap();
+        let query = "Please identify and fix the task regression: io_queue full capacity timeout deadline cancellation pending worker reject";
+        let out = search(
+            &ws,
+            serde_json::json!({"queries":[{"mode":"task","query":query}],"limit":1}),
+        );
+        assert!(out.contains("fn reject_full()"), "{out}");
+        assert!(!out.contains("const HELP"), "{out}");
+        let constants = search(
+            &ws,
+            serde_json::json!({"queries":[{"mode":"task","query":query,"kind":"constant"}],"limit":1}),
+        );
+        assert!(constants.contains("const HELP"), "{constants}");
     }
 }

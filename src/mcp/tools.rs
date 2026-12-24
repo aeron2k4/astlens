@@ -2370,7 +2370,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Find relevant code and read it together. For a symptom or issue, first use mode task with concrete task description/keywords (lexical name, signature, path and body ranking; bounded exact bodies or clearly labeled excerpts). Pass queries [{query,dir?,kind?,mode?}], symbol (default), text or regex for known clues. Shared max_tokens (default 4000), 1–8 queries, 3 candidates each (limit max 5). Results are candidates, not semantic bindings. Optional include_references adds syntax-only locators in selected files.",
+        description = "Find relevant code and read it together. For a symptom or issue, first use mode task with concrete task description/keywords (bounded lexical ranking using technical terms, identifier anchors, scoped rarity, names, signatures, paths and body co-occurrence; exact bodies or clearly labeled excerpts). Pass queries [{query,dir?,kind?,mode?}], symbol (default), text or regex for known clues. Shared max_tokens (default 4000), 1–8 queries, 3 candidates each (limit max 5). Invalid dir/kind/pattern statuses are per query; unauthorized scopes fail closed. Results are candidates, not semantic bindings. Optional include_references adds syntax-only locators in selected files.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
