@@ -11,3 +11,5 @@ pub mod rust;
 pub mod workspace;
 
 pub mod session;
+
+mod watch;

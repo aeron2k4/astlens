@@ -361,12 +361,16 @@ static PROCESS_ACTIVE: AtomicBool = AtomicBool::new(false);
 struct ProcessPermit;
 impl ProcessPermit {
     fn take() -> Result<Self, LspError> {
-        PROCESS_ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self).map_err(|_| LspError::Busy)
+        PROCESS_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self)
+            .map_err(|_| LspError::Busy)
     }
 }
 impl Drop for ProcessPermit {
-    fn drop(&mut self) { PROCESS_ACTIVE.store(false, Ordering::Release); }
+    fn drop(&mut self) {
+        PROCESS_ACTIVE.store(false, Ordering::Release);
+    }
 }
 
 struct OwnedChild(Option<(Child, ProcessPermit)>);
@@ -393,14 +397,15 @@ impl OwnedChild {
             // Keep the process gate until asynchronous reaping succeeds.
             // A failed spawn/wait must never allow a duplicate process.
             std::mem::forget(permit);
-            let _ = thread::Builder::new().name("astlens-lsp-reap".into())
+            let _ = thread::Builder::new()
+                .name("astlens-lsp-reap".into())
                 .spawn(move || {
-                    if child.wait().is_ok() { PROCESS_ACTIVE.store(false, Ordering::Release); }
+                    if child.wait().is_ok() {
+                        PROCESS_ACTIVE.store(false, Ordering::Release);
+                    }
                 });
         }
     }
-
-
 }
 
 impl Drop for OwnedChild {
@@ -989,31 +994,50 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
-            let mut child = Command::new("/bin/sh").args(["-c", "sleep 30 & echo $!"])
-                .process_group(0).stdout(Stdio::piped()).spawn().unwrap();
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "sleep 30 & echo $!"])
+                .process_group(0)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
             let mut line = String::new();
-            BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
             let helper: u32 = line.trim().parse().unwrap();
             let mut owned = OwnedChild(Some((child, permit)));
             owned.kill_and_reap();
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
-                let running = std::fs::read_to_string(format!("/proc/{helper}/stat"))
-                    .is_ok_and(|stat| stat.rsplit_once(") ").is_some_and(|(_, rest)| {
-                        !matches!(rest.as_bytes().first(), Some(b'Z' | b'X'))
-                    }));
-                if !running { break; }
-                assert!(Instant::now() < deadline, "helper survived group termination");
+                let running =
+                    std::fs::read_to_string(format!("/proc/{helper}/stat")).is_ok_and(|stat| {
+                        stat.rsplit_once(") ").is_some_and(|(_, rest)| {
+                            !matches!(rest.as_bytes().first(), Some(b'Z' | b'X'))
+                        })
+                    });
+                if !running {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "helper survived group termination"
+                );
                 thread::sleep(Duration::from_millis(10));
             }
             loop {
-                if let Ok(new_permit) = ProcessPermit::take() { drop(new_permit); break; }
+                if let Ok(new_permit) = ProcessPermit::take() {
+                    drop(new_permit);
+                    break;
+                }
                 assert!(Instant::now() < deadline, "gate did not release after reap");
                 thread::sleep(Duration::from_millis(10));
             }
         }
         #[cfg(not(target_os = "linux"))]
-        { drop(permit); ProcessPermit::take().unwrap(); }
+        {
+            drop(permit);
+            ProcessPermit::take().unwrap();
+        }
     }
 
     fn frame(value: &Value) -> Vec<u8> {

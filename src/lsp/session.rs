@@ -174,14 +174,18 @@ impl<S> SessionManager<S> {
 
     pub fn invalidate_if(&self, stamp: SessionStamp) {
         let mut inner = self.lock();
-        if inner.slot.as_ref().is_some_and(|slot| slot.stamp == stamp)
-            && inner.epoch == stamp.epoch {
+        if inner.slot.as_ref().is_some_and(|slot| slot.stamp == stamp) && inner.epoch == stamp.epoch
+        {
             inner.retire();
-            if inner.identity.is_some() { inner.vacant = SessionState::Stale; }
+            if inner.identity.is_some() {
+                inner.vacant = SessionState::Stale;
+            }
         }
     }
 
-    pub fn has_slot(&self) -> bool { self.lock().slot.is_some() }
+    pub fn has_slot(&self) -> bool {
+        self.lock().slot.is_some()
+    }
 
     pub fn reap(&self, now: Instant) -> SessionState {
         self.lock().state(now)
@@ -375,7 +379,9 @@ impl<S> Reservation<S> {
     /// Readiness after synchronization is not semantic readiness.
     pub fn begin_indexing(&mut self, now: Instant) -> bool {
         let mut inner = self.manager.lock();
-        if self.value.is_none() || !inner.current(self.stamp, now) { return false; }
+        if self.value.is_none() || !inner.current(self.stamp, now) {
+            return false;
+        }
         let until = now + inner.limits.startup;
         let slot = inner.slot.as_mut().expect("session slot missing");
         if self.phase == SessionState::Busy {
@@ -389,7 +395,9 @@ impl<S> Reservation<S> {
     /// Promote the exclusive reservation only after confirmed readiness.
     pub fn mark_ready(&mut self, now: Instant) -> bool {
         let mut inner = self.manager.lock();
-        if self.value.is_none() || !inner.current(self.stamp, now) { return false; }
+        if self.value.is_none() || !inner.current(self.stamp, now) {
+            return false;
+        }
         let until = now + inner.limits.busy;
         let slot = inner.slot.as_mut().expect("session slot missing");
         if self.phase == SessionState::Indexing {
@@ -456,8 +464,13 @@ impl<S> Reservation<S> {
     /// A stale owner cannot penalize the newly selected workspace.
     pub fn resource_failure(self, now: Instant) {
         let mut inner = self.manager.lock();
-        if inner.identity.is_some() && self.stamp.epoch == inner.epoch
-            && inner.slot.as_ref().is_some_and(|slot| slot.stamp == self.stamp) {
+        if inner.identity.is_some()
+            && self.stamp.epoch == inner.epoch
+            && inner
+                .slot
+                .as_ref()
+                .is_some_and(|slot| slot.stamp == self.stamp)
+        {
             inner.cooldown(now);
         }
     }
