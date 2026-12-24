@@ -1,5 +1,6 @@
 //! Workspace-wide freshness fence established before metadata; independent
-//! of AST sample. Any event or watch loss invalidates the generation.
+//! of AST sample. Active events and watch loss invalidate the generation;
+//! one completed idle edit may be classified only against known open inodes.
 //! Inotify is not a filesystem transaction; validate endpoint bytes too.
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -322,7 +323,8 @@ mod linux {
                     return IdleEdit::Invalid;
                 }
                 changed = Some(path);
-                closed |= flags.contains(ReadFlags::CLOSE_WRITE);
+                if flags.contains(ReadFlags::MODIFY) { closed = false; }
+                if flags.contains(ReadFlags::CLOSE_WRITE) { closed = true; }
             }
             IdleEdit::Invalid
         }
@@ -357,6 +359,23 @@ mod linux {
             fs::write(&unseen, "fn d() {}").unwrap();
             assert_eq!(watch.idle_edit(&[known]), IdleEdit::Invalid);
             assert!(!watch.quiet());
+        }
+
+        #[test]
+        fn later_unclosed_modify_invalidates_even_after_earlier_close() {
+            use std::io::Write;
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let source = root.join("known.rs");
+            fs::write(&source, "fn a() {}").unwrap();
+            let known = KnownDocument { path: source.clone(), identity: file_identity(&source).unwrap() };
+            let Some(mut watch) = fence(&root) else { return; };
+            fs::write(&source, "fn b() {}").unwrap();
+            let mut writer = fs::OpenOptions::new().write(true).open(&source).unwrap();
+            writer.write_all(b"fn c() {}").unwrap();
+            writer.flush().unwrap();
+            assert_eq!(watch.idle_edit(&[known]), IdleEdit::Invalid);
+            drop(writer);
         }
 
         #[test]

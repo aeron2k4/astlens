@@ -14,6 +14,9 @@ use super::position::{
     Position, PositionEncoding, PositionRange, byte_to_position, path_to_file_uri,
     workspace_file_uri,
 };
+use super::watch::{KnownDocument, regular_identity};
+use crate::index::{stamp::FileStamp, worktree::WorktreeRoot};
+use std::io::Read;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -58,6 +61,8 @@ pub enum AdapterError {
     Unsupported,
     #[error("language-server workspace generation is no longer fresh")]
     Stale,
+    #[error("retained language-server edit was not version-confirmed")]
+    UnconfirmedEdit,
     #[error("invalid source position")]
     InvalidPosition,
     #[error("source document exceeds language-server limit")]
@@ -81,6 +86,7 @@ impl AdapterError {
             Self::Warming => "warming",
             Self::Unsupported => "unsupported",
             Self::Stale => "stale",
+            Self::UnconfirmedEdit => "edit_unconfirmed",
             Self::InvalidPosition => "invalid_position",
             Self::SourceLimit => "source_limit",
             Self::QueryLimit => "query_limit",
@@ -337,9 +343,46 @@ fn document_change(sync: SyncKind, old_end: Position, source: &str) -> Value {
 
 struct OpenDocument {
     uri: String,
+    known: KnownDocument,
     digest: [u8; 32],
     end: Position,
     version: i32,
+}
+
+struct PendingEdit {
+    document: OpenDocument,
+    old_end: Position,
+    source: String,
+}
+
+fn read_open_snapshot(root: &Path, path: &Path, deadline: Instant)
+    -> Result<(String, KnownDocument), AdapterError> {
+    remaining(deadline)?;
+    let relative = path.strip_prefix(root).map_err(|_| AdapterError::InvalidWorkspace)?;
+    if path.canonicalize().ok().as_deref() != Some(path) {
+        return Err(AdapterError::InvalidWorkspace);
+    }
+    let anchor = WorktreeRoot::new(root).ok_or(AdapterError::InvalidWorkspace)?;
+    let mut file = anchor.open_for_verified_read(relative).ok_or(AdapterError::InvalidWorkspace)?;
+    let meta = file.metadata().map_err(|_| AdapterError::Stale)?;
+    let identity = regular_identity(&meta).ok_or(AdapterError::Stale)?;
+    let before = FileStamp::from_metadata(&meta).map_err(|_| AdapterError::Stale)?;
+    if before.len > MAX_SOURCE_BYTES as u64 { return Err(AdapterError::SourceLimit); }
+    let mut bytes = Vec::new();
+    file.by_ref().take(MAX_SOURCE_BYTES as u64 + 1).read_to_end(&mut bytes)
+        .map_err(|_| AdapterError::Stale)?;
+    remaining(deadline)?;
+    if bytes.len() as u64 != before.len
+        || FileStamp::from_metadata(&file.metadata().map_err(|_| AdapterError::Stale)?)
+            .map_err(|_| AdapterError::Stale)? != before
+    { return Err(AdapterError::Stale); }
+    let current = anchor.open(relative).ok_or(AdapterError::Stale)?;
+    let current_meta = current.metadata().map_err(|_| AdapterError::Stale)?;
+    if regular_identity(&current_meta) != Some(identity)
+        || FileStamp::from_metadata(&current_meta).map_err(|_| AdapterError::Stale)? != before
+    { return Err(AdapterError::Stale); }
+    let source = String::from_utf8(bytes).map_err(|_| AdapterError::Stale)?;
+    Ok((source, KnownDocument {path: path.to_owned(), identity}))
 }
 
 #[derive(Default)]
@@ -421,6 +464,7 @@ impl RustSession {
                 "workspace": {"configuration": true, "workspaceFolders": true, "applyEdit": false},
                 "textDocument": {
                     "synchronization": {"dynamicRegistration": false},
+                    "publishDiagnostics": {"versionSupport": true},
                     "definition": {"dynamicRegistration": false, "linkSupport": true}
                 }
             },
@@ -473,42 +517,56 @@ impl RustSession {
         Ok(())
     }
 
-    fn sync_document(
-        &mut self,
-        uri: &str,
-        source: &str,
-        deadline: Instant,
-    ) -> Result<bool, AdapterError> {
-        let digest: [u8; 32] = Sha256::digest(source.as_bytes()).into();
-        if self.open.touch(uri, digest) {
-            return Ok(false);
-        }
-        let end = byte_to_position(source, source.len(), self.encoding)
-            .ok_or(AdapterError::InvalidPosition)?;
+    fn known_documents(&self) -> Vec<KnownDocument> {
+        self.open.0.iter().map(|doc| doc.known.clone()).collect()
+    }
+
+    fn allocate_version(&mut self) -> Result<i32, AdapterError> {
         let version = self.next_document_version;
         self.next_document_version = version.checked_add(1).ok_or(AdapterError::SourceLimit)?;
-        if let Some(doc) = self.open.take_uri(uri) {
-            debug_assert!(version > doc.version);
-            let change = document_change(self.sync, doc.end, source);
-            self.client.document(
-                DocumentNotification::DidChange,
-                json!({"textDocument":{"uri":uri,"version":version},"contentChanges":[change]}),
-                remaining(deadline)?,
-            )?;
-        } else {
-            if let Some(doc) = self.open.evict_for(uri) {
-                self.close_document(doc, deadline)?;
-            }
-            self.client.document(DocumentNotification::DidOpen,
-                json!({"textDocument":{"uri":uri,"languageId":"rust","version":version,"text":source}}),
-                remaining(deadline)?)?;
-        }
-        self.open.push(OpenDocument {
-            uri: uri.to_owned(),
-            digest,
-            end,
-            version,
-        });
+        Ok(version)
+    }
+
+    fn capture_idle_edit(&mut self, path: &Path, deadline: Instant) -> Result<PendingEdit, AdapterError> {
+        let uri = path_to_file_uri(path).ok_or(AdapterError::InvalidWorkspace)?;
+        let old = self.open.take_uri(&uri).ok_or(AdapterError::Stale)?;
+        let (source, known) = read_open_snapshot(&self.root, path, deadline)?;
+        if known != old.known { return Err(AdapterError::Stale); }
+        let end = byte_to_position(&source, source.len(), self.encoding).ok_or(AdapterError::InvalidPosition)?;
+        let digest = Sha256::digest(source.as_bytes()).into();
+        let version = self.allocate_version()?;
+        debug_assert!(version > old.version);
+        Ok(PendingEdit { document: OpenDocument { uri, known, digest, end, version }, old_end: old.end, source })
+    }
+
+    fn apply_idle_edit(&mut self, edit: PendingEdit, deadline: Instant) -> Result<(), AdapterError> {
+        let doc = edit.document;
+        let change = document_change(self.sync, edit.old_end, &edit.source);
+        self.client.confirm_document_change(&doc.uri, doc.version, change, remaining(deadline)?)
+            .map_err(|_| AdapterError::UnconfirmedEdit)?;
+        let (current, known) = read_open_snapshot(&self.root, &doc.known.path, deadline)?;
+        let digest: [u8; 32] = Sha256::digest(current.as_bytes()).into();
+        if known != doc.known || digest != doc.digest { return Err(AdapterError::Stale); }
+        self.open.push(doc);
+        self.pending_since = None;
+        Ok(())
+    }
+
+    fn sync_document(&mut self, path: &Path, uri: &str, source: &str, deadline: Instant) -> Result<bool, AdapterError> {
+        let digest: [u8; 32] = Sha256::digest(source.as_bytes()).into();
+        if self.open.touch(uri, digest) { return Ok(false); }
+        // Changes to an already open document require the classified idle
+        // path and version acknowledgement, never caller-supplied stale bytes.
+        if self.open.0.iter().any(|doc| doc.uri == uri) { return Err(AdapterError::Stale); }
+        let (actual, known) = read_open_snapshot(&self.root, path, deadline)?;
+        if actual != source { return Err(AdapterError::Stale); }
+        let end = byte_to_position(source, source.len(), self.encoding).ok_or(AdapterError::InvalidPosition)?;
+        let version = self.allocate_version()?;
+        if let Some(doc) = self.open.evict_for(uri) { self.close_document(doc, deadline)?; }
+        self.client.document(DocumentNotification::DidOpen,
+            json!({"textDocument":{"uri":uri,"languageId":"rust","version":version,"text":source}}),
+            remaining(deadline)?)?;
+        self.open.push(OpenDocument { uri: uri.to_owned(), known, digest, end, version });
         Ok(true)
     }
 
@@ -544,7 +602,7 @@ impl RustSession {
             .ok_or(AdapterError::InvalidWorkspace)?;
         workspace_file_uri(&self.root, &uri).ok_or(AdapterError::InvalidWorkspace)?;
 
-        if self.sync_document(&uri, source, deadline)? || self.check_ready_on_query {
+        if self.sync_document(path, &uri, source, deadline)? || self.check_ready_on_query {
             // Even unchanged open documents require a fresh readiness poll
             // at the start of each lease to drain queued status changes.
             self.check_ready_on_query = false;
@@ -606,6 +664,7 @@ mod tests {
             let uri = format!("file:///file{i}.rs");
             assert!(open.evict_for(&uri).is_none());
             open.push(OpenDocument {
+                known: KnownDocument {path: PathBuf::from(&uri), identity: (0,i as u64)},
                 uri,
                 digest: [i as u8; 32],
                 end: Position {
@@ -621,6 +680,7 @@ mod tests {
         assert_eq!(evicted.uri, "file:///file1.rs");
         open.push(OpenDocument {
             uri: "file:///new.rs".into(),
+            known: KnownDocument {path: PathBuf::from("new.rs"), identity: (0,17)},
             digest: [17; 32],
             end: Position {
                 line: 0,
@@ -636,6 +696,7 @@ mod tests {
         assert_eq!(replaced.digest, [0; 32]);
         open.push(OpenDocument {
             uri: replaced.uri,
+            known: replaced.known,
             digest: [99; 32],
             end: Position {
                 line: 0,
