@@ -361,6 +361,11 @@ busy, backoff, invalid position/response and other bounded failures are
 explicit statuses; never choose a candidate just because it is first.
 A unique validated source-level definition is not proof of runtime dispatch,
 nor support for all generated, macro or virtual definitions.
+A small bounded exact-byte syntax LRU (four entries, 16 MiB estimated
+weight) avoids repeated parsing of unchanged files. It retains no semantic
+answers or authority and is cleared on observed root/session retirement.
+Same-file source/target declarations share a syntax snapshot, then current
+bytes, identity and workspace generation are rechecked after the RPC.
 The direct tool uses the same single analyzer and trust/freshness checks as
 hybrid map, with a five-second request deadline for startup, synchronization, one
 query and validation; filesystem operations can exceed a deadline. The default AST tools do not start it.

@@ -292,14 +292,15 @@ impl SyntaxCache {
 }
 static SYNTAX_CACHE: OnceLock<Mutex<SyntaxCache>> = OnceLock::new();
 pub(super) fn clear_syntax_cache() {
-    if let Some(cache) = SYNTAX_CACHE.get()
-        && let Ok(mut cache) = cache.try_lock()
-    {
-        *cache = SyntaxCache::default();
+    if let Some(cache) = SYNTAX_CACHE.get() {
+        *cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = SyntaxCache::default();
     }
 }
 fn parse_cached(source: &str, deadline: Instant) -> Result<Arc<DefinitionSyntax>, AdapterError> {
     remaining(deadline)?;
+    let epoch = semantic_epoch();
     let cache = SYNTAX_CACHE.get_or_init(|| Mutex::new(SyntaxCache::default()));
     if let Ok(mut cache) = cache.try_lock()
         && let Some(hit) = cache.get(source)
@@ -326,7 +327,9 @@ fn parse_cached(source: &str, deadline: Instant) -> Result<Arc<DefinitionSyntax>
         symbols,
         weight,
     });
-    if let Ok(mut cache) = cache.try_lock() {
+    if let Ok(mut cache) = cache.try_lock()
+        && semantic_epoch() == epoch
+    {
         cache.insert(Arc::clone(&syntax));
     }
     remaining(deadline)?;
