@@ -85,6 +85,8 @@ pub enum AdapterError {
     ResourceLimit,
     #[error("language-server resource census unavailable")]
     ResourceUnavailable,
+    #[error("language-server descendant escaped process group; launch quarantined")]
+    ResourceEscape,
     #[error("invalid language-server response")]
     InvalidResponse,
     #[error("language-server transport failed")]
@@ -110,6 +112,7 @@ impl AdapterError {
             Self::QueryLimit => "query_limit",
             Self::ResourceLimit => "resource_limit",
             Self::ResourceUnavailable => "resource_unavailable",
+            Self::ResourceEscape => "resource_escape",
             Self::InvalidResponse => "invalid_response",
             Self::Transport => "transport",
         }
@@ -120,6 +123,7 @@ fn trip_error(trip: &Trip) -> Option<AdapterError> {
     trip.failure().map(|failure| match failure {
         ResourceFailure::Limit => AdapterError::ResourceLimit,
         ResourceFailure::Unobservable => AdapterError::ResourceUnavailable,
+        ResourceFailure::EscapedDescendant => AdapterError::ResourceEscape,
     })
 }
 fn is_resource_failure(error: AdapterError) -> bool {
@@ -127,6 +131,7 @@ fn is_resource_failure(error: AdapterError) -> bool {
         error,
         AdapterError::ResourceLimit
             | AdapterError::ResourceUnavailable
+            | AdapterError::ResourceEscape
             | AdapterError::Timeout
             | AdapterError::Transport
     )
@@ -137,6 +142,7 @@ impl From<LspError> for AdapterError {
             LspError::Timeout => Self::Timeout,
             LspError::ResourceLimit => Self::ResourceLimit,
             LspError::ResourceUnavailable => Self::ResourceUnavailable,
+            LspError::ResourceEscape => Self::ResourceEscape,
             LspError::EditVersionUnconfirmed => Self::EditVersionUnconfirmed,
             LspError::EditReadinessUnconfirmed => Self::EditReadinessUnconfirmed,
             LspError::Unsupported => Self::Unsupported,

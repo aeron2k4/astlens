@@ -10,7 +10,7 @@
 //! Resource/authorization policies for a running language server (including
 //! its possible child processes) belong to the adapter and host sandbox.
 
-use super::watchdog::{ResourceFailure, Trip, Watchdog};
+use super::watchdog::{ResourceFailure, Trip, Watchdog, quarantined};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -101,6 +101,10 @@ pub enum LspError {
     ResourceLimit,
     #[error("language server process-tree resource census unavailable")]
     ResourceUnavailable,
+    #[error(
+        "language server descendant escaped its owned process group; further launches disabled"
+    )]
+    ResourceEscape,
     #[error("language server capability unavailable")]
     Unsupported,
     // Never expose untrusted server error messages, data, or source.
@@ -113,6 +117,7 @@ impl From<ResourceFailure> for LspError {
         match failure {
             ResourceFailure::Limit => Self::ResourceLimit,
             ResourceFailure::Unobservable => Self::ResourceUnavailable,
+            ResourceFailure::EscapedDescendant => Self::ResourceEscape,
         }
     }
 }
@@ -378,6 +383,9 @@ static PROCESS_ACTIVE: AtomicBool = AtomicBool::new(false);
 struct ProcessPermit;
 impl ProcessPermit {
     fn take() -> Result<Self, LspError> {
+        if quarantined() {
+            return Err(LspError::ResourceEscape);
+        }
         PROCESS_ACTIVE
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| Self)

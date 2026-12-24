@@ -3,12 +3,19 @@
 //! A missing/broken observation is fail-closed. Only the owned, unreaped
 //! group leader's PID can be signaled; disarm before any child wait/reap.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+static QUARANTINED: AtomicBool = AtomicBool::new(false);
+pub(super) fn quarantined() -> bool {
+    QUARANTINED.load(Ordering::Acquire)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) enum ResourceFailure {
     Limit = 1,
     Unobservable = 2,
+    EscapedDescendant = 3,
 }
 #[derive(Clone, Default)]
 pub(super) struct Trip(Arc<AtomicU8>);
@@ -17,6 +24,7 @@ impl Trip {
         match self.0.load(Ordering::Acquire) {
             1 => Some(ResourceFailure::Limit),
             2 => Some(ResourceFailure::Unobservable),
+            3 => Some(ResourceFailure::EscapedDescendant),
             _ => None,
         }
     }
@@ -85,7 +93,11 @@ mod linux {
         // comm is an arbitrary byte string; numeric fields are ASCII.
         parse(pid, &String::from_utf8_lossy(&bytes)).ok_or(io::ErrorKind::InvalidData.into())
     }
-    fn census(leader: Stat, page_size: u64) -> Result<u64, ResourceFailure> {
+    fn census(
+        leader: Stat,
+        page_size: u64,
+        known: &mut HashMap<u32, u64>,
+    ) -> Result<u64, ResourceFailure> {
         let invalid = ResourceFailure::Unobservable;
         let deadline = Instant::now() + SCAN_BUDGET;
         let mut procs = HashMap::new();
@@ -107,6 +119,15 @@ mod linux {
                         || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) => {}
                 Err(_) => return Err(invalid),
             }
+        }
+        // Previously seen group members may have been reparented. Check
+        // identity, not PID alone, before treating a new group as escape.
+        if known.iter().any(|(pid, start)| {
+            procs
+                .get(pid)
+                .is_some_and(|p| p.start == *start && p.group != leader.pid)
+        }) {
+            return Err(ResourceFailure::EscapedDescendant);
         }
         let head = procs.get(&leader.pid).ok_or(invalid)?;
         if head.group != leader.pid || head.start != leader.start || head.dead {
@@ -139,7 +160,7 @@ mod linux {
                 continue;
             }
             if procs.get(&pid).is_none_or(|p| p.group != leader.pid) {
-                return Err(invalid);
+                return Err(ResourceFailure::EscapedDescendant);
             }
             if let Some(children) = children.get(&pid) {
                 queue.extend(children);
@@ -153,6 +174,13 @@ mod linux {
         {
             return Err(invalid);
         }
+        // Retain only currently observed group identities. Bounded by the
+        // same census cap, and reused PIDs do not inherit authority.
+        *known = procs
+            .values()
+            .filter(|p| p.group == leader.pid)
+            .map(|p| (p.pid, p.start))
+            .collect();
         Ok(rss)
     }
 
@@ -186,8 +214,9 @@ mod linux {
             thread::Builder::new()
                 .name("astlens-lsp-rss".into())
                 .spawn(move || {
+                    let mut known = HashMap::new();
                     loop {
-                        let failure = match census(leader, page_size) {
+                        let failure = match census(leader, page_size, &mut known) {
                             Ok(rss) if rss > limit => Some(ResourceFailure::Limit),
                             Ok(_) => None,
                             Err(error) => Some(error),
@@ -199,6 +228,13 @@ mod linux {
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                             {
+                                if failure == ResourceFailure::EscapedDescendant {
+                                    // A trusted peer violated group ownership. We
+                                    // cannot safely signal an arbitrary escaped
+                                    // process; prevent another launch in this MCP
+                                    // process instead of accumulating peers.
+                                    QUARANTINED.store(true, Ordering::Release);
+                                }
                                 trip.set(failure);
                                 let _ = rustix::process::kill_process_group(
                                     group,
