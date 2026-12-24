@@ -143,6 +143,7 @@ async fn mcp_session_over_jsonrpc() {
             "codebase_map",
             "find_definition",
             "find_references",
+            "get_context",
             "get_file_outline",
             "git_status",
             "insert_symbol",

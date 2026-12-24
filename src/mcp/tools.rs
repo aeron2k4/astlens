@@ -33,7 +33,7 @@ use crate::libraries;
 
 #[path = "context_tools.rs"]
 mod context_tools;
-pub use context_tools::ReadSymbolsParams;
+pub use context_tools::{GetContextParams, ReadSymbolsParams};
 
 const DEFAULT_MAX_TOKENS: usize = 4000;
 const DEFAULT_MAP_TOKENS: usize = 2000;
@@ -2370,6 +2370,14 @@ impl AstLens {
     }
 
     #[tool(
+        description = "Combine symbol or text discovery and exact source reads in one call. Pass queries [{query,dir?,kind?,mode?}], mode symbol (default), text or regex. Shared max_tokens (default 4000), up to 8 queries, 3 candidates each (limit max 5). Ambiguous/incomplete results are explicitly labeled. Optional include_references adds syntax-only locators in selected files.",
+        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn get_context(&self, Parameters(p): Parameters<GetContextParams>) -> Result<String, String> {
+        self.run(move |ws| ws.get_context(&p)).await
+    }
+
+    #[tool(
         description = "Read exact numbered source for a batch of up to 20 symbols across files in one call. Pass items [{path,name,line?}] and a shared max_tokens budget (default 4000). Returns missing/ambiguous/budget statuses and complete bodies that fit. Prefer for multi-file navigation.",
         annotations(
             read_only_hint = true,
@@ -2690,7 +2698,7 @@ impl ServerHandler for AstLens {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "AST-aware code navigation. Start in an unfamiliar codebase with codebase_map, \
+                "AST-aware code navigation. Start with get_context when you have symbol names or text clues; batch cross-file reads with read_symbols. Use codebase_map when the codebase is unfamiliar, \
                  which shows the symbols the rest of the code uses most. Prefer get_file_outline \
                  and search_symbols to locate code, read_symbol to read one or several definitions, read_lines for a range of \
                  lines such as a compiler error's, and read_file_pruned to read a whole file \

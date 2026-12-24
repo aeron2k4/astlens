@@ -142,7 +142,7 @@ impl Workspace {
     fn context_open(&self, state: &RootState, path: &Path) -> Result<std::fs::File> {
         self.ensure_context_root(state)?;
         let anchor = if path.starts_with(&state.path) {
-            &state.path
+            state.path.clone()
         } else {
             self.external_libraries(&state.path)
                 .into_iter()
@@ -150,8 +150,8 @@ impl Workspace {
                 .max_by_key(|dir| dir.components().count())
                 .context("path escapes the context read scope")?
         };
-        let relative = path.strip_prefix(anchor)?;
-        let tree = WorktreeRoot::new_canonical(anchor)
+        let relative = path.strip_prefix(&anchor)?;
+        let tree = WorktreeRoot::new_canonical(&anchor)
             .context("context read scope moved or cannot be pinned")?;
         tree.open_for_verified_read(relative)
             .context("cannot open a confined context file")
@@ -246,6 +246,313 @@ impl Workspace {
                     "… {} more candidates omitted\n",
                     matches.len() - MAX_SYMBOL_MATCHES
                 ));
+            }
+        }
+        self.ensure_context_root(&state)?;
+        Ok(out.finish())
+    }
+}
+
+use crate::ast::parser::Lang;
+use crate::index::{cache::content_digest, names::Query, stamp::FileStamp};
+use std::io::Read;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextQueryMode {
+    #[default]
+    Symbol,
+    Text,
+    Regex,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ContextQuery {
+    /// Symbol name/fragment or text pattern.
+    pub query: String,
+    /// Optional readable directory or file.
+    pub dir: Option<String>,
+    /// Symbol kind restriction, for symbol mode only.
+    pub kind: Option<SymbolKind>,
+    #[serde(default)]
+    pub mode: ContextQueryMode,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetContextParams {
+    /// 1–8 queries, in desired order.
+    pub queries: Vec<ContextQuery>,
+    /// Candidates per query (default 3, maximum 5).
+    pub limit: Option<usize>,
+    /// Shared estimated token budget (default 4000, 256–16000).
+    pub max_tokens: Option<usize>,
+    /// Include bounded syntax-only identifier evidence in selected files.
+    #[serde(default)]
+    pub include_references: bool,
+}
+
+enum Matcher {
+    Symbol(Query),
+    Text(regex::Regex),
+}
+
+#[derive(Clone)]
+struct Candidate {
+    path: PathBuf,
+    digest: [u8; 32],
+    score: u8,
+    line: usize,
+    offset: usize, // symbol index or text byte location
+}
+
+struct Search {
+    matcher: Matcher,
+    kind: Option<SymbolKind>,
+    best: Vec<Candidate>,
+    matches: usize,
+    skipped: usize,
+    partial: bool,
+}
+
+impl Search {
+    fn record(&mut self, candidate: Candidate, limit: usize) {
+        self.matches += 1;
+        let idx = self.best.partition_point(|c| {
+            (c.score, &c.path, c.line, c.offset)
+                <= (candidate.score, &candidate.path, candidate.line, candidate.offset)
+        });
+        if idx < limit {
+            self.best.insert(idx, candidate);
+            self.best.truncate(limit);
+        }
+    }
+}
+
+fn context_text(mut handle: std::fs::File) -> Result<String> {
+    let before = handle.metadata()?;
+    let stamp = FileStamp::from_metadata(&before)?;
+    if !before.is_file() || stamp.len > text::MAX_FILE_BYTES {
+        bail!("not a bounded regular file");
+    }
+    let mut bytes = Vec::new();
+    (&mut handle).take(text::MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != stamp.len
+        || FileStamp::from_metadata(&handle.metadata()?)? != stamp
+        || bytes.iter().take(8192).any(|b| *b == 0)
+    {
+        bail!("file changed or binary");
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
+impl ContextOutput {
+    fn nearby(&mut self, path: &Path, display: &str, source: &str, line: usize) {
+        let first = line.saturating_sub(3).max(1);
+        let last = line.saturating_add(3);
+        let mut section = format!("// {display}:{line} [text hit; nearby lines]\n");
+        let mut end = first;
+        for (i, text) in source.lines().enumerate().skip(first - 1).take(last - first + 1) {
+            end = i + 1;
+            if text.len().saturating_add(section.len()) > self.remaining() {
+                self.note(format!("… nearby lines omitted by budget: {display}:{line}\n"));
+                return;
+            }
+            let _ = writeln!(section, "{}\t{text}", i + 1);
+        }
+        if self.seen.insert((path.to_owned(), usize::MAX - first, usize::MAX - end)) {
+            self.note(section);
+        } else {
+            self.note(format!("… nearby lines already included: {display}:{line}\n"));
+        }
+    }
+
+    fn references(&mut self, file: &CachedFile, sym: &Symbol, display: &str) {
+        // Only note syntax in the selected file. Do not claim binding.
+        let hits = parser::identifier_occurrences(&file.parsed, &file.source, &sym.name);
+        let locators: Vec<_> = hits.iter()
+            .filter(|hit| hit.line != sym.start_line)
+            .take(3)
+            .map(|hit| format!("{display}:{}:{}", hit.line, hit.column + 1))
+            .collect();
+        if !locators.is_empty() {
+            self.note(format!("… identifier candidates (selected file only; not resolved references): {}\n", locators.join(", ")));
+        }
+    }
+}
+
+impl Workspace {
+    pub fn get_context(&self, params: &GetContextParams) -> Result<String> {
+        if params.queries.is_empty() || params.queries.len() > 8 {
+            bail!("pass 1–8 queries");
+        }
+        let state = self.root_state();
+        let mut groups: Vec<(PathBuf, Vec<usize>)> = Vec::new();
+        let mut searches = Vec::new();
+        for (i, query) in params.queries.iter().enumerate() {
+            if query.query.trim().is_empty() || query.query.len() > MAX_CONTEXT_QUERY_BYTES {
+                bail!("query {} must contain 1–512 bytes of nonblank text", i + 1);
+            }
+            let scope = if let Some(dir) = &query.dir {
+                if dir.len() > MAX_CONTEXT_PATH_BYTES || dir.trim().is_empty() {
+                    bail!("invalid directory in query {}", i + 1);
+                }
+                self.resolve_read_in(&state.path, dir)?
+            } else {
+                self.require_scoped_root(&state)?;
+                state.path.clone()
+            };
+            if let Some((_, indexes)) = groups.iter_mut().find(|(path, _)| path == &scope) {
+                indexes.push(i);
+            } else {
+                groups.push((scope, vec![i]));
+            }
+            let matcher = match query.mode {
+                ContextQueryMode::Symbol => Matcher::Symbol(Query::new(query.query.trim())),
+                ContextQueryMode::Text | ContextQueryMode::Regex => {
+                    if query.kind.is_some() {
+                        bail!("kind applies only to symbol queries");
+                    }
+                    let pattern = match query.mode {
+                        ContextQueryMode::Text => regex::escape(&query.query),
+                        _ => query.query.clone(),
+                    };
+                    Matcher::Text(regex::RegexBuilder::new(&pattern)
+                        .multi_line(true)
+                        .crlf(true)
+                        .size_limit(MAX_REGEX_BYTES)
+                        .build()?)
+                }
+            };
+            searches.push(Search {
+                matcher, kind: query.kind, best: Vec::new(), matches: 0, skipped: 0, partial: false,
+            });
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let limit = params.limit.unwrap_or(3).clamp(1, 5);
+        let mut remaining_files = self.max_files.min(20_000);
+
+        for (scope, indexes) in groups {
+            self.ensure_context_root(&state)?;
+            let mut files = if scope.is_file() {
+                vec![scope.clone()]
+            } else {
+                self.cache.list_inventory(&scope, remaining_files.saturating_add(1))
+                    .into_iter().map(|p| scope.join(p)).collect()
+            };
+            files.sort();
+            let mut partial = files.len() > remaining_files;
+            files.truncate(remaining_files);
+            for path in files {
+                if Instant::now() >= deadline {
+                    partial = true;
+                    break;
+                }
+                remaining_files -= 1;
+                if !path.starts_with(&scope) {
+                    partial = true;
+                    continue;
+                }
+                let supported = Lang::from_path(&path).is_some();
+                if supported && indexes.iter().any(|&i| matches!(searches[i].matcher, Matcher::Symbol(_))) {
+                    let names = self.context_open(&state, &path)
+                        .and_then(|handle| Ok(self.cache.verified_symbol_names(&path, handle)?));
+                    for &i in &indexes {
+                        let search = &mut searches[i];
+                        let Matcher::Symbol(query) = &search.matcher else { continue };
+                        let Ok((names, digest)) = &names else {
+                            search.skipped += 1;
+                            continue;
+                        };
+                        search.partial |= names.incomplete();
+                        // Only retain the best limit hits, not all names in the file.
+                        let mut candidates = names.matches(query, search.kind)
+                            .map(|(offset, score, line)| (score, line, offset))
+                            .collect::<Vec<_>>();
+                        candidates.sort_unstable();
+                        search.matches += candidates.len().saturating_sub(limit);
+                        for (score, line, offset) in candidates.into_iter().take(limit) {
+                            search.record(Candidate {
+                                path: path.clone(), digest: *digest, score, line, offset,
+                            }, limit);
+                        }
+                    }
+                }
+                if indexes.iter().any(|&i| matches!(searches[i].matcher, Matcher::Text(_))) {
+                    let raw = self.context_open(&state, &path).and_then(context_text);
+                    for &i in &indexes {
+                        let search = &mut searches[i];
+                        let Matcher::Text(pattern) = &search.matcher else { continue };
+                        let Ok(raw) = &raw else {
+                            search.skipped += 1;
+                            continue;
+                        };
+                        // Bound per-file match enumeration, including zero-width regexes.
+                        let digest = content_digest(raw.as_bytes());
+                        let hits: Vec<_> = pattern.find_iter(raw).take(65)
+                            .map(|m| m.start()).collect();
+                        search.partial |= hits.len() > 64;
+                        let mut last_line = 0;
+                        for offset in hits.into_iter().take(64) {
+                            let line = line_number(raw, offset);
+                            if line == last_line { continue; }
+                            last_line = line;
+                            search.record(Candidate { path: path.clone(), digest,
+                                score: u8::from(!supported), line, offset,
+                            }, limit);
+                        }
+                    }
+                }
+            }
+            for i in indexes { searches[i].partial |= partial; }
+        }
+
+        let mut out = ContextOutput::new(params.max_tokens);
+        for (query, search) in params.queries.iter().zip(searches) {
+            self.ensure_context_root(&state)?;
+            out.note(format!("// query {:?}: {}{} candidate(s){}\n",
+                query.query, if search.partial { "at least " } else { "" }, search.matches,
+                if search.matches > 1 { " (ambiguous; not resolved)" } else { "" }));
+            if search.partial || search.skipped > 0 {
+                out.note(format!("… incomplete search (file/time/match/AST bounds; {} unreadable/oversized files); narrow scope before relying on absence\n", search.skipped));
+            }
+            if search.matches > search.best.len() {
+                out.note(format!("… {} additional candidates omitted by limit\n", search.matches - search.best.len()));
+            }
+            for candidate in search.best {
+                if out.remaining() == 0 { out.omitted += 1; continue; }
+                let display = self.display_in(&state.path, &candidate.path);
+                let snapshot = Lang::from_path(&candidate.path)
+                    .and_then(|_| self.context_snapshot(&state, &candidate.path).ok());
+                if let Some(file) = snapshot.as_ref().filter(|f| content_digest(f.source.as_bytes()) == candidate.digest) {
+                    let selected = match search.matcher {
+                        Matcher::Symbol(_) => file.parsed.symbols.get(candidate.offset)
+                            .filter(|s| s.start_line == candidate.line),
+                        Matcher::Text(_) => file.parsed.symbols.iter().filter(|s|
+                            s.kind.is_callable() && s.start_byte <= candidate.offset && candidate.offset < s.end_byte)
+                            .min_by_key(|s| s.end_byte - s.start_byte),
+                    };
+                    if let Some(sym) = selected {
+                        if file.parsed.incomplete || file.parsed.has_errors {
+                            out.note(format!("… {display}: partial/error-recovered AST\n"));
+                        }
+                        let included = out.body(&candidate.path, &display, file, sym);
+                        if params.include_references && included {
+                            out.references(file, sym, &display);
+                        }
+                        if included || matches!(search.matcher, Matcher::Symbol(_)) { continue; }
+                    }
+                }
+                if matches!(search.matcher, Matcher::Text(_)) {
+                    let raw = self.context_open(&state, &candidate.path).and_then(context_text);
+                    if let Ok(raw) = raw
+                        && content_digest(raw.as_bytes()) == candidate.digest
+                    {
+                        out.nearby(&candidate.path, &display, &raw, candidate.line);
+                        continue;
+                    }
+                }
+                out.note(format!("… candidate changed or unreadable: {display}:{}; retry\n", candidate.line));
             }
         }
         self.ensure_context_root(&state)?;
