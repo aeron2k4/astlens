@@ -313,7 +313,7 @@ pub struct GetContextParams {
 }
 
 enum Matcher {
-    Symbol(Query),
+    Symbol(Box<Query>),
     Text(regex::Regex),
 }
 
@@ -473,7 +473,9 @@ impl Workspace {
                 groups.push((scope, vec![i]));
             }
             let matcher = match query.mode {
-                ContextQueryMode::Symbol => Matcher::Symbol(Query::new(query.query.trim())),
+                ContextQueryMode::Symbol => {
+                    Matcher::Symbol(Box::new(Query::new(query.query.trim())))
+                }
                 ContextQueryMode::Text | ContextQueryMode::Regex => {
                     if query.kind.is_some() {
                         bail!("kind applies only to symbol queries");
