@@ -320,38 +320,72 @@ dispatch or resolve every relation; the first line reports coverage and fallback
 Larger hybrid maps reserve a bounded prefix for representative symbols in
 verified connected files and show a few definition relationships within the
 same token budget; small maps keep the ordinary score order.
-No LSP process starts unless **both** environment variables configure the exact
-trusted workspace and an absolute executable, and the request opts in:
+No LSP process starts unless the request explicitly opts in and the user
+provides a canonical trusted root, direct analyzer binary, Cargo and rustc
+from the same approved toolchain, and a dedicated, configuration-free Cargo
+home. The current freshness fence is Linux-only on supported local
+filesystems; other platforms fall back to AST.
 
 ```sh
 export ASTLENS_LSP_TRUSTED_ROOT="$(pwd -P)"
 export ASTLENS_LSP_RUST_ANALYZER="$(rustup which rust-analyzer)"
+export ASTLENS_LSP_CARGO="$(rustup which cargo)"
+export ASTLENS_LSP_RUSTC="$(rustup which rustc)"
+export ASTLENS_LSP_CARGO_HOME="$(mktemp -d)"
 ```
 
 Then call `codebase_map` with `{"mode":"hybrid","focus":["src/main.rs"]}`.
-Only one session may run concurrently in a process; each map samples at most
-64 call sites in up to eight selected Rust files, with a bounded enrichment
-deadline. A healthy analyzer may stay warm for a bounded 45-second idle period
-only when the complete trusted root inventory and configuration match; other
-scopes and discovered nested Cargo/toolchain projects start a transient session.
-If initial indexing is still pending at the request deadline, the map returns
-AST fallback (`warming`) without issuing an unready definition query. An
-eligible analyzer can continue indexing during that same bounded idle period;
-the next request must verify readiness and the key again. No repeated probes
-or extra semantic requests are sent automatically.
-A matching idle analyzer may keep up to eight synchronized source documents
-(512 KiB each, at most 4 MiB of source text). Every reused workspace key and
-document content digest is checked, readiness is polled before a new map's
-first query, and definition answers are requested fresh. No semantic edges
-are cached across calls. The analyzer's index is not a transactional snapshot
-of external dependencies.
-Missing, busy, unsupported, timed-out or ambiguous LSP
-results fall back to AST candidates; the default output and AST cache are
-unchanged. No LSP edits or arbitrary server commands are applied. Use only on
-projects you trust: rust-analyzer can invoke tooling, and disabling build
-scripts/procedural macros and check-on-save does not sandbox a language server.
-Analyzer background indexing/priming is limited to two workers; its entire
-process memory is not a hard portable RAM cap.
+The approved workspace is resolved using bounded offline Cargo metadata.
+Workspace members/targets must remain inside the trusted root; unknown
+nonmember local dependency graphs and custom configuration fail closed.
+The dedicated Cargo home needs any dependencies required for offline tooling.
+Registry contents and other trusted toolchain internals are not transactional.
+
+Only one analyzer may run in the process, including while an old child awaits
+reaping. Each map samples at most 64 call sites in up to eight selected Rust
+files, bounded by its enrichment deadline. A healthy analyzer may stay warm
+for 45 seconds of idle time independently of AST inventory or selected file
+scope. A bounded recursive inotify fence covers the trusted workspace before
+metadata is captured. New directories, changes to even unsampled source
+files, root switches, trust/config changes, event overflow and watch loss
+retire the generation. Unsupported/incomplete coverage falls back to AST.
+This fence is not a filesystem transaction: mmap and mount changes may not
+generate ordinary file events.
+
+If indexing remains pending, the map returns AST fallback without issuing an
+unready query. A bounded startup lifetime can span subsequent calls. Requests
+validate authority, synchronize exact bytes with increasing document versions,
+and poll readiness before querying. At most eight source documents
+(512 KiB each) stay open. Endpoints are revalidated against their exact AST
+snapshot and all semantic evidence discarded if the generation is stale at
+final validation. No semantic edges are cached across calls.
+
+Ordinary disk edits still retire the analyzer immediately by default. The
+strict experimental path is separately enabled with
+`ASTLENS_LSP_INCREMENTAL_EDITS=1`; an idle analyzer may then retain its process
+for a completed in-place edit to one already-open regular Rust source inode. Checkout exclusively advances
+the generation, reads and verifies confined actual bytes, sends a monotonic
+document version, and requires an exact versioned diagnostic notification
+followed by a fresh ready status. Cached readiness alone is not sufficient.
+A missing version acknowledgement/readiness, unexpected edit, multiple
+changed files, atomic replacement, topology/config/trust change, watch
+overflow, or any change during active work retires the generation. This
+strict path is conditional on the trusted server supplying both signals;
+not all rust-analyzer versions/workloads do, and it may fall back/restart.
+In the actual tested rust-analyzer 1.101.0 fixture, the exact version
+acknowledgement was missing, so the experimental path failed closed; there
+is no claimed retained-edit speedup for that peer. The default avoids
+the extra acknowledgement wait. A future version-bound barrier needs to tie
+the accepted document bytes to the applied VFS contents and a fresh semantic
+snapshot, rather than treating cached server status as an acknowledgment.
+No transactional workspace-wide semantic snapshot is claimed.
+
+Missing, busy, unsupported, timed-out or ambiguous LSP results fall back to
+AST candidates; default AST output and caches are unchanged. No LSP edits or
+arbitrary server commands are applied. Use only projects/toolchains you
+trust: disabling build scripts, proc macros and check-on-save is not a
+sandbox. Analyzer indexing/priming uses two workers; total memory is not a
+hard portable RAM cap.
 
 On a trusted fixture, compare the modes using the real MCP entry point rather
 than only timing internal ranking:

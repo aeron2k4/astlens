@@ -178,7 +178,6 @@ pub(super) struct SampleCorpus<'a> {
     pub(super) digests: &'a [[u8; 32]],
     pub(super) access: &'a MapAccess<'a>,
     pub(super) cache: &'a ParseCache,
-    pub(super) fingerprint: Option<[u8; 32]>,
 }
 
 pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) -> SemanticResult {
@@ -189,23 +188,27 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
         digests,
         access,
         cache,
-        fingerprint,
     } = corpus;
     if !dir.starts_with(root) || paths.len() != digests.len() {
         return fallback("workspace scope required");
     }
-    if !paths.iter().any(|p| Lang::from_path(p) == Some(Lang::Rust)) {
+    let Some(source) = paths
+        .iter()
+        .find(|p| Lang::from_path(p) == Some(Lang::Rust))
+    else {
         return fallback("no sampled Rust files");
-    }
+    };
     let deadline = Instant::now() + MAX_WORK;
     let Some(query_deadline) = deadline.checked_sub(VALIDATE_RESERVE) else {
         return fallback("time budget unavailable");
     };
-    let mut session = match RustLease::checkout(root, fingerprint, query_deadline) {
+    let mut session = match RustLease::checkout(dir, &root.join(source), query_deadline) {
         Ok(session) => session,
         Err(error) => return fallback(error.code()),
     };
-    let startup = if session.resumed_warming() {
+    let startup = if session.synchronized_edit() {
+        "retained LSP (version-confirmed edit)"
+    } else if session.resumed_warming() {
         "resumed LSP indexing"
     } else if session.reused() {
         "warm LSP"
@@ -352,8 +355,10 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
     let healthy = snapshot_ok
         && (reason.is_none_or(|r| r == "sampling budget reached")
             && Instant::now() < query_deadline
-            || reason == Some("warming") && fingerprint.is_some() && Instant::now() < deadline);
-    let _ = session.finish(healthy, deadline);
+            || reason == Some("warming") && Instant::now() < deadline);
+    if let Err(error) = session.finish(healthy, deadline) {
+        return fallback(error.code());
+    }
     let mut evidence = Evidence::default();
     for edge in records {
         evidence.record(edge.filter(|e| fresh.contains(&e.from) && fresh.contains(&e.file)));

@@ -186,6 +186,11 @@ descendant RSS through the sampler, so total LSP memory and exact peak RSS
 are **unmeasured**, not zero. The one-session and two-worker policy plus
 idle TTL are resource controls, not a hard portable RSS cap.
 
+Historical measurement command (earlier prototype used two environment
+variables). The managed runtime also requires `ASTLENS_LSP_CARGO`,
+`ASTLENS_LSP_RUSTC` and dedicated config-free `ASTLENS_LSP_CARGO_HOME` (README).
+These earlier numbers do not measure the new authority and freshness fence.
+
 Reproduce on an explicitly trusted Rust fixture with an installed analyzer:
 
 ```sh
@@ -370,3 +375,79 @@ Release binary SHA-256:
 - baseline: `d741e464bc2e49447e54aced0d8acd957057099943f988884b94567546c9aba4`
 - PR #14: `bfd431a6a08c7fc44dcefb8fa51eeb77e2fc2faddb89fedc1d17c7657f56d72a`
 - optimized: `8c3d0b8f8edf58496ae6cb1a2b2f8ac7d735a8e10e185a386791d563525f157c`
+
+### Managed freshness regression (Linux)
+
+Runtime checkpoint `119bc3d` (Rust 1.101.0) was built from a clean dev profile.
+The opt-in `scripts/test-lsp-freshness.py` drives the real MCP stdio process
+with real offline Cargo metadata and a deterministic fake language server.
+Set `ASTLENS_MAX_FILES=3` and focus three exact files; the response reports
+`mapped 3 of 5 source files`, excluding the intermediate re-export. The peer holds a definition response while an omitted intermediate re-export
+is rewritten with the same length and restored mtime; source and target
+bytes are unchanged. After the fake peer flushes the old response, the
+observed result is `mode: AST fallback (stale); no semantic edges verified`.
+The debug request took 2.021 s including cold metadata and the injected
+barrier; this is a correctness probe, not a production latency benchmark.
+
+```sh
+export ASTLENS_LSP_CARGO="$(rustup which cargo)"
+export ASTLENS_LSP_RUSTC="$(rustup which rustc)"
+cargo build --locked --bin astlens
+python3 scripts/test-lsp-freshness.py target/debug/astlens
+```
+
+The proof requires a supported local Linux filesystem and a Python 3
+standard-library interpreter only for the opt-in test harness, not astlens.
+Ordinary workspace edits still invalidate/restart the analyzer; incremental
+retained-process document updates remain a separate gate.
+
+### N04 experimental idle-document sync regression (Linux)
+
+Exact runtime checkpoint `0c1c7fb` (Rust 1.101.0, clean dev build, two Cargo
+jobs) preserves immediate conservative restart by default. The experimental
+`ASTLENS_LSP_INCREMENTAL_EDITS=1` path only rebinds an exclusively checked
+out Ready generation after classifying a completed ordinary edit to one
+known open source inode. A version-bound diagnostic acknowledgement and
+fresh ready status after it are mandatory; either missing signal retires
+the analyzer. These debug timings are end-to-end **correctness probes**,
+not optimized latency or RSS benchmarks.
+
+The opt-in standard-library MCP fixture uses actual Cargo metadata and a
+deterministic fake peer. Only 3 of 5 source files are sampled.
+
+| Scenario | Observed outcome | Request time |
+|---|---|---:|
+| Initial fake-peer cold query | Verified app → first | 2169 ms |
+| Confirmed known inode edit | Same PID, version 1 → 2, verified app → other | 130 ms |
+| Missing exact version ACK | AST fallback, zero edges; new PID cold recovery | 2717 ms + 2182 ms |
+| Exact version, no fresh post-ACK Ready | AST fallback, zero edges; new PID cold recovery | 2849 ms + 2219 ms |
+| Unseen idle edit | Cold new PID; no didChange | 2220 ms |
+| Atomic replacement of opened file | Cold new PID; no didChange | 2183 ms |
+| Ordinary known edit with opt-in disabled | Cold new PID; no didChange | 2095 ms |
+| Unseen re-export changes during active RPC, flag enabled | Stale AST fallback, zero semantic edges | 2157 ms |
+
+Actual rust-analyzer 1.101.0 on the same fixture **did not provide the exact
+version ACK within the bounded interval**. Initial indexing returned warming
+at 4020 ms and 1825 ms, then verified app → first at 1443 ms.
+The experimental edit took 1829 ms and returned
+`AST fallback (edit_version_unconfirmed)` with zero verified edges.
+A fresh generation warmed at 4003 ms and 1744 ms, then returned the correct
+app → other definition at 884 ms. No real retained-edit speedup is claimed.
+This is why the feature is explicitly opt-in rather than default-on.
+
+Reproduce the six fake-peer scenarios and optional actual analyzer probe:
+
+```sh
+export ASTLENS_LSP_CARGO="$(rustup which cargo)"
+export ASTLENS_LSP_RUSTC="$(rustup which rustc)"
+cargo build --locked --bin astlens
+python3 scripts/test-lsp-idle-edit.py target/debug/astlens
+export ASTLENS_LSP_RUST_ANALYZER="$(rustup which rust-analyzer)"
+python3 scripts/test-lsp-idle-edit.py target/debug/astlens --real
+ASTLENS_LSP_INCREMENTAL_EDITS=1 python3 scripts/test-lsp-freshness.py target/debug/astlens
+```
+
+Future production retention requires a documented version-bound barrier
+tied to accepted changed VFS bytes and a fresh semantic snapshot. Cached
+quiescence, unversioned diagnostic notifications, and arbitrary sleeps
+cannot replace it.

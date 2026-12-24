@@ -1,8 +1,8 @@
 //! Opt-in, read-only Rust semantic navigation with a bounded lease.
 //!
-//! Both ASTLENS_LSP_RUST_ANALYZER (absolute binary path) and
-//! ASTLENS_LSP_TRUSTED_ROOT (exact canonical workspace root) must be provided
-//! by the invoking user. Nothing is discovered in project configuration,
+//! The invoking user supplies canonical ASTLENS_LSP_TRUSTED_ROOT,
+//! ASTLENS_LSP_RUST_ANALYZER, ASTLENS_LSP_CARGO, ASTLENS_LSP_RUSTC and
+//! dedicated ASTLENS_LSP_CARGO_HOME for bounded workspace resolution. Nothing is discovered in project configuration,
 //! auto-installed, or launched on the default AST map path. This adapter
 //! disables rust-analyzer's build scripts, proc macros and background cargo
 //! check, and asks Cargo to stay offline with at most two jobs. These are
@@ -11,15 +11,18 @@
 
 use super::client::{Client, DocumentNotification, Limits, LspError, Query, ServerCommand};
 use super::position::{
-    PositionEncoding, PositionRange, byte_to_position, path_to_file_uri, workspace_file_uri,
+    Position, PositionEncoding, PositionRange, byte_to_position, path_to_file_uri,
+    workspace_file_uri,
 };
+use super::watch::{KnownDocument, regular_identity};
+use crate::index::{stamp::FileStamp, worktree::WorktreeRoot};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[path = "pool.rs"]
@@ -37,25 +40,6 @@ const MAX_SOURCE_BYTES: usize = 512 * 1024;
 const MAX_OPEN_DOCUMENTS: usize = 8;
 const MAX_DEFINITIONS: usize = 64;
 const MAX_URI_BYTES: usize = 16 * 1024;
-
-static LSP_IN_USE: AtomicBool = AtomicBool::new(false);
-
-struct SessionPermit;
-
-impl SessionPermit {
-    fn take() -> Result<Self, AdapterError> {
-        LSP_IN_USE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| Self)
-            .map_err(|_| AdapterError::Busy)
-    }
-}
-
-impl Drop for SessionPermit {
-    fn drop(&mut self) {
-        LSP_IN_USE.store(false, Ordering::Release);
-    }
-}
 
 /// All diagnostics are static text/codes. Never echo server responses,
 /// filesystem paths, toolchain configuration, or environment values.
@@ -75,6 +59,12 @@ pub enum AdapterError {
     Warming,
     #[error("requested language-server capability is unavailable")]
     Unsupported,
+    #[error("language-server workspace generation is no longer fresh")]
+    Stale,
+    #[error("retained language-server edit was not version-confirmed")]
+    EditVersionUnconfirmed,
+    #[error("retained language-server edit lacks fresh readiness")]
+    EditReadinessUnconfirmed,
     #[error("invalid source position")]
     InvalidPosition,
     #[error("source document exceeds language-server limit")]
@@ -97,6 +87,9 @@ impl AdapterError {
             Self::Timeout => "timeout",
             Self::Warming => "warming",
             Self::Unsupported => "unsupported",
+            Self::Stale => "stale",
+            Self::EditVersionUnconfirmed => "edit_version_unconfirmed",
+            Self::EditReadinessUnconfirmed => "edit_readiness_unconfirmed",
             Self::InvalidPosition => "invalid_position",
             Self::SourceLimit => "source_limit",
             Self::QueryLimit => "query_limit",
@@ -110,14 +103,18 @@ impl From<LspError> for AdapterError {
     fn from(error: LspError) -> Self {
         match error {
             LspError::Timeout => Self::Timeout,
+            LspError::EditVersionUnconfirmed => Self::EditVersionUnconfirmed,
+            LspError::EditReadinessUnconfirmed => Self::EditReadinessUnconfirmed,
             LspError::Unsupported => Self::Unsupported,
             LspError::InvalidConfig => Self::InvalidConfig,
+            LspError::Busy => Self::Busy,
             LspError::Protocol(_) | LspError::MessageTooLarge => Self::InvalidResponse,
             _ => Self::Transport,
         }
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct TrustedConfig {
     root: PathBuf,
     program: PathBuf,
@@ -164,15 +161,22 @@ impl TrustedConfig {
         })
     }
 
-    fn from_env(root: &Path) -> Result<Self, AdapterError> {
+    fn from_env(result_root: &Path) -> Result<Self, AdapterError> {
         let homes: Vec<_> = ["HOME", "USERPROFILE"]
             .into_iter()
             .filter_map(std::env::var_os)
             .map(PathBuf::from)
             .collect();
+        let trusted = std::env::var_os("ASTLENS_LSP_TRUSTED_ROOT").ok_or(AdapterError::Disabled)?;
+        let root = PathBuf::from(&trusted);
+        if !result_root.starts_with(&root)
+            || result_root.canonicalize().ok().as_deref() != Some(result_root)
+        {
+            return Err(AdapterError::InvalidWorkspace);
+        }
         Self::from_inputs(
-            root,
-            std::env::var_os("ASTLENS_LSP_TRUSTED_ROOT"),
+            &root,
+            Some(trusted),
             std::env::var_os("ASTLENS_LSP_RUST_ANALYZER"),
             &homes,
         )
@@ -200,47 +204,22 @@ fn settings() -> Value {
     })
 }
 
-fn command(config: &TrustedConfig) -> ServerCommand {
-    // Explicit allowlist only. In particular, never pass auth/token/API keys,
-    // SSH agent sockets, compiler wrappers or the caller's arbitrary env.
-    let mut env: Vec<(OsString, OsString)> = [
-        "HOME",
-        "USERPROFILE",
-        "SYSTEMROOT",
-        "WINDIR",
-        "TEMP",
-        "TMP",
-        "TMPDIR",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "RUSTUP_TOOLCHAIN",
-        "XDG_CACHE_HOME",
-    ]
-    .into_iter()
-    .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
-    .collect();
-    if let Some(path) = std::env::var_os("PATH") {
-        // Omit relative, empty, and project-owned PATH entries even though
-        // the server itself is always launched by an absolute path.
-        let entries = std::env::split_paths(&path).filter(|entry| {
-            entry.is_absolute()
-                && !entry.starts_with(&config.root)
-                && entry
-                    .canonicalize()
-                    .is_ok_and(|canonical| !canonical.starts_with(&config.root))
-        });
-        if let Ok(path) = std::env::join_paths(entries) {
-            env.push(("PATH".into(), path));
-        }
-    }
-    env.push(("CARGO_NET_OFFLINE".into(), "true".into()));
-    env.push(("CARGO_BUILD_JOBS".into(), "2".into()));
-    ServerCommand {
+fn command(config: &TrustedConfig, tools: &pool::Toolchain) -> Result<ServerCommand, AdapterError> {
+    let bin = tools.cargo.parent().ok_or(AdapterError::InvalidConfig)?;
+    let path = std::env::join_paths([bin]).map_err(|_| AdapterError::InvalidConfig)?;
+    Ok(ServerCommand {
         program: config.program.clone(),
         cwd: config.root.clone(),
         args: Vec::new(),
-        env,
-    }
+        env: vec![
+            ("PATH".into(), path),
+            ("HOME".into(), tools.cargo_home.as_os_str().to_owned()),
+            ("CARGO_HOME".into(), tools.cargo_home.as_os_str().to_owned()),
+            ("RUSTC".into(), tools.rustc.as_os_str().to_owned()),
+            ("CARGO_NET_OFFLINE".into(), "true".into()),
+            ("CARGO_BUILD_JOBS".into(), "2".into()),
+        ],
+    })
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, AdapterError> {
@@ -250,14 +229,30 @@ fn remaining(deadline: Instant) -> Result<Duration, AdapterError> {
         .ok_or(AdapterError::Timeout)
 }
 
+#[derive(Clone, Copy)]
+enum SyncKind {
+    Full,
+    Incremental,
+}
+fn document_sync_kind(capabilities: &Value) -> Option<SyncKind> {
+    let sync = capabilities.get("textDocumentSync")?;
+    let kind = if sync.is_number() {
+        sync.as_u64()?
+    } else {
+        if sync.get("openClose").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        sync.get("change")?.as_u64()?
+    };
+    match kind {
+        1 => Some(SyncKind::Full),
+        2 => Some(SyncKind::Incremental),
+        _ => None,
+    }
+}
+#[cfg(test)]
 fn permits_document_sync(capabilities: &Value) -> bool {
-    // Servers may use the older numeric TextDocumentSyncKind capability.
-    // Do not treat a server that explicitly disables open/close as a
-    // provider capable of synchronizing the source snapshot we submit.
-    capabilities.get("textDocumentSync").is_some_and(|sync| {
-        matches!(sync.as_u64(), Some(1 | 2))
-            || sync.get("openClose").and_then(Value::as_bool) == Some(true)
-    })
+    document_sync_kind(capabilities).is_some()
 }
 
 /// A validated, unique local definition location. Still only a candidate for
@@ -341,9 +336,80 @@ fn parse_definition(
     }))
 }
 
+fn document_change(sync: SyncKind, old_end: Position, source: &str) -> Value {
+    match sync {
+        SyncKind::Full => json!({"text": source}),
+        SyncKind::Incremental => json!({
+            "range": PositionRange { start: Position { line: 0, character: 0 }, end: old_end },
+            "text": source,
+        }),
+    }
+}
+
 struct OpenDocument {
     uri: String,
+    known: KnownDocument,
     digest: [u8; 32],
+    end: Position,
+    version: i32,
+}
+
+struct PendingEdit {
+    document: OpenDocument,
+    old_end: Position,
+    source: String,
+}
+
+fn read_open_snapshot(
+    root: &Path,
+    path: &Path,
+    deadline: Instant,
+) -> Result<(String, KnownDocument), AdapterError> {
+    remaining(deadline)?;
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| AdapterError::InvalidWorkspace)?;
+    if path.canonicalize().ok().as_deref() != Some(path) {
+        return Err(AdapterError::InvalidWorkspace);
+    }
+    let anchor = WorktreeRoot::new(root).ok_or(AdapterError::InvalidWorkspace)?;
+    let mut file = anchor
+        .open_for_verified_read(relative)
+        .ok_or(AdapterError::InvalidWorkspace)?;
+    let meta = file.metadata().map_err(|_| AdapterError::Stale)?;
+    let identity = regular_identity(&meta).ok_or(AdapterError::Stale)?;
+    let before = FileStamp::from_metadata(&meta).map_err(|_| AdapterError::Stale)?;
+    if before.len > MAX_SOURCE_BYTES as u64 {
+        return Err(AdapterError::SourceLimit);
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_SOURCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| AdapterError::Stale)?;
+    remaining(deadline)?;
+    if bytes.len() as u64 != before.len
+        || FileStamp::from_metadata(&file.metadata().map_err(|_| AdapterError::Stale)?)
+            .map_err(|_| AdapterError::Stale)?
+            != before
+    {
+        return Err(AdapterError::Stale);
+    }
+    let current = anchor.open(relative).ok_or(AdapterError::Stale)?;
+    let current_meta = current.metadata().map_err(|_| AdapterError::Stale)?;
+    if regular_identity(&current_meta) != Some(identity)
+        || FileStamp::from_metadata(&current_meta).map_err(|_| AdapterError::Stale)? != before
+    {
+        return Err(AdapterError::Stale);
+    }
+    let source = String::from_utf8(bytes).map_err(|_| AdapterError::Stale)?;
+    Ok((
+        source,
+        KnownDocument {
+            path: path.to_owned(),
+            identity,
+        },
+    ))
 }
 
 #[derive(Default)]
@@ -366,6 +432,11 @@ impl OpenDocuments {
 
     /// If the URI changed, close the old snapshot, not an unrelated file.
     /// Otherwise evict the least-recently-used document at the fixed limit.
+    fn take_uri(&mut self, uri: &str) -> Option<OpenDocument> {
+        let index = self.0.iter().position(|doc| doc.uri == uri)?;
+        self.0.remove(index)
+    }
+
     fn evict_for(&mut self, uri: &str) -> Option<OpenDocument> {
         if let Some(index) = self.0.iter().position(|doc| doc.uri == uri) {
             self.0.remove(index)
@@ -380,23 +451,19 @@ impl OpenDocuments {
         debug_assert!(self.0.len() < MAX_OPEN_DOCUMENTS);
         self.0.push_back(doc);
     }
-
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
 }
 
 /// One owned analyzer process. At most one session is permitted globally
 /// (active or retained by a bounded idle slot). Up to eight exact document
-/// snapshots may remain open while the complete corpus identity matches.
+/// snapshots may remain open while workspace authority/freshness matches.
 /// RustLease starts a fresh deadline and query count per request; there is
 /// no semantic result cache.
 pub struct RustSession {
-    // Drop the process owner before releasing the global concurrency permit.
     client: Client,
-    _permit: SessionPermit,
     root: PathBuf,
     encoding: PositionEncoding,
+    sync: SyncKind,
+    next_document_version: i32,
     open: OpenDocuments,
     check_ready_on_query: bool,
     pending_since: Option<Instant>,
@@ -405,14 +472,6 @@ pub struct RustSession {
 }
 
 impl RustSession {
-    pub fn start(root: &Path, deadline: Instant) -> Result<Self, AdapterError> {
-        let deadline = deadline.min(Instant::now() + MAX_SESSION_TIME);
-        remaining(deadline)?;
-        let config = TrustedConfig::from_env(root)?;
-        let server = command(&config);
-        Self::start_with(config, server, deadline)
-    }
-
     fn start_with(
         config: TrustedConfig,
         server: ServerCommand,
@@ -420,7 +479,6 @@ impl RustSession {
     ) -> Result<Self, AdapterError> {
         let deadline = deadline.min(Instant::now() + MAX_SESSION_TIME);
         remaining(deadline)?;
-        let permit = SessionPermit::take()?;
         let options = settings();
         let params = json!({
             "processId": std::process::id(),
@@ -433,6 +491,7 @@ impl RustSession {
                 "workspace": {"configuration": true, "workspaceFolders": true, "applyEdit": false},
                 "textDocument": {
                     "synchronization": {"dynamicRegistration": false},
+                    "publishDiagnostics": {"versionSupport": true},
                     "definition": {"dynamicRegistration": false, "linkSupport": true}
                 }
             },
@@ -445,16 +504,18 @@ impl RustSession {
         };
         let client = Client::launch(server, params, configuration, limits)?;
         remaining(deadline)?;
-        if !client.supports(Query::Definition) || !permits_document_sync(client.capabilities()) {
+        if !client.supports(Query::Definition) {
             return Err(AdapterError::Unsupported);
         }
+        let sync = document_sync_kind(client.capabilities()).ok_or(AdapterError::Unsupported)?;
         let encoding = PositionEncoding::from_server(client.capabilities().get("positionEncoding"))
             .ok_or(AdapterError::Unsupported)?;
         Ok(Self {
             client,
-            _permit: permit,
             root: config.root,
             encoding,
+            sync,
+            next_document_version: 1,
             open: OpenDocuments::default(),
             check_ready_on_query: true,
             pending_since: None,
@@ -483,8 +544,67 @@ impl RustSession {
         Ok(())
     }
 
+    fn known_documents(&self) -> Vec<KnownDocument> {
+        self.open.0.iter().map(|doc| doc.known.clone()).collect()
+    }
+
+    fn allocate_version(&mut self) -> Result<i32, AdapterError> {
+        let version = self.next_document_version;
+        self.next_document_version = version.checked_add(1).ok_or(AdapterError::SourceLimit)?;
+        Ok(version)
+    }
+
+    fn capture_idle_edit(
+        &mut self,
+        path: &Path,
+        deadline: Instant,
+    ) -> Result<PendingEdit, AdapterError> {
+        let uri = path_to_file_uri(path).ok_or(AdapterError::InvalidWorkspace)?;
+        let old = self.open.take_uri(&uri).ok_or(AdapterError::Stale)?;
+        let (source, known) = read_open_snapshot(&self.root, path, deadline)?;
+        if known != old.known {
+            return Err(AdapterError::Stale);
+        }
+        let end = byte_to_position(&source, source.len(), self.encoding)
+            .ok_or(AdapterError::InvalidPosition)?;
+        let digest = Sha256::digest(source.as_bytes()).into();
+        let version = self.allocate_version()?;
+        debug_assert!(version > old.version);
+        Ok(PendingEdit {
+            document: OpenDocument {
+                uri,
+                known,
+                digest,
+                end,
+                version,
+            },
+            old_end: old.end,
+            source,
+        })
+    }
+
+    fn apply_idle_edit(
+        &mut self,
+        edit: PendingEdit,
+        deadline: Instant,
+    ) -> Result<(), AdapterError> {
+        let doc = edit.document;
+        let change = document_change(self.sync, edit.old_end, &edit.source);
+        self.client
+            .confirm_document_change(&doc.uri, doc.version, change, remaining(deadline)?)?;
+        let (current, known) = read_open_snapshot(&self.root, &doc.known.path, deadline)?;
+        let digest: [u8; 32] = Sha256::digest(current.as_bytes()).into();
+        if known != doc.known || digest != doc.digest {
+            return Err(AdapterError::Stale);
+        }
+        self.open.push(doc);
+        self.pending_since = None;
+        Ok(())
+    }
+
     fn sync_document(
         &mut self,
+        path: &Path,
         uri: &str,
         source: &str,
         deadline: Instant,
@@ -493,19 +613,32 @@ impl RustSession {
         if self.open.touch(uri, digest) {
             return Ok(false);
         }
+        // Changes to an already open document require the classified idle
+        // path and version acknowledgement, never caller-supplied stale bytes.
+        if self.open.0.iter().any(|doc| doc.uri == uri) {
+            return Err(AdapterError::Stale);
+        }
+        let (actual, known) = read_open_snapshot(&self.root, path, deadline)?;
+        if actual != source {
+            return Err(AdapterError::Stale);
+        }
+        let end = byte_to_position(source, source.len(), self.encoding)
+            .ok_or(AdapterError::InvalidPosition)?;
+        let version = self.allocate_version()?;
         if let Some(doc) = self.open.evict_for(uri) {
             self.close_document(doc, deadline)?;
         }
         self.client.document(
             DocumentNotification::DidOpen,
-            json!({"textDocument": {
-                "uri": uri, "languageId": "rust", "version": 1, "text": source
-            }}),
+            json!({"textDocument":{"uri":uri,"languageId":"rust","version":version,"text":source}}),
             remaining(deadline)?,
         )?;
         self.open.push(OpenDocument {
             uri: uri.to_owned(),
+            known,
             digest,
+            end,
+            version,
         });
         Ok(true)
     }
@@ -513,13 +646,13 @@ impl RustSession {
     /// Resolve one Rust source position. Empty/ambiguous/external results
     /// are unresolved (None), never verified. The caller must match the
     /// returned path/range to exactly one symbol in its nonstale corpus.
-    pub fn definition(
+    fn prepare_definition(
         &mut self,
         path: &Path,
         source: &str,
         byte_offset: usize,
         deadline: Instant,
-    ) -> Result<Option<DefinitionLocation>, AdapterError> {
+    ) -> Result<(String, Position), AdapterError> {
         let deadline = self.deadline.min(deadline);
         remaining(deadline)?;
         if self.definitions >= MAX_DEFINITIONS {
@@ -542,7 +675,7 @@ impl RustSession {
             .ok_or(AdapterError::InvalidWorkspace)?;
         workspace_file_uri(&self.root, &uri).ok_or(AdapterError::InvalidWorkspace)?;
 
-        if self.sync_document(&uri, source, deadline)? || self.check_ready_on_query {
+        if self.sync_document(path, &uri, source, deadline)? || self.check_ready_on_query {
             // Even unchanged open documents require a fresh readiness poll
             // at the start of each lease to drain queued status changes.
             self.check_ready_on_query = false;
@@ -562,6 +695,16 @@ impl RustSession {
             }
             self.pending_since = None;
         }
+        Ok((uri, position))
+    }
+
+    fn query_definition(
+        &mut self,
+        uri: String,
+        position: Position,
+        deadline: Instant,
+    ) -> Result<Option<DefinitionLocation>, AdapterError> {
+        let deadline = self.deadline.min(deadline);
         self.definitions += 1;
         let result = self.client.request(
             Query::Definition,
@@ -594,8 +737,17 @@ mod tests {
             let uri = format!("file:///file{i}.rs");
             assert!(open.evict_for(&uri).is_none());
             open.push(OpenDocument {
+                known: KnownDocument {
+                    path: PathBuf::from(&uri),
+                    identity: (0, i as u64),
+                },
                 uri,
                 digest: [i as u8; 32],
+                end: Position {
+                    line: 0,
+                    character: 0,
+                },
+                version: i as i32 + 1,
             });
         }
         assert!(open.touch("file:///file0.rs", [0; 32]));
@@ -604,7 +756,16 @@ mod tests {
         assert_eq!(evicted.uri, "file:///file1.rs");
         open.push(OpenDocument {
             uri: "file:///new.rs".into(),
+            known: KnownDocument {
+                path: PathBuf::from("new.rs"),
+                identity: (0, 17),
+            },
             digest: [17; 32],
+            end: Position {
+                line: 0,
+                character: 0,
+            },
+            version: 20,
         });
         assert_eq!(open.0.len(), MAX_OPEN_DOCUMENTS);
 
@@ -614,11 +775,31 @@ mod tests {
         assert_eq!(replaced.digest, [0; 32]);
         open.push(OpenDocument {
             uri: replaced.uri,
+            known: replaced.known,
             digest: [99; 32],
+            end: Position {
+                line: 0,
+                character: 0,
+            },
+            version: 21,
         });
         assert!(!open.touch("file:///file0.rs", [0; 32]));
         assert!(open.touch("file:///file0.rs", [99; 32]));
         assert_eq!(open.0.len(), MAX_OPEN_DOCUMENTS);
+    }
+
+    #[test]
+    fn full_replacement_uses_negotiated_previous_document_range() {
+        let end = byte_to_position("a🦀", "a🦀".len(), PositionEncoding::Utf16).unwrap();
+        assert_eq!(end.character, 3);
+        assert_eq!(
+            document_change(SyncKind::Full, end, "new"),
+            json!({"text":"new"})
+        );
+        assert_eq!(
+            document_change(SyncKind::Incremental, end, "new"),
+            json!({"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"text":"new"})
+        );
     }
 
     #[test]
@@ -683,7 +864,12 @@ mod tests {
         let config = TrustedConfig::from_inputs(&root, trusted, program, &[]).unwrap();
         assert_eq!(config.root, root);
         assert_eq!(config.program, binary);
-        let command = command(&config);
+        let tools = pool::Toolchain {
+            cargo: config.program.clone(),
+            rustc: config.program.clone(),
+            cargo_home: root.clone(),
+        };
+        let command = command(&config, &tools).unwrap();
         assert!(
             command
                 .env
@@ -770,13 +956,5 @@ mod tests {
             &json!({"textDocumentSync": {"openClose": false, "change": 2}})
         ));
         assert!(!permits_document_sync(&json!({})));
-    }
-
-    #[test]
-    fn single_session_permit_releases() {
-        let permit = SessionPermit::take().unwrap();
-        assert!(matches!(SessionPermit::take(), Err(AdapterError::Busy)));
-        drop(permit);
-        SessionPermit::take().unwrap();
     }
 }

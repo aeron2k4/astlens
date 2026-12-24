@@ -1,69 +1,70 @@
-//! Keep at most one idle analyzer process, never cached semantic answers.
-//!
-//! Reuse is conditional on the caller's complete root-corpus content key,
-//! an independently verified root/project configuration key, the explicit
-//! executable's identity and contents, and exactly the same command env.
-//! If any discriminator cannot be read safely/boundedly, use a fresh
-//! transient session. Known external Cargo/toolchain configuration makes
-//! the session transient as well rather than reading outside the workspace.
-//! This is not an assertion that rust-analyzer's internal index or external
-//! dependencies are transactional: each request synchronizes its source,
-//! waits for readiness, asks fresh questions and revalidates its endpoints.
-
+//! One process-wide workspace session; trusted offline metadata and a complete
+//! freshness fence establish authority. Scope and AST corpus never key reuse.
 use super::*;
-use crate::index::stamp::FileStamp;
-use crate::index::worktree::WorktreeRoot;
-#[cfg(test)]
-use std::fs;
-use std::fs::File;
+use crate::index::{stamp::FileStamp, worktree::WorktreeRoot};
+use crate::lsp::session::{
+    Reservation, SessionIdentity, SessionLimits, SessionManager, SessionState,
+};
+use crate::lsp::watch::{IdleEdit, WorkspaceWatch};
+use crate::lsp::workspace::{MetadataToolchain, ResolvedWorkspace, WorkspaceResolver};
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
-use std::sync::atomic::AtomicU64;
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError, mpsc};
 use std::thread;
 
-const IDLE_TTL: Duration = Duration::from_secs(45);
-const KEY_BUDGET: Duration = Duration::from_millis(200);
-const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-const MAX_EXECUTABLE_BYTES: u64 = 128 * 1024 * 1024;
-const CONFIG_FILES: &[(&str, bool)] = &[
-    ("Cargo.toml", true),
-    ("Cargo.lock", false),
-    (".cargo/config", false),
-    (".cargo/config.toml", false),
-    ("rust-toolchain", false),
-    ("rust-toolchain.toml", false),
-];
-
+const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
 #[derive(Clone, PartialEq, Eq)]
-struct RetentionKey {
-    digest: [u8; 32],
-    root_stamp: FileStamp,
-    executable_stamp: FileStamp,
+pub(super) struct Toolchain {
+    pub(super) cargo: PathBuf,
+    pub(super) rustc: PathBuf,
+    pub(super) cargo_home: PathBuf,
 }
-
-fn hash_part(hasher: &mut Sha256, bytes: &[u8]) {
-    hasher.update((bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
+impl Toolchain {
+    fn from_env() -> Result<Self, AdapterError> {
+        let required = |key: &str| {
+            std::env::var_os(key)
+                .map(PathBuf::from)
+                .ok_or(AdapterError::Disabled)
+        };
+        let tools = Self {
+            cargo: required("ASTLENS_LSP_CARGO")?,
+            rustc: required("ASTLENS_LSP_RUSTC")?,
+            cargo_home: required("ASTLENS_LSP_CARGO_HOME")?,
+        };
+        if !tools.cargo.is_file()
+            || !tools.rustc.is_file()
+            || !tools.cargo_home.is_dir()
+            || tools.cargo.parent() != tools.rustc.parent()
+            || [&tools.cargo, &tools.rustc, &tools.cargo_home]
+                .iter()
+                .any(|p| p.canonicalize().ok().as_deref() != Some(p.as_path()))
+            || !tools.home_clear()
+        {
+            return Err(AdapterError::InvalidConfig);
+        }
+        Ok(tools)
+    }
+    fn home_clear(&self) -> bool {
+        ["config", "config.toml", "credentials", "credentials.toml"]
+            .iter()
+            .all(|name| missing(&self.cargo_home.join(name)))
+    }
 }
-
-// Do not follow unknown aliases, read a FIFO, or read past a fixed budget.
-// WorktreeRoot already supplies a no-symlink confined file handle; compare
-// identities before/after the content hash and check the directory entry
-// again in case of a replacement while the original handle was open.
-fn file_digest(
-    anchor: &WorktreeRoot,
-    relative: &Path,
-    limit: u64,
-    deadline: Instant,
-) -> Option<(FileStamp, [u8; 32])> {
+fn missing(path: &Path) -> bool {
+    matches!(path.symlink_metadata(),Err(e) if e.kind()==ErrorKind::NotFound)
+}
+fn binary_digest(path: &Path, deadline: Instant) -> Option<[u8; 32]> {
+    let anchor = WorktreeRoot::new(path.parent()?)?;
+    let relative = Path::new(path.file_name()?);
     let mut file: File = anchor.open(relative)?;
     let before = FileStamp::from_metadata(&file.metadata().ok()?).ok()?;
-    if before.len > limit {
+    if before.len > MAX_EXECUTABLE_BYTES {
         return None;
     }
     let mut digest = Sha256::new();
     let mut total = 0u64;
-    let mut buffer = [0u8; 64 * 1024];
+    let mut buffer = [0; 32 * 1024];
     loop {
         remaining(deadline).ok()?;
         let n = file.read(&mut buffer).ok()?;
@@ -71,7 +72,7 @@ fn file_digest(
             break;
         }
         total = total.checked_add(n as u64)?;
-        if total > limit || total > before.len {
+        if total > before.len {
             return None;
         }
         digest.update(&buffer[..n]);
@@ -82,263 +83,251 @@ fn file_digest(
     {
         return None;
     }
-    Some((before, digest.finalize().into()))
-}
-
-fn missing(path: &Path) -> Option<bool> {
-    match path.symlink_metadata() {
-        Ok(_) => Some(false),
-        Err(error) if error.kind() == ErrorKind::NotFound => Some(true),
-        Err(_) => None,
-    }
-}
-
-fn configuration_digest(root: &Path, deadline: Instant) -> Option<[u8; 32]> {
-    let anchor = WorktreeRoot::new(root)?;
-    let mut digest = Sha256::new();
-    // A dangling or aliased .cargo directory is not evidence of absence.
-    let cargo = root.join(".cargo");
-    if !missing(&cargo)? && (!cargo.is_dir() || cargo.canonicalize().ok()? != cargo) {
-        return None;
-    }
-    // A separate rust-project.json can declare arbitrary extra roots;
-    // the Cargo-specific discriminator does not establish its scope.
-    if !missing(&root.join("rust-project.json"))? {
-        return None;
-    }
-    for &(relative, required) in CONFIG_FILES {
-        remaining(deadline).ok()?;
-        hash_part(&mut digest, relative.as_bytes());
-        let path = root.join(relative);
-        if missing(&path)? {
-            if required {
-                return None;
-            }
-            digest.update([0]);
-        } else {
-            let (_, bytes) = file_digest(&anchor, Path::new(relative), MAX_CONFIG_BYTES, deadline)?;
-            digest.update([1]);
-            digest.update(bytes);
-        }
-    }
     Some(digest.finalize().into())
 }
-
-/// Do not consume arbitrary home/ancestor config contents to build a
-/// cache key. If one of those known overrides is present (or cannot be
-/// inspected), use a transient server; root config is hashed separately.
-fn external_config_clear(root: &Path, server: &ServerCommand, deadline: Instant) -> Option<()> {
-    for ancestor in root.ancestors().skip(1) {
-        remaining(deadline).ok()?;
-        for relative in [
-            ".cargo/config",
-            ".cargo/config.toml",
-            "rust-toolchain",
-            "rust-toolchain.toml",
-        ] {
-            if !missing(&ancestor.join(relative))? {
-                return None;
-            }
-        }
-    }
-    let home = |key: &str| {
-        server
-            .env
+fn hash_part(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+fn config_absent_above(root: &Path) -> bool {
+    root.ancestors().skip(1).all(|ancestor| {
+        let cargo = ancestor.join(".cargo");
+        (missing(&cargo)
+            || fs::symlink_metadata(&cargo)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()))
+            && [
+                "Cargo.toml",
+                ".cargo/config",
+                ".cargo/config.toml",
+                "rust-toolchain",
+                "rust-toolchain.toml",
+            ]
             .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| PathBuf::from(value))
-    };
-    let cargo_home = home("CARGO_HOME").or_else(|| {
-        home("HOME")
-            .or_else(|| home("USERPROFILE"))
-            .map(|p| p.join(".cargo"))
-    });
-    if let Some(cargo_home) = cargo_home {
-        if !cargo_home.is_absolute() {
-            return None;
-        }
-        // The only known, content-verified Cargo home config is the one
-        // already covered by the root key.
-        if cargo_home != root.join(".cargo") {
-            for name in ["config", "config.toml"] {
-                remaining(deadline).ok()?;
-                if !missing(&cargo_home.join(name))? {
-                    return None;
-                }
-            }
-        }
-    }
-    Some(())
-}
-
-fn retention_key(
-    config: &TrustedConfig,
-    server: &ServerCommand,
-    corpus: Option<[u8; 32]>,
-    deadline: Instant,
-) -> Option<RetentionKey> {
-    let corpus = corpus?;
-    let deadline = deadline.min(Instant::now() + KEY_BUDGET);
-    external_config_clear(&config.root, server, deadline)?;
-    local_retention_key(config, server, Some(corpus), deadline)
-}
-
-fn local_retention_key(
-    config: &TrustedConfig,
-    server: &ServerCommand,
-    corpus: Option<[u8; 32]>,
-    deadline: Instant,
-) -> Option<RetentionKey> {
-    let corpus = corpus?;
-    remaining(deadline).ok()?;
-    let root = &config.root;
-    let root_stamp = FileStamp::from_metadata(&root.metadata().ok()?).ok()?;
-    let project = configuration_digest(root, deadline)?;
-
-    // Direct binary only for retention: a rustup shim or other symlink
-    // may dispatch to a different toolchain with identical shim bytes.
-    // Such explicit program paths still work, but are transient.
-    let executable = config.program.canonicalize().ok()?;
-    if path_to_file_uri(&executable)? != path_to_file_uri(&config.program)? {
-        return None;
-    }
-    let bin_root = WorktreeRoot::new(executable.parent()?)?;
-    let (executable_stamp, binary_digest) = file_digest(
-        &bin_root,
-        Path::new(executable.file_name()?),
-        MAX_EXECUTABLE_BYTES,
-        deadline,
-    )?;
-    let mut digest = Sha256::new();
-    hash_part(&mut digest, b"astlens-rust-lease-v1");
-    hash_part(&mut digest, root.as_os_str().as_encoded_bytes());
-    hash_part(&mut digest, config.program.as_os_str().as_encoded_bytes());
-    digest.update(corpus);
-    digest.update(project);
-    digest.update(binary_digest);
-    for (name, value) in &server.env {
-        hash_part(&mut digest, name.as_encoded_bytes());
-        hash_part(&mut digest, value.as_encoded_bytes());
-    }
-    remaining(deadline).ok()?;
-    if FileStamp::from_metadata(&root.metadata().ok()?).ok()? != root_stamp {
-        return None;
-    }
-    Some(RetentionKey {
-        digest: digest.finalize().into(),
-        root_stamp,
-        executable_stamp,
+            .all(|name| missing(&ancestor.join(name)))
     })
 }
-
-struct IdleEntry<T> {
-    key: RetentionKey,
-    expires: Instant,
-    session: T,
+// Bound resolver startup by the remaining request budget.
+fn resolve_before(
+    resolver: &WorkspaceResolver,
+    source: &Path,
+    tools: &MetadataToolchain,
+    deadline: Instant,
+) -> Result<ResolvedWorkspace, AdapterError> {
+    let wait = remaining(deadline)?;
+    let cancelled = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let cancel = &cancelled;
+        let timer = thread::Builder::new()
+            .name("astlens-metadata-deadline".into())
+            .spawn_scoped(scope, move || {
+                if done_rx.recv_timeout(wait).is_err() {
+                    cancel.store(true, Ordering::Release);
+                }
+            })
+            .map_err(|_| AdapterError::Transport)?;
+        let resolved = resolver.resolve(source, tools, &cancelled);
+        let _ = done_tx.send(());
+        let _ = timer.join();
+        remaining(deadline)?;
+        resolved.map_err(|_| AdapterError::InvalidWorkspace)
+    })
 }
-
-impl<T> IdleEntry<T> {
-    fn matches(&self, key: Option<&RetentionKey>, now: Instant) -> bool {
-        now < self.expires && key == Some(&self.key)
+struct Authority {
+    service_epoch: u64,
+    trusted: TrustedConfig,
+    tools: Toolchain,
+    resolved: ResolvedWorkspace,
+    identity: SessionIdentity,
+    watch: Mutex<WorkspaceWatch>,
+}
+impl Authority {
+    fn build(
+        trusted: TrustedConfig,
+        tools: Toolchain,
+        service_epoch: u64,
+        scope: &Path,
+        source: &Path,
+        deadline: Instant,
+    ) -> Result<Self, AdapterError> {
+        let mut watch = WorkspaceWatch::build(
+            &trusted.root,
+            &[&trusted.program, &tools.cargo, &tools.rustc],
+            Some(&tools.cargo_home),
+            deadline,
+        )
+        .ok_or(AdapterError::Unsupported)?;
+        let resolver =
+            WorkspaceResolver::new(trusted.root.clone(), scope.to_owned(), tools.cargo.clone())
+                .map_err(|_| AdapterError::InvalidWorkspace)?;
+        let metadata_tools = MetadataToolchain::new(tools.rustc.clone(), tools.cargo_home.clone())
+            .map_err(|_| AdapterError::InvalidConfig)?;
+        let resolved = resolve_before(&resolver, source, &metadata_tools, deadline)?;
+        // Metadata --no-deps cannot prove transitive nonmember local graphs.
+        if resolved
+            .dependency_manifests
+            .iter()
+            .any(|p| !resolved.manifests.contains(p))
+        {
+            return Err(AdapterError::Unsupported);
+        }
+        let binary =
+            binary_digest(&trusted.program, deadline).ok_or(AdapterError::InvalidConfig)?;
+        let mut config = Sha256::new();
+        config.update(resolved.config_fingerprint);
+        config.update(binary_digest(&tools.cargo, deadline).ok_or(AdapterError::InvalidConfig)?);
+        config.update(binary_digest(&tools.rustc, deadline).ok_or(AdapterError::InvalidConfig)?);
+        for p in [&tools.cargo, &tools.rustc, &tools.cargo_home] {
+            hash_part(&mut config, p.as_os_str().as_encoded_bytes());
+        }
+        hash_part(&mut config, settings().to_string().as_bytes());
+        let mut authority = Sha256::new();
+        hash_part(&mut authority, trusted.root.as_os_str().as_encoded_bytes());
+        hash_part(
+            &mut authority,
+            trusted.program.as_os_str().as_encoded_bytes(),
+        );
+        let identity = SessionIdentity::new(
+            "rust".into(),
+            resolved.workspace_root.clone(),
+            trusted.program.clone(),
+            binary,
+            config.finalize().into(),
+            authority.finalize().into(),
+        )
+        .ok_or(AdapterError::InvalidConfig)?;
+        if !watch.quiet() || !tools.home_clear() || !config_absent_above(&trusted.root) {
+            return Err(AdapterError::Stale);
+        }
+        Ok(Self {
+            service_epoch,
+            trusted,
+            tools,
+            resolved,
+            identity,
+            watch: Mutex::new(watch),
+        })
     }
-}
-
-struct IdlePool {
-    slot: Mutex<Option<IdleEntry<RustSession>>>,
-    changed: Condvar,
-    worker: OnceLock<bool>,
-    epoch: AtomicU64,
-}
-
-static IDLE: IdlePool = IdlePool {
-    slot: Mutex::new(None),
-    changed: Condvar::new(),
-    worker: OnceLock::new(),
-    epoch: AtomicU64::new(0),
-};
-
-impl IdlePool {
-    fn lock(&self) -> MutexGuard<'_, Option<IdleEntry<RustSession>>> {
-        self.slot
+    fn config_current(&self, scope: &Path) -> bool {
+        TrustedConfig::from_env(scope).ok().as_ref() == Some(&self.trusted)
+            && Toolchain::from_env().ok().as_ref() == Some(&self.tools)
+            && config_absent_above(&self.trusted.root)
+    }
+    fn current(&self, scope: &Path) -> bool {
+        self.config_current(scope) && self.watch.lock().is_ok_and(|mut watch| watch.quiet())
+    }
+    fn idle_edit(&self, known: &[KnownDocument]) -> IdleEdit {
+        self.watch
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_or(IdleEdit::Invalid, |mut watch| watch.idle_edit(known))
     }
-
-    fn take(&self) -> Option<IdleEntry<RustSession>> {
-        let entry = self.lock().take();
-        self.changed.notify_one();
-        entry
+    fn covers_source(&self, scope: &Path, source: &Path) -> bool {
+        let Ok(resolver) = WorkspaceResolver::new(
+            self.trusted.root.clone(),
+            scope.to_owned(),
+            self.tools.cargo.clone(),
+        ) else {
+            return false;
+        };
+        resolver
+            .discover_manifest(source)
+            .is_ok_and(|p| self.resolved.manifests.contains(&p))
     }
-
-    fn put(&'static self, entry: IdleEntry<RustSession>, epoch: u64) {
-        if !*self.worker.get_or_init(|| {
-            thread::Builder::new()
-                .name("astlens-lsp-idle".into())
-                .spawn(|| IDLE.reap())
-                .is_ok()
-        }) {
-            // No reaper => no idle process.
-            return;
-        }
-        let mut slot = self.lock();
-        if self.epoch.load(Ordering::Acquire) != epoch {
-            drop(slot);
-            return;
-        }
-        let old = slot.replace(entry);
-        drop(slot);
-        self.changed.notify_one();
-        drop(old);
-    }
-
-    // Exactly one reaper for the service, not one sleeping thread per
-    // lease. Hold the mutex only while selecting the slot, never while
-    // terminating a child process.
-    fn reap(&self) {
-        let mut slot = self.lock();
-        loop {
-            let Some(expires) = slot.as_ref().map(|entry| entry.expires) else {
-                slot = self
-                    .changed
-                    .wait(slot)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                continue;
-            };
-            if let Some(wait) = expires
-                .checked_duration_since(Instant::now())
-                .filter(|wait| !wait.is_zero())
-            {
-                slot = self
-                    .changed
-                    .wait_timeout(slot, wait)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .0;
-                continue;
-            }
-            let expired = slot.take();
-            drop(slot);
-            drop(expired);
-            slot = self.lock();
-        }
+    fn server(&self) -> Result<(TrustedConfig, ServerCommand), AdapterError> {
+        let root = self.resolved.workspace_root.clone();
+        let root_uri = path_to_file_uri(&root).ok_or(AdapterError::InvalidWorkspace)?;
+        let config = TrustedConfig {
+            root,
+            root_uri,
+            program: self.trusted.program.clone(),
+        };
+        let server = command(&config, &self.tools)?;
+        Ok((config, server))
     }
 }
+struct Service {
+    epoch: AtomicU64,
+    manager: SessionManager<RustSession>,
+    authority: Mutex<Option<Arc<Authority>>>,
+}
+static SERVICE: OnceLock<Service> = OnceLock::new();
+static REAPER: OnceLock<bool> = OnceLock::new();
 
-/// Stop the idle analyzer immediately on server shutdown or workspace root
-/// change. An in-flight lease from the previous epoch cannot repopulate it.
+// Until real peers provide a version-bound causal barrier reliably, an
+// ordinary disk edit keeps the conservative default (immediate restart).
+fn incremental_edits_enabled_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+fn incremental_edits_enabled() -> bool {
+    incremental_edits_enabled_value(std::env::var_os("ASTLENS_LSP_INCREMENTAL_EDITS").as_deref())
+}
+
+fn service() -> &'static Service {
+    SERVICE.get_or_init(|| Service {
+        epoch: AtomicU64::new(0),
+        manager: SessionManager::new(SessionLimits {
+            idle: Duration::from_secs(45),
+            ..SessionLimits::default()
+        }),
+        authority: Mutex::new(None),
+    })
+}
+fn ensure_reaper() -> bool {
+    *REAPER.get_or_init(|| {
+        thread::Builder::new()
+            .name("astlens-lsp-idle".into())
+            .spawn(|| {
+                loop {
+                    thread::sleep(Duration::from_secs(1));
+                    let service = service();
+                    // Preserve lock order authority -> lifecycle.
+                    if let Ok(mut authority) = service.authority.try_lock() {
+                        let state = service.manager.reap(Instant::now());
+                        // A Ready owned idle process has no in-flight reply.
+                        // Preserve its queued events for exclusive checkout
+                        // classification. Other states remain fail-closed.
+                        if authority.as_ref().is_some_and(|a| {
+                            a.service_epoch != service.epoch.load(Ordering::Acquire)
+                                || !a.config_current(&a.trusted.root)
+                                || ((state != SessionState::Ready || !incremental_edits_enabled())
+                                    && !a.current(&a.trusted.root))
+                        }) {
+                            service.manager.select(None);
+                            *authority = None;
+                        }
+                        if state == SessionState::Disabled {
+                            *authority = None;
+                        }
+                    }
+                }
+            })
+            .is_ok()
+    })
+}
 pub fn clear_idle_session() {
-    IDLE.epoch.fetch_add(1, Ordering::AcqRel);
-    drop(IDLE.take());
+    if let Some(service) = SERVICE.get() {
+        service.epoch.fetch_add(1, Ordering::AcqRel);
+        service.manager.select(None);
+        if let Ok(mut authority) = service.authority.try_lock() {
+            *authority = None;
+        }
+    }
 }
-
-// A passive readiness timeout alone can be parked; every other error is
-// sticky for the whole lease, even if a later query succeeds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+fn adapter_state(state: SessionState) -> AdapterError {
+    match state {
+        SessionState::Disabled => AdapterError::Disabled,
+        SessionState::Starting | SessionState::Indexing => AdapterError::Warming,
+        SessionState::Busy | SessionState::Backoff => AdapterError::Busy,
+        SessionState::Stale | SessionState::Stopped | SessionState::Ready => AdapterError::Stale,
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LeaseState {
     Healthy,
     Warming,
     Failed,
 }
-
 impl LeaseState {
     fn observe<T>(&mut self, result: &Result<T, AdapterError>) {
         if *self != Self::Failed {
@@ -350,103 +339,242 @@ impl LeaseState {
         }
     }
 }
-
-fn idle_expiry(now: Instant, pending_since: Option<Instant>) -> Option<Instant> {
-    // Do not turn repeated warming requests into an indefinitely retained
-    // pending process. Once ready, an ordinary idle period starts afresh.
-    let expires = pending_since.unwrap_or(now) + IDLE_TTL;
-    (expires > now).then_some(expires)
+// Exact post-RPC/final gate, shared with deterministic in-flight tests.
+fn generation_fresh<S>(
+    manager: &SessionManager<S>,
+    reservation: &Reservation<S>,
+    evidence_fence: impl FnOnce() -> bool,
+) -> bool {
+    if reservation.is_current(Instant::now())
+        && evidence_fence()
+        && reservation.is_current(Instant::now())
+    {
+        return true;
+    }
+    manager.invalidate_if(reservation.stamp());
+    false
 }
-
-fn idle_document_valid(open: bool, pending: bool) -> bool {
-    // A warming session must retain its synchronized document. Healthy
-    // sessions may keep bounded exact snapshots: the retained corpus key
-    // is verified at every checkout, and every source digest is rechecked.
-    !pending || open
-}
-
-/// A fresh per-request query budget and deadline over either a new or
-/// identical, healthy idle analyzer. Dropping a lease without finishing
-/// always terminates the process.
 pub struct RustLease {
-    session: RustSession,
-    key: Option<RetentionKey>,
-    corpus: Option<[u8; 32]>,
+    reservation: Reservation<RustSession>,
+    authority: Arc<Authority>,
+    scope: PathBuf,
     reused: bool,
     resumed_warming: bool,
+    synchronized_edit: bool,
     state: LeaseState,
-    epoch: u64,
+    resource_failed: bool,
 }
-
 impl RustLease {
-    pub fn checkout(
-        root: &Path,
-        corpus_fingerprint: Option<[u8; 32]>,
-        deadline: Instant,
-    ) -> Result<Self, AdapterError> {
+    pub fn checkout(scope: &Path, source: &Path, deadline: Instant) -> Result<Self, AdapterError> {
         let deadline = deadline.min(Instant::now() + MAX_SESSION_TIME);
-        let epoch = IDLE.epoch.load(Ordering::Acquire);
-        let config = match TrustedConfig::from_env(root) {
-            Ok(config) => config,
-            Err(error) => {
-                // Revocation, root switch, or invalid configuration must
-                // discard the idle session, even when no new one starts.
-                drop(IDLE.take());
-                return Err(error);
-            }
-        };
-        let server = command(&config);
-        let key = retention_key(&config, &server, corpus_fingerprint, deadline);
-        let idle = IDLE.take();
         remaining(deadline)?;
-        if let Some(mut entry) = idle {
-            if entry.matches(key.as_ref(), Instant::now())
-                && !entry.session.is_closed()
-                && idle_document_valid(
-                    !entry.session.open.is_empty(),
-                    entry.session.pending_since.is_some(),
-                )
-            {
-                entry.session.deadline = deadline;
-                entry.session.definitions = 0;
-                entry.session.check_ready_on_query = true;
-                let state = if entry.session.pending_since.is_some() {
-                    LeaseState::Warming
-                } else {
-                    LeaseState::Healthy
-                };
-                return Ok(Self {
-                    session: entry.session,
-                    key,
-                    corpus: corpus_fingerprint,
-                    reused: true,
-                    resumed_warming: state == LeaseState::Warming,
-                    state,
-                    epoch,
-                });
-            }
-            drop(entry);
+        let service = service();
+        let mut cached = service.authority.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => AdapterError::Busy,
+            TryLockError::Poisoned(_) => AdapterError::Transport,
+        })?;
+        let epoch = service.epoch.load(Ordering::Acquire);
+        let trusted = TrustedConfig::from_env(scope).inspect_err(|_| {
+            service.manager.select(None);
+            *cached = None;
+        })?;
+        let tools = Toolchain::from_env().inspect_err(|_| {
+            service.manager.select(None);
+            *cached = None;
+        })?;
+        if cached.as_ref().is_some_and(|a| {
+            a.service_epoch != epoch
+                || a.trusted != trusted
+                || a.tools != tools
+                || !a.config_current(scope)
+                || !a.covers_source(scope, source)
+        }) {
+            service.manager.select(None);
+            *cached = None;
         }
-        let session = RustSession::start_with(config, server, deadline)?;
+        let mut prepared = None;
+        let mut synchronized_edit = false;
+        if let Some(authority) = cached.as_ref().cloned() {
+            let now = Instant::now();
+            if service.manager.reap(now) == SessionState::Ready && incremental_edits_enabled() {
+                // Reserve before consuming any events. No mutable access to
+                // the process, reaper or other requester can race this idle
+                // classification while the authority lock is held.
+                let mut candidate = service
+                    .manager
+                    .checkout(now, false)
+                    .map_err(adapter_state)?;
+                let known = candidate
+                    .session(Instant::now())
+                    .ok_or(AdapterError::Stale)?
+                    .known_documents();
+                match authority.idle_edit(&known) {
+                    IdleEdit::Quiet => {
+                        if !candidate.is_current(Instant::now()) || !authority.current(scope) {
+                            service.manager.invalidate_if(candidate.stamp());
+                            return Err(AdapterError::Stale);
+                        }
+                        prepared = Some(candidate);
+                    }
+                    IdleEdit::Changed(path) => {
+                        let result = (|| {
+                            if !candidate.rebind_idle_for_sync(Instant::now()) {
+                                return Err(AdapterError::Stale);
+                            }
+                            let edit = candidate
+                                .session_mut(Instant::now())
+                                .ok_or(AdapterError::Stale)?
+                                .capture_idle_edit(&path, deadline)?;
+                            // Verify all queued changes after the confined
+                            // read and before touching the analyzer.
+                            if !generation_fresh(&service.manager, &candidate, || {
+                                authority.service_epoch == service.epoch.load(Ordering::Acquire)
+                                    && authority.current(scope)
+                            }) {
+                                return Err(AdapterError::Stale);
+                            }
+                            candidate
+                                .session_mut(Instant::now())
+                                .ok_or(AdapterError::Stale)?
+                                .apply_idle_edit(edit, deadline)?;
+                            if !generation_fresh(&service.manager, &candidate, || {
+                                authority.service_epoch == service.epoch.load(Ordering::Acquire)
+                                    && authority.current(scope)
+                            }) || !candidate.mark_ready(Instant::now())
+                            {
+                                return Err(AdapterError::Stale);
+                            }
+                            Ok(())
+                        })();
+                        // The consumed event cannot be forgotten. Every
+                        // failure retires this process and drops authority;
+                        // the next call must establish a fresh generation.
+                        if let Err(error) = result {
+                            service.manager.invalidate_if(candidate.stamp());
+                            drop(candidate);
+                            service.manager.select(None);
+                            *cached = None;
+                            return Err(error);
+                        }
+                        synchronized_edit = true;
+                        prepared = Some(candidate);
+                    }
+                    IdleEdit::Invalid => {
+                        service.manager.invalidate_if(candidate.stamp());
+                        drop(candidate);
+                        service.manager.select(None);
+                        *cached = None;
+                    }
+                }
+            } else if !authority.current(scope) {
+                service.manager.select(None);
+                *cached = None;
+            }
+        }
+        if cached.is_none() {
+            if service.manager.has_slot() {
+                return Err(AdapterError::Busy);
+            }
+            if !ensure_reaper() {
+                return Err(AdapterError::Transport);
+            }
+            let authority = Authority::build(trusted, tools, epoch, scope, source, deadline)?;
+            if authority.service_epoch != service.epoch.load(Ordering::Acquire)
+                || !authority.current(scope)
+            {
+                return Err(AdapterError::Stale);
+            }
+            service.manager.select(Some(authority.identity.clone()));
+            *cached = Some(Arc::new(authority));
+        }
+        let authority = cached.as_ref().expect("established authority").clone();
+        if authority.service_epoch != service.epoch.load(Ordering::Acquire) {
+            service.manager.select(None);
+            *cached = None;
+            return Err(AdapterError::Stale);
+        }
+        let now = Instant::now();
+        let mut state = service.manager.reap(now);
+        let reused =
+            prepared.is_some() || matches!(state, SessionState::Ready | SessionState::Indexing);
+        let resumed_warming = prepared.is_none() && state == SessionState::Indexing;
+        if prepared.is_none() && matches!(state, SessionState::Stopped | SessionState::Stale) {
+            let mut start = service.manager.start(now).map_err(adapter_state)?;
+            let (config, server) = authority.server()?;
+            let session = match RustSession::start_with(config, server, deadline) {
+                Ok(session) => session,
+                Err(error) => {
+                    if matches!(error, AdapterError::Timeout | AdapterError::Transport) {
+                        start.resource_failure(Instant::now());
+                    }
+                    return Err(error);
+                }
+            };
+            if start.attach(session).is_err()
+                || authority.service_epoch != service.epoch.load(Ordering::Acquire)
+                || !authority.current(scope)
+            {
+                return Err(AdapterError::Stale);
+            }
+            if !start.release(Instant::now(), false) {
+                return Err(AdapterError::Stale);
+            }
+            state = SessionState::Indexing;
+        }
+        let mut reservation = if let Some(prepared) = prepared {
+            prepared
+        } else {
+            service
+                .manager
+                .checkout(
+                    Instant::now(),
+                    match state {
+                        SessionState::Indexing => true,
+                        SessionState::Ready => false,
+                        other => return Err(adapter_state(other)),
+                    },
+                )
+                .map_err(adapter_state)?
+        };
+        let session = reservation
+            .session_mut(Instant::now())
+            .ok_or(AdapterError::Stale)?;
+        if session.is_closed() {
+            return Err(AdapterError::Transport);
+        }
+        session.deadline = deadline;
+        session.definitions = 0;
+        session.check_ready_on_query = true;
         Ok(Self {
-            session,
-            key,
-            corpus: corpus_fingerprint,
-            reused: false,
-            resumed_warming: false,
-            state: LeaseState::Healthy,
-            epoch,
+            reservation,
+            authority,
+            scope: scope.to_owned(),
+            reused,
+            resumed_warming,
+            synchronized_edit,
+            state: LeaseState::Warming,
+            resource_failed: false,
         })
     }
-
     pub fn reused(&self) -> bool {
         self.reused
+    }
+    pub fn synchronized_edit(&self) -> bool {
+        self.synchronized_edit
     }
 
     pub fn resumed_warming(&self) -> bool {
         self.resumed_warming
     }
-
+    fn fresh(&self) -> bool {
+        generation_fresh(&service().manager, &self.reservation, || {
+            self.authority.service_epoch == service().epoch.load(Ordering::Acquire)
+                && self.authority.current(&self.scope)
+        })
+    }
+    fn invalidate(&self) {
+        service().manager.invalidate_if(self.reservation.stamp());
+    }
     pub fn definition(
         &mut self,
         path: &Path,
@@ -454,218 +582,190 @@ impl RustLease {
         byte_offset: usize,
         deadline: Instant,
     ) -> Result<Option<DefinitionLocation>, AdapterError> {
-        let result = self.session.definition(path, source, byte_offset, deadline);
+        let result = self.definition_inner(path, source, byte_offset, deadline);
         self.state.observe(&result);
+        self.resource_failed |= matches!(
+            &result,
+            Err(AdapterError::Timeout | AdapterError::Transport)
+        );
         result
     }
-
-    pub fn finish(self, healthy: bool, deadline: Instant) -> Result<(), AdapterError> {
-        let Self {
-            mut session,
-            key,
-            corpus,
-            state,
-            epoch,
-            ..
-        } = self;
-        let Some(key) =
-            key.filter(|_| healthy && state != LeaseState::Failed && !session.is_closed())
-        else {
-            return Ok(()); // Drop terminates transient or unhealthy sessions.
-        };
-        // The caller reserves a small portion of the overall map deadline
-        // for cleanup/revalidation after the query deadline has elapsed.
-        match state {
-            LeaseState::Healthy => {
-                // Keep the bounded synchronized snapshots, but settle any
-                // queued state before parking a healthy process.
-                session
-                    .client
-                    .wait_for_rust_analyzer_ready(remaining(deadline)?)?;
-            }
-            LeaseState::Warming => {
-                // No semantic RPC is outstanding. Closing/reopening here
-                // could restart indexing; preserve the pending document and
-                // let the next lease poll readiness. Any failed identity
-                // check below still drops the entire process.
-                if session.pending_since.is_none() || session.open.is_empty() {
-                    return Ok(());
-                }
-            }
-            LeaseState::Failed => return Ok(()),
+    fn definition_inner(
+        &mut self,
+        path: &Path,
+        source: &str,
+        byte_offset: usize,
+        deadline: Instant,
+    ) -> Result<Option<DefinitionLocation>, AdapterError> {
+        if !self.fresh() {
+            self.invalidate();
+            return Err(AdapterError::Stale);
         }
-        let config = TrustedConfig::from_env(&session.root)?;
-        let server = command(&config);
-        let current = retention_key(&config, &server, corpus, deadline);
-        if current.as_ref() == Some(&key)
-            && !session.is_closed()
-            && idle_document_valid(!session.open.is_empty(), session.pending_since.is_some())
-            && let Some(expires) = idle_expiry(Instant::now(), session.pending_since)
-        {
-            IDLE.put(
-                IdleEntry {
-                    key,
-                    expires,
-                    session,
-                },
-                epoch,
-            );
+        if !self.authority.covers_source(&self.scope, path) {
+            return Ok(None);
         }
-        Ok(())
+        if !self.reservation.begin_indexing(Instant::now()) {
+            return Err(AdapterError::Stale);
+        }
+        let (uri, position) = self
+            .reservation
+            .session_mut(Instant::now())
+            .ok_or(AdapterError::Stale)?
+            .prepare_definition(path, source, byte_offset, deadline)?;
+        if !self.fresh() || !self.reservation.mark_ready(Instant::now()) {
+            self.invalidate();
+            return Err(AdapterError::Stale);
+        }
+        let result = self
+            .reservation
+            .session_mut(Instant::now())
+            .ok_or(AdapterError::Stale)?
+            .query_definition(uri, position, deadline)?;
+        if !self.fresh() {
+            self.invalidate();
+            return Err(AdapterError::Stale);
+        }
+        self.reservation
+            .with_reply(Instant::now(), || {
+                result.filter(|loc| loc.path.starts_with(&self.scope))
+            })
+            .ok_or(AdapterError::Stale)
+    }
+    /// Every semantic edge must be discarded on failure, even when endpoint
+    /// bytes match, because an unseen module may have changed.
+    pub fn finish(mut self, healthy: bool, deadline: Instant) -> Result<(), AdapterError> {
+        if self.resource_failed {
+            self.reservation.resource_failure(Instant::now());
+            return Err(AdapterError::Transport);
+        }
+        remaining(deadline)?;
+        if !self.fresh() {
+            self.invalidate();
+            return Err(AdapterError::Stale);
+        }
+        if !healthy || self.state == LeaseState::Failed {
+            return Err(AdapterError::Stale);
+        }
+        let ready = self.state == LeaseState::Healthy;
+        if ready {
+            self.reservation
+                .session_mut(Instant::now())
+                .ok_or(AdapterError::Stale)?
+                .client
+                .wait_for_rust_analyzer_ready(remaining(deadline)?)?;
+        }
+        if !self.fresh() {
+            self.invalidate();
+            return Err(AdapterError::Stale);
+        }
+        if self.reservation.release(Instant::now(), ready) {
+            Ok(())
+        } else {
+            Err(AdapterError::Stale)
+        }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn configured() -> (tempfile::TempDir, TrustedConfig, ServerCommand) {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname='fixture'\nversion='0.1.0'\n",
-        )
-        .unwrap();
-        let binary = root.join("rust-analyzer");
-        fs::write(&binary, b"server-v1").unwrap();
-        let config = TrustedConfig::from_inputs(
-            &root,
-            Some(root.clone().into_os_string()),
-            Some(binary.into_os_string()),
-            &[],
-        )
-        .unwrap();
-        let server = ServerCommand {
-            program: config.program.clone(),
-            cwd: root,
-            args: Vec::new(),
-            env: Vec::new(),
-        };
-        (temp, config, server)
-    }
-
-    fn key(
-        config: &TrustedConfig,
-        server: &ServerCommand,
-        corpus: Option<[u8; 32]>,
-    ) -> Option<RetentionKey> {
-        // These tests use isolated synthetic root config and deliberately
-        // ignore the machine-specific external Cargo config discriminator.
-        local_retention_key(
-            config,
-            server,
-            corpus,
-            Instant::now() + Duration::from_secs(1),
-        )
+    #[test]
+    fn incremental_edits_require_explicit_opt_in() {
+        assert!(!incremental_edits_enabled_value(None));
+        for value in ["", "0", "true", "1 "] {
+            assert!(!incremental_edits_enabled_value(Some(
+                std::ffi::OsStr::new(value)
+            )));
+        }
+        assert!(incremental_edits_enabled_value(Some(std::ffi::OsStr::new(
+            "1"
+        ))));
     }
 
     #[test]
     fn passive_warming_is_not_healthy_and_rpc_errors_are_sticky() {
         let mut state = LeaseState::Healthy;
         state.observe(&Err::<(), _>(AdapterError::Warming));
-        assert_eq!(state, LeaseState::Warming);
+        assert!(state == LeaseState::Warming);
         state.observe(&Ok(()));
-        assert_eq!(state, LeaseState::Healthy);
+        assert!(state == LeaseState::Healthy);
         state.observe(&Err::<(), _>(AdapterError::Timeout));
-        assert_eq!(state, LeaseState::Failed);
         state.observe(&Err::<(), _>(AdapterError::Warming));
         state.observe(&Ok(()));
-        assert_eq!(state, LeaseState::Failed);
+        assert!(state == LeaseState::Failed);
     }
-
+    #[cfg(target_os = "linux")]
     #[test]
-    fn pending_document_requires_pending_state_and_has_fixed_expiry() {
-        assert!(idle_document_valid(true, true));
-        assert!(idle_document_valid(false, false));
-        assert!(idle_document_valid(true, false));
-        assert!(!idle_document_valid(false, true));
+    fn unseen_edit_during_inflight_rpc_rejects_late_reply_and_old_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let facade = root.join("unseen.rs");
+        let source = root.join("source.rs");
+        let target = root.join("target.rs");
+        fs::write(&facade, "pub use a::call;").unwrap();
+        fs::write(&source, "fn source() { call(); }").unwrap();
+        fs::write(&target, "fn call() {}").unwrap();
         let now = Instant::now();
-        let later = now + Duration::from_secs(10);
-        assert_eq!(idle_expiry(later, Some(now)), Some(now + IDLE_TTL));
-        assert_eq!(idle_expiry(now + IDLE_TTL, Some(now)), None);
-        assert_eq!(idle_expiry(later, None), Some(later + IDLE_TTL));
-    }
-
-    #[test]
-    fn idle_matching_requires_exact_key_and_unexpired_lease() {
-        let (_temp, config, server) = configured();
-        let first = key(&config, &server, Some([1; 32])).unwrap();
-        let other = key(&config, &server, Some([2; 32])).unwrap();
-        let now = Instant::now();
-        let entry = IdleEntry {
-            key: first.clone(),
-            expires: now + IDLE_TTL,
-            session: (),
+        let Some(mut fence) = WorkspaceWatch::fixture(&root, now + Duration::from_secs(1)) else {
+            return;
         };
-        assert!(entry.matches(Some(&first), now));
-        assert!(!entry.matches(Some(&other), now));
-        assert!(!entry.matches(None, now));
-        assert!(!entry.matches(Some(&first), now + IDLE_TTL));
-        assert!(key(&config, &server, None).is_none());
-    }
-
-    #[test]
-    fn configuration_content_presence_and_binary_changes_invalidate() {
-        let (_temp, config, server) = configured();
-        let before = key(&config, &server, Some([0; 32])).unwrap();
-        fs::write(config.root.join("Cargo.lock"), "version=3").unwrap();
-        let added = key(&config, &server, Some([0; 32])).unwrap();
-        assert!(before != added);
-        fs::write(config.root.join("Cargo.lock"), "version=4").unwrap();
-        let changed = key(&config, &server, Some([0; 32])).unwrap();
-        assert!(added != changed);
-        fs::write(&config.program, b"server-v2").unwrap();
-        assert!(changed != key(&config, &server, Some([0; 32])).unwrap());
-    }
-
-    #[test]
-    fn same_length_rewrite_with_restored_mtime_invalidates_retention() {
-        let (_temp, config, server) = configured();
-        let before = key(&config, &server, Some([0; 32])).unwrap();
-        let modified = fs::metadata(&config.program).unwrap().modified().unwrap();
-        fs::write(&config.program, b"server-v2").unwrap();
+        let identity = SessionIdentity::new(
+            "rust".into(),
+            root,
+            std::env::current_exe().unwrap().canonicalize().unwrap(),
+            [1; 32],
+            [2; 32],
+            [3; 32],
+        )
+        .unwrap();
+        let manager = SessionManager::new(SessionLimits::default());
+        manager.select(Some(identity));
+        let mut start = manager.start(now).ok().unwrap();
+        assert!(start.attach(()).is_ok());
+        assert!(start.release(now, false));
+        let mut lease = manager.checkout(now, true).ok().unwrap();
+        assert!(lease.mark_ready(now));
+        assert!(generation_fresh(&manager, &lease, || fence.quiet()));
+        // Mutate only the unseen re-export between send and synthetic reply.
+        let same_time = fs::metadata(&facade).unwrap().modified().unwrap();
+        let source_before = fs::read(&source).unwrap();
+        let target_before = fs::read(&target).unwrap();
+        fs::write(&facade, "pub use b::call;").unwrap();
         File::options()
             .write(true)
-            .open(&config.program)
+            .open(facade)
+            .unwrap()
+            .set_modified(same_time)
+            .unwrap();
+        assert_eq!(fs::read(source).unwrap(), source_before);
+        assert_eq!(fs::read(target).unwrap(), target_before);
+        assert!(!generation_fresh(&manager, &lease, || fence.quiet()));
+        assert_eq!(
+            lease.with_reply(Instant::now(), || panic!("must reject late reply")),
+            None::<()>
+        );
+        assert_eq!(
+            manager.start(Instant::now()).err(),
+            Some(SessionState::Stale)
+        );
+        let old = lease.stamp();
+        drop(lease);
+        assert_ne!(manager.start(Instant::now()).ok().unwrap().stamp(), old);
+    }
+    #[test]
+    fn executable_content_identity_detects_same_length_restored_timestamp() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("server");
+        fs::write(&binary, b"server-v1").unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(1);
+        let before = binary_digest(&binary, deadline()).unwrap();
+        let modified = fs::metadata(&binary).unwrap().modified().unwrap();
+        fs::write(&binary, b"server-v2").unwrap();
+        File::options()
+            .write(true)
+            .open(&binary)
             .unwrap()
             .set_modified(modified)
             .unwrap();
-        let after = key(&config, &server, Some([0; 32])).unwrap();
-        assert_ne!(before.digest, after.digest);
-    }
-
-    #[test]
-    fn missing_root_or_unknown_configuration_refuse_retention() {
-        let (_temp, config, _server) = configured();
-        let deadline = || Instant::now() + Duration::from_secs(1);
-        fs::write(config.root.join("rust-project.json"), "{}").unwrap();
-        assert!(configuration_digest(&config.root, deadline()).is_none());
-        fs::remove_file(config.root.join("rust-project.json")).unwrap();
-        fs::write(
-            config.root.join("Cargo.lock"),
-            vec![0; MAX_CONFIG_BYTES as usize + 1],
-        )
-        .unwrap();
-        assert!(configuration_digest(&config.root, deadline()).is_none());
-        fs::remove_file(config.root.join("Cargo.lock")).unwrap();
-        fs::remove_file(config.root.join("Cargo.toml")).unwrap();
-        assert!(configuration_digest(&config.root, deadline()).is_none());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlink_configuration_is_not_absence_or_content() {
-        let (_temp, config, _server) = configured();
-        std::os::unix::fs::symlink("missing", config.root.join("rust-toolchain")).unwrap();
-        assert!(
-            configuration_digest(&config.root, Instant::now() + Duration::from_secs(1)).is_none()
-        );
-        fs::remove_file(config.root.join("rust-toolchain")).unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(outside.path(), config.root.join(".cargo")).unwrap();
-        assert!(
-            configuration_digest(&config.root, Instant::now() + Duration::from_secs(1)).is_none()
-        );
+        assert_ne!(before, binary_digest(&binary, deadline()).unwrap());
     }
 }
