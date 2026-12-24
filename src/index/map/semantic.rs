@@ -109,32 +109,33 @@ fn spread_offsets(offsets: Vec<usize>, limit: usize) -> Vec<usize> {
 
 /// Match the *selection range*, not a coincidental name elsewhere in a
 /// definition's body. Refuse ambiguous/inexact locations and impl blocks.
-fn match_definition(source: &str, symbols: &[Symbol], range: Range<usize>) -> Option<usize> {
+fn match_definition(
+    source: &str,
+    symbols: &[Symbol],
+    range: Range<usize>,
+    deadline: Instant,
+) -> Option<usize> {
     let text = source.get(range.clone())?;
     if text.is_empty() {
         return None;
     }
     let name = text.strip_prefix("r#").unwrap_or(text);
-    if !name.chars().all(is_ident_char)
-        || source
-            .get(..range.start)?
-            .chars()
-            .next_back()
-            .is_some_and(is_ident_char)
-        || source
-            .get(range.end..)?
-            .chars()
-            .next()
-            .is_some_and(is_ident_char)
-    {
+    if !name.chars().all(is_ident_char) {
         return None;
     }
+    let budget = deadline.checked_duration_since(Instant::now())?;
+    let (tree, _, incomplete) = parser::navigation_tree(Lang::Rust, source, budget).ok()?;
+    if incomplete || Instant::now() >= deadline {
+        return None;
+    }
+    // Exact declaration owner, not merely a matching token in the
+    // declaration's signature/body. Same strict rule as find_definition.
+    let owner = crate::lsp::rust::declaration_owner(&tree, &range)?;
     let mut found = symbols.iter().enumerate().filter(|(_, symbol)| {
         symbol.kind != SymbolKind::Impl
             && symbol.name == name
-            && symbol.start_byte <= range.start
-            && range.end <= symbol.end_byte
-            && symbol.body.is_none_or(|(start, _)| range.end <= start)
+            && symbol.start_byte == owner.start
+            && symbol.end_byte == owner.end
     });
     let (index, _) = found.next()?;
     found.next().is_none().then_some(index)
@@ -301,7 +302,9 @@ pub(super) fn collect(
             let mut edge = None;
             match result {
                 Ok(Some(location)) => {
-                    if let Some(&target) = index.get(&location.path)
+                    if location.origin_matches(&source.source, byte)
+                        && session.covers_target(&location.path)
+                        && let Some(&target) = index.get(&location.path)
                         && let Some(target_source) = loaded.get(&target).cloned().or_else(|| {
                             checked_file(root, &paths[target], access, cache, &digests[target])
                         })
@@ -310,6 +313,7 @@ pub(super) fn collect(
                             &target_source.source,
                             &target_source.parsed.symbols,
                             range,
+                            query_deadline,
                         )
                     {
                         edge = Some(DefinitionEdge {
@@ -420,17 +424,30 @@ mod tests {
         assert_eq!(tokens, ["alias", "load", "get"]);
         assert_eq!(spread_offsets((0..10).collect(), 3), vec![0, 4, 9]);
     }
+    fn match_test(source: &str, symbols: &[Symbol], range: Range<usize>) -> Option<usize> {
+        match_definition(
+            source,
+            symbols,
+            range,
+            Instant::now() + Duration::from_secs(1),
+        )
+    }
     #[test]
     fn definition_location_is_exact_not_a_body_mention() {
         let source = "pub fn load() { load(); }\nfn next() {}";
         let parsed = parser::parse_source(Lang::Rust, source).unwrap();
-        assert_eq!(match_definition(source, &parsed.symbols, 7..11), Some(0));
+        assert_eq!(match_test(source, &parsed.symbols, 7..11), Some(0));
         let body = source.find("{ load").unwrap() + 2;
-        assert_eq!(
-            match_definition(source, &parsed.symbols, body..body + 4),
-            None
-        );
-        assert_eq!(match_definition(source, &parsed.symbols, 8..11), None);
+        assert_eq!(match_test(source, &parsed.symbols, body..body + 4), None);
+        assert_eq!(match_test(source, &parsed.symbols, 8..11), None);
+    }
+
+    #[test]
+    fn definition_location_rejects_same_named_parameter_or_signature_reference() {
+        let source = "fn foo(foo: Foo) { }";
+        let parsed = parser::parse_source(Lang::Rust, source).unwrap();
+        assert!(match_test(source, &parsed.symbols, 3..6).is_some());
+        assert!(match_test(source, &parsed.symbols, 7..10).is_none());
     }
 
     #[test]
@@ -439,8 +456,8 @@ mod tests {
         let parsed = parser::parse_source(Lang::Rust, source).unwrap();
         let first = source.find("load").unwrap();
         let second = source.rfind("load").unwrap();
-        let a = match_definition(source, &parsed.symbols, first..first + 4).unwrap();
-        let b = match_definition(source, &parsed.symbols, second..second + 4).unwrap();
+        let a = match_test(source, &parsed.symbols, first..first + 4).unwrap();
+        let b = match_test(source, &parsed.symbols, second..second + 4).unwrap();
         assert_ne!(a, b);
         assert_eq!(parsed.symbols[a].qualified_name(), "a::load");
         assert_eq!(parsed.symbols[b].qualified_name(), "b::load");

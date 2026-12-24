@@ -179,7 +179,10 @@ fn identifier_at(tree: &tree_sitter::Tree, byte: usize) -> Option<Range<usize>> 
 /// Admit only an exact declaration name or an unambiguous simple local
 /// binding. A server response that points to a call, import use or type
 /// reference is not a verified definition merely because it is an identifier.
-fn declaration_owner(tree: &tree_sitter::Tree, range: &Range<usize>) -> Option<Range<usize>> {
+pub(crate) fn declaration_owner(
+    tree: &tree_sitter::Tree,
+    range: &Range<usize>,
+) -> Option<Range<usize>> {
     if identifier_at(tree, range.start).as_ref() != Some(range) {
         return None;
     }

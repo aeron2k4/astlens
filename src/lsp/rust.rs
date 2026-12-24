@@ -37,6 +37,7 @@ use profile::Profile;
 
 #[path = "definition.rs"]
 mod definition;
+pub(crate) use definition::declaration_owner;
 pub use definition::{DefinitionParams, find_definition};
 
 const MAX_SESSION_TIME: Duration = Duration::from_secs(5);

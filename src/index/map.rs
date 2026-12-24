@@ -3628,3 +3628,29 @@ mod quality_tests;
 #[cfg(test)]
 #[path = "map_rank_bench_tests.rs"]
 mod rank_bench_tests;
+
+#[cfg(test)]
+mod hybrid_epoch_tests {
+    use super::*;
+    #[test]
+    fn root_revocation_before_semantic_schedule_falls_back_without_service() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        std::fs::write(root.join("main.rs"), "fn run() {}").unwrap();
+        let epoch = crate::lsp::rust::semantic_epoch();
+        crate::lsp::rust::invalidate_workspace_epoch();
+        let output = codebase_map_mode_guarded(
+            &root,
+            &root,
+            &ParseCache::default(),
+            &MapOptions {
+                focus: vec!["main.rs".into()],
+                ..MapOptions::default()
+            },
+            MapMode::Hybrid,
+            epoch,
+            || true,
+        );
+        assert!(output.starts_with("mode: AST fallback (stale)"), "{output}");
+    }
+}
