@@ -202,3 +202,48 @@ can still invoke Cargo metadata and alter generated project bookkeeping
 (e.g. a missing lockfile). Use a disposable fixture or trusted project.
 Broader monorepo, Go/TS, cross-platform CI and agent-task comparisons remain
 future verification, and no new version is published solely on this evidence.
+
+### Retained synchronized documents (2026-12-24, follow-up)
+
+A separate cloud instance rebuilt the exact PR #13 head `418d7d6` and
+the candidate with Rust/rust-analyzer 1.100.1 and rust-src. Both optimized
+binaries used the same detailed MCP harness, offline Cargo, same pinned corpus
+and focus/budget above, and one analyzer at a time. Candidate retains at most
+eight exact open document snapshots (512 KiB each) in a matching idle session.
+Every checkout still hashes the complete corpus, executable and configuration,
+each source digest is checked, readiness is polled at the first query,
+and all definition responses are fresh. No semantic answers are cached.
+
+Run order on the pinned corpus: baseline, candidate, candidate, baseline
+(12 repeats following the first map each time). On the disposable fixture,
+baseline then candidate (8 repeats). Pool only samples that actually returned
+a verified hybrid map with the warm-LSP header; nearest-rank quantiles:
+
+| Corpus / binary | Warm samples | P50 | P95 | Verified sites per warm map |
+| --- | ---: | ---: | ---: | --- |
+| astlens v0.11.0 / PR #13 base | 21 | 248.00 ms | 351.96 ms | 6/24 |
+| astlens v0.11.0 / retained documents | 22 | 169.63 ms | 184.01 ms | 6/24 |
+| Rust fixture / PR #13 base | 8 | 182.62 ms | 205.89 ms | 6/6 |
+| Rust fixture / retained documents | 8 | 109.27 ms | 117.24 ms | 6/6 |
+
+The real-corpus warm p95 meets the 250 ms target in both candidate runs
+(175.36 and 235.16 ms). All warm map bodies had identical SHA-256 digests
+across baseline and candidate for each corpus; so did all unfused AST bodies.
+Both medium-corpus binaries returned 24/26 verified hybrid maps including
+resumed-indexing results. Cold medium requests still take ~4 s and return
+a marked AST fallback when indexing is pending; this is not a cold speed win.
+Sampled MCP parent RSS was up to ~34.7 MiB for the baseline and ~34.6 MiB for
+the candidate on the real corpus; descendant RSS remained unavailable, not
+zero. The snapshot bound is not a hard total analyzer RSS cap.
+
+A live same-length rewrite of the fixture's imported alias from storage to
+decoy, with its original mtime restored, invalidated the warm session.
+The next map returned a cold analyzer, 8/8 verified sites and the decoy target
+(3.24 s), not the old warm map. These are targeted correctness and latency
+results, not multi-language or general semantic accuracy claims.
+
+For body-digest comparisons, run the current example against each separately
+built binary with `BENCH_MAP_DETAIL=1 BENCH_ROUNDS=12` and the same
+explicitly trusted corpus, focus and token budget. Compare only records
+marked `(warm LSP)` for warm latency, and use body hashes and verified
+coverage to detect accidentally faster but incomplete maps.
