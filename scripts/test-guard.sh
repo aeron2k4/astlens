@@ -459,8 +459,13 @@ for runner in "bash $GUARD" "$BIN guard"; do
     reason=$(jq -n --arg c "$WS" \
       '{tool_name: "Read", cwd: $c, tool_input: {file_path: "src/main.rs"}}' |
       ASTLENS_OPENCODE=$opencode $runner | jq -r '.hookSpecificOutput.permissionDecisionReason // empty')
+    # ToolSearch uses qualified names, while its prose may name tools without
+    # the provider prefix. Verify names separately from recommendation order.
+    if [[ "$reason" != *"${prefix}read_symbols"* || "$reason" != *"${prefix}get_context"* ]]; then
+      printf 'FAIL batch read tool names (%s/%s): %s\n' "$runner" "$opencode" "$reason"; fail=1
+    fi
     case "$reason" in
-      *"${prefix}get_context"*"${prefix}read_symbols"*) ;;
+      *"read_symbols for known symbols across files;"*"get_context symbol/text/regex"*"optional task mode"*"max_tokens 2000–4000"*) ;;
       *) printf 'FAIL batch read hint (%s/%s): %s\n' "$runner" "$opencode" "$reason"; fail=1 ;;
     esac
     reason=$(jq -n --arg c "$WS" \
@@ -485,7 +490,7 @@ agy_verdict() {
 out=$(agy_verdict read_file "{\"Path\": \"$WS/src/main.rs\"}")
 [ "$(jq -r '.decision' <<<"$out")" = "deny" ] || { printf 'FAIL agy whole read: %s\n' "$out"; fail=1; }
 case "$(jq -r '.reason' <<<"$out")" in
-  *call_mcp_tool*get_context*read_symbols*) ;;
+  *call_mcp_tool*read_symbols*get_context*"optional task mode"*"max_tokens 2000–4000"*) ;;
   *) printf 'FAIL agy reason: %s\n' "$out"; fail=1 ;;
 esac
 

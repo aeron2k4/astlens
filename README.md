@@ -281,10 +281,17 @@ does.
 
 ### Fewer round trips for coding agents
 
-Start with the narrowest operation that returns enough code to act on. Use
-`get_context` with `mode: "task"` first for bug reports and concrete tasks:
-pass the symptom and distinctive technical keywords instead of guessing
-function names or reading the whole file. It ranks AST definitions using
+Choose the smallest operation that returns enough code to act on:
+
+- When exact paths and symbols are already known, use `read_symbols` to batch
+  definitions across files, or `read_symbol` for one definition.
+- For precise names or literal/regex clues, use `get_context` in
+  `symbol`, `text`, or `regex` mode to discover and read together.
+- Optional `get_context` mode `task` helps with unfamiliar, vague symptoms
+  where precise clues are missing. Pass the symptom and distinctive technical
+  keywords; it is not required for ordinary repairs.
+
+Task mode ranks AST definitions using
 lexical term rarity within the scanned scope, compound identifier anchors,
 path/name affinity and co-occurrence in signatures and bodies. Invalid directory,
 kind or regex errors are reported individually; valid sibling queries continue,
@@ -294,22 +301,24 @@ partial excerpts** with exact numbered source, signature and full declaration
 range. Reuse an exact excerpt for `replace_text` or batch any missing exact
 definitions with `read_symbols`; do not reread returned bodies.
 
-For known symbol names or text patterns, group related queries into one
-request, scoped with `dir`. Set a shared approximate token budget (default
-4000); task candidates use at most about 700 tokens each. The default query
-mode is `symbol`; choose `text` for a literal or `regex` for a regular expression.
+Group related precise queries into one request scoped with `dir`.
+Start with `max_tokens` 2000–4000 and `limit` 2–3; increase only when the
+missing evidence matters (the default budget is 4000). Task candidates use at most
+about 700 tokens each. The default query mode is `symbol`; choose `text` for a
+literal or `regex` for a regular expression.
 Task lookup is bounded by file count, scan bytes and a cooperative deadline;
 narrow the scope when search coverage is incomplete.
 
-For example, arguments for one `get_context` call:
+For example, a precise `get_context` request:
 
 ```json
 {
   "queries": [
-    {"query": "Invalid configuration is accepted after settings reload; validation cache", "mode": "task", "dir": "src"},
+    {"query": "parse_config", "mode": "symbol", "dir": "src"},
     {"query": "invalid configuration", "mode": "text", "dir": "src"}
   ],
-  "max_tokens": 2000
+  "max_tokens": 2000,
+  "limit": 2
 }
 ```
 

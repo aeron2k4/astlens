@@ -39,8 +39,8 @@ const AGY_AGENTS_MD: &str = "\
 
 When exploring, reading, or editing source code inside the workspace, prefer the `astlens` MCP server tools (`call_mcp_tool` with `ServerName: \"astlens\"`, reading `<appDataDir>/mcp/astlens/<tool>.json` once when needed) over `read_file` and `grep`/`rg`:
 
-- `get_context`: for a bug, symptom or task, first use mode `task` with the description and technical keywords; returns ranked AST candidates and exact bodies or clearly labeled excerpts. Reuse excerpts for exact `replace_text` edits; batch missing known definitions with `read_symbols`. For known clues use symbol/text/regex modes, scope with `dir`, and use a shared `max_tokens` budget.
 - `read_symbols`: batch known path/name pairs across files; `read_symbol` for a single definition. Reuse returned code rather than requesting another outline or body. Narrow missing, ambiguous or budget-limited results; do not guess.
+- `get_context`: search and read together for precise symbol names or literal/regex clues in symbol/text/regex mode. Optional mode `task` helps with unfamiliar symptoms lacking precise clues; not required for simple repairs. Narrow with `dir`, start with `max_tokens` 2000–4000 and `limit` 2–3. Reuse exact bodies or clearly labeled excerpts for edits; batch needed definitions with `read_symbols`.
 - `codebase_map` only for unfamiliar architecture, with `focus` around the task. Use `get_file_outline` or `search_symbols` when only an inventory is needed; `read_lines` when a precise line range is known.
 - `replace_symbol` / `insert_symbol`: rewrite, delete, or add a whole symbol without another full-file read. Pass `expected_source` from the returned exact source to `replace_symbol` to reject stale edits.
 - `replace_text` / `replace_lines`: exact snippet or line-range edits with tree-sitter syntax validation; do not edit code with python/perl/sed scripts.
@@ -63,7 +63,7 @@ fn agy_plugin_json() -> Result<String> {
         "repository": env!("CARGO_PKG_REPOSITORY"),
         "suggestedPrompts": [
             "Use codebase_map to summarize the core modules of this repository",
-            "For concrete tasks first call get_context mode task; reuse exact excerpts and batch missing known definitions",
+            "Batch known definitions with read_symbols; get_context for precise clues, optional task mode for unfamiliar symptoms",
             "Inspect modified definitions with changed_symbols before reviewing the diff"
         ]
     });
@@ -108,8 +108,8 @@ const MEMORY_END: &str = "<!-- astlens:end -->";
 const MEMORY_TEXT: &str = "\
 # Code navigation
 When exploring or reading source code, prefer the astlens MCP tools over Read/Grep:
-- `get_context` for a bug, symptom or task, first use mode `task` with its description and technical keywords; reuse ranked exact bodies or clearly labeled excerpts. Use symbol/text/regex for known clues, scope with `dir`, and keep a shared `max_tokens` budget. Optional references are syntax-only.
 - `read_symbols` for known path/name pairs across files; `read_symbol` for a single definition. Reuse returned code; narrow missing, ambiguous or budget-limited results rather than guessing or reading everything again.
+- `get_context` to search and read together for precise symbol names or literal/regex clues in symbol/text/regex mode. Optional mode `task` helps with unfamiliar symptoms lacking precise clues; not required for simple repairs. Narrow with `dir`, start with `max_tokens` 2000–4000 and `limit` 2–3. Reuse exact bodies or labeled excerpts; optional references are syntax-only.
 - `codebase_map` only for unfamiliar architecture, with `focus` around the task. Use `get_file_outline` or `search_symbols` for inventory only, `read_lines` for a known line range.
 - `replace_symbol` to rewrite or delete a whole function/class, `insert_symbol` to add one; no redundant Read needed. Pass `expected_source` from the returned exact source to reject stale replacements.
 - `replace_text` for any other change (an import, a few lines, several spots in one file): exact old text, which must occur once, and its replacement; reuse already-returned exact text. `replace_lines` to replace a line range, passing the lines as they are now. Do not edit code with a python/perl/sed script.
@@ -124,8 +124,8 @@ Load the tools with ToolSearch (\"select:mcp__astlens__...\") if they are deferr
 const OPENCODE_MEMORY_TEXT: &str = "\
 # Code navigation
 When exploring or reading source code, prefer the astlens MCP tools over read/grep:
-- `astlens_get_context` for a bug, symptom or task, first use mode `task` with its description and technical keywords; reuse ranked exact bodies or clearly labeled excerpts. Use symbol/text/regex for known clues, scope with `dir`, and keep a shared `max_tokens` budget. Optional references are syntax-only.
 - `astlens_read_symbols` for known path/name pairs across files; `astlens_read_symbol` for a single definition. Reuse returned code; narrow missing, ambiguous or budget-limited results rather than guessing or reading everything again.
+- `astlens_get_context` to search and read together for precise symbol names or literal/regex clues in symbol/text/regex mode. Optional mode `task` helps with unfamiliar symptoms lacking precise clues; not required for simple repairs. Narrow with `dir`, start with `max_tokens` 2000–4000 and `limit` 2–3. Reuse exact bodies or labeled excerpts; optional references are syntax-only.
 - `astlens_codebase_map` only for unfamiliar architecture, with `focus` around the task. Use `astlens_get_file_outline` or `astlens_search_symbols` for inventory only, `astlens_read_lines` for a known line range.
 - `astlens_replace_symbol` to rewrite or delete a whole function/class, `astlens_insert_symbol` to add one; no redundant read needed. Pass `expected_source` from the returned exact source to reject stale replacements.
 - `astlens_replace_text` for any other change (an import, a few lines, several spots in one file): exact old text, which must occur once, and its replacement; reuse already-returned exact text. `astlens_replace_lines` to replace a line range, passing the lines as they are now. Do not edit code with a python/perl/sed script.

@@ -2370,7 +2370,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Find relevant code and read it together. For a symptom or issue, first use mode task with concrete task description/keywords (bounded lexical ranking using technical terms, identifier anchors, scoped rarity, names, signatures, paths and body co-occurrence; exact bodies or clearly labeled excerpts). Pass queries [{query,dir?,kind?,mode?}], symbol (default), text or regex for known clues. Shared max_tokens (default 4000), 1–8 queries, 3 candidates each (limit max 5). Invalid dir/kind/pattern statuses are per query; unauthorized scopes fail closed. Results are candidates, not semantic bindings. Optional include_references adds syntax-only locators in selected files.",
+        description = "Search and read source together for precise symbol names (default mode symbol), literals (text), or regex patterns. Optional mode task ranks lexical candidates for unfamiliar symptoms without precise clues; it is not required for ordinary repairs. Pass queries [{query,dir?,kind?,mode?}], preferably a narrow dir, max_tokens 2000–4000, limit 2–3. Reuse exact bodies or labeled excerpts; batch needed known definitions with read_symbols. Limits: 1–8 queries, 3 candidates each (limit max 5). Invalid dir/kind/pattern statuses are per query; unauthorized scopes fail closed. Results are candidates, not semantic bindings. Optional include_references adds syntax-only locators in selected files.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2386,7 +2386,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Read exact numbered source for a batch of up to 20 symbols across files in one call. Pass items [{path,name,line?}] and a shared max_tokens budget (default 4000). Returns missing/ambiguous/budget statuses and complete bodies that fit. Prefer for multi-file navigation.",
+        description = "Read exact numbered source for a batch of up to 20 symbols across files in one call. Pass items [{path,name,line?}] and a shared max_tokens budget (default 4000). Returns missing/ambiguous/budget statuses and complete bodies that fit. Prefer for known multi-file definitions; start with max_tokens 2000–4000 and increase only if needed.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2706,11 +2706,7 @@ impl ServerHandler for AstLens {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "AST-aware code navigation. For a bug, symptom or concrete task, first call get_context with mode task and the task description/technical keywords rather than guessing symbol names. It ranks lexical candidates and returns exact bodies or labeled excerpts; reuse them. Batch missing known definitions with read_symbols, use replace_text for exact excerpts, and avoid repeated outlines or rereading returned code. For known names or literals use get_context symbol/text/regex. Use codebase_map only for an unfamiliar architecture, \
-                 which shows the symbols the rest of the code uses most. Prefer get_file_outline \
-                 and search_symbols to locate code, read_symbol to read one or several definitions, read_lines for a range of \
-                 lines such as a compiler error's, and read_file_pruned to read a whole file \
-                 within a token budget. Use find_definition for experimental exact-position Rust definitions with configured trust, find_references to see where a symbol is used and \
+                "AST-aware code navigation. Use read_symbols for known definitions across multiple files in one call, or read_symbol for one definition. For precise symbol names or text clues, use get_context symbol/text/regex to locate and read together. Optional mode task can help with an unfamiliar symptom when precise clues are missing; do not use it automatically for ordinary repairs. Narrow dir, start with max_tokens 2000–4000 and limit 2–3. Reuse returned exact bodies or labeled excerpts; use replace_text for exact snippets and batch any needed missing definitions. Avoid redundant codebase_map, outlines and rereads. Use codebase_map for an unfamiliar architecture, get_file_outline or search_symbols for inventory only, read_lines for a known line range, and read_file_pruned for a large file within a budget. Use find_definition for experimental exact-position Rust definitions with configured trust, find_references to see where a symbol is used and \
                  search_text instead of grep. To rewrite a whole function or class, use \
                  replace_symbol (pass expected_source from a prior read to reject stale replacements), and insert_symbol to add one, instead of reading and editing \
                  the file. For other changes (an import, a few lines, several spots in a file) \
