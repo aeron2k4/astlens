@@ -14,9 +14,10 @@
 //! weighted down, and long, specific names up, so the ranking follows the
 //! names that say where they point.
 //!
-//! A tree with more source files than `max_files` is mapped from the
-//! shallowest of them, which hold the core of most projects, rather than
-//! from the first ones in path order.
+//! When a tree exceeds the file budget, explicit focus paths are reserved
+//! first, then a bounded set of manifest-backed package/module representatives
+//! when available, and finally shallow source files. Focus paths never bypass
+//! the map scope or ignore rules. Architecture hints are syntax/path heuristics.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
