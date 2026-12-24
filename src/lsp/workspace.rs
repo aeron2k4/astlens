@@ -230,7 +230,9 @@ fn canonical_existing(path: &Path, directory: bool) -> Result<PathBuf, ResolveEr
     // Cargo can report an ordinary Windows drive path while canonicalize
     // returns the verbatim equivalent. Keep alias checks above and compare
     // the URI spelling rather than relaxing the verified path boundary.
-    if super::position::path_to_file_uri(&canonical) != super::position::path_to_file_uri(path)
+    let canonical_uri =
+        super::position::path_to_file_uri(&canonical).ok_or(ResolveError::InvalidPath)?;
+    if Some(canonical_uri) != super::position::path_to_file_uri(path)
         || if directory {
             !info.is_dir()
         } else {
@@ -1176,6 +1178,19 @@ mod tests {
         assert_eq!(
             f.resolver.metadata_plan(&f.manifest),
             Err(ResolveError::Outside)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_unrepresentable_file_uri() {
+        use std::os::unix::ffi::OsStringExt;
+        let f = Fixture::new();
+        let path = f.root.join(std::ffi::OsString::from_vec(vec![0xff]));
+        fs::write(&path, "").unwrap();
+        assert_eq!(
+            f.resolver.accept_result_path(&path),
+            Err(ResolveError::InvalidPath)
         );
     }
 
