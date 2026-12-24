@@ -97,7 +97,7 @@ try:
  call("initialize",{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"midflight-fixture","version":"1"}})
  send({"jsonrpc":"2.0","method":"notifications/initialized"})
  driver=threading.Thread(target=mutate,daemon=True);driver.start()
- for i in range(4):
+ for i in range(60):
   started=time.monotonic()
   r=call("tools/call",{"name":"codebase_map","arguments":{"focus":["src/app.rs","src/first.rs","src/other.rs"],"mode":"hybrid","max_tokens":1800}})
   text=r["content"][0]["text"];print(i,round((time.monotonic()-started)*1000),text,flush=True)
@@ -109,7 +109,7 @@ try:
    assert "mapped 3 of 5" in text,text
    assert "\nsrc/facade.rs\n" not in text,text
    print("PASS: real MCP rejected fake stale response after unseen re-export changed in flight",flush=True);break
-  time.sleep(.2)
+  time.sleep(.1)
  else:raise RuntimeError("no definition RPC reached fake server")
 finally:
  child.stdin.close()

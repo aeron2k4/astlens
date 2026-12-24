@@ -195,6 +195,9 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
     if !dir.starts_with(root) || paths.len() != digests.len() {
         return fallback("workspace scope required");
     }
+    if !paths.iter().any(|p| Lang::from_path(p) == Some(Lang::Rust)) {
+        return fallback("no sampled Rust files");
+    }
     let Some(source) = focus
         .files
         .iter()

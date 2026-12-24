@@ -135,6 +135,21 @@ class MCP:
         assert "mapped 3 of 5" in text and "\nsrc/facade.rs\n" not in text, text
         return text
 
+    def lookup(self, label):
+        # The fixture changes first::choose to other::choose (equal byte
+        # length). Direct navigation is the version-confirmed path; hybrid
+        # maps deliberately do not await edit acknowledgement.
+        column=len("pub fn run()->usize{crate::first::".encode())+1
+        start=time.monotonic()
+        rpc=self.call("tools/call",dict(name="find_definition",arguments=dict(
+            path="src/app.rs",line=1,column=column,encoding="utf-8")))
+        result=json.loads(rpc["content"][0]["text"])
+        assert not rpc.get("isError",False),rpc
+        assert result["provider"]=="rust-analyzer"
+        if result["status"]!="resolved": assert "target" not in result,result
+        print(label,round((time.monotonic()-start)*1000),json.dumps(result),flush=True)
+        return result
+
     def close(self):
         self.child.stdin.close()
         try:
@@ -180,11 +195,11 @@ def run(binary, mode, real):
         mcp = MCP(binary, root, env)
         try:
             for i in range(6):
-                before = mcp.mapping(f"{mode}-before-{i}")
-                if "definition: src/app.rs:1 run -> src/first.rs:1 choose" in before: break
+                before = mcp.lookup(f"{mode}-before-{i}")
+                if before["status"]=="resolved" and before["target"]["path"]=="src/first.rs": break
                 time.sleep(.2)
             else:
-                raise RuntimeError("could not establish initial semantic map")
+                raise RuntimeError("could not establish initial direct semantic definition")
 
             app = src/"app.rs"
             stat = app.stat()
@@ -210,20 +225,24 @@ def run(binary, mode, real):
             # Let the idle reaper observe its timer without consuming events
             # from the previously Ready process.
             time.sleep(1.15)
-            after = mcp.mapping(f"{mode}-edited")
+            after = mcp.lookup(f"{mode}-edited")
             if real:
-                if "retained LSP (version-confirmed edit)" in after:
-                    assert "definition: src/app.rs:1 run -> src/other.rs:1 choose" in after
-                    print("REAL: retained version-confirmed analyzer", flush=True)
+                if after["status"]=="resolved":
+                    assert after["target"]["path"]=="src/other.rs",after
+                    if after.get("reused"):
+                        assert after["generation"]!=before["generation"]
+                        assert after["document_version"]>before["document_version"]
+                        print("REAL: retained version-confirmed analyzer",flush=True)
+                    else:
+                        print("REAL: correct cold generation",flush=True)
                 else:
-                    assert "definition: src/app.rs:1 run -> src/first.rs:1 choose" not in after
-                    print("REAL: no retained semantic result:", after.splitlines()[0], flush=True)
+                    print("REAL: no retained semantic result:",after["status"],flush=True)
                     for i in range(8):
-                        recovered = mcp.mapping(f"real-recovered-{i}")
-                        assert "definition: src/app.rs:1 run -> src/first.rs:1 choose" not in recovered
-                        if "definition: src/app.rs:1 run -> src/other.rs:1 choose" in recovered:
-                            assert "retained LSP (version-confirmed edit)" not in recovered
-                            print("REAL: recovered correct result through cold generation", flush=True)
+                        recovered=mcp.lookup(f"real-recovered-{i}")
+                        if recovered["status"]=="resolved":
+                            assert recovered["target"]["path"]=="src/other.rs",recovered
+                            assert recovered["generation"]!=before["generation"]
+                            print("REAL: recovered correct result through cold generation",flush=True)
                             break
                         time.sleep(.2)
                     else:
@@ -234,13 +253,14 @@ def run(binary, mode, real):
             changes = [e for e in events if e["kind"] == "change"]
             if mode in ("unseen", "atomic", "default"):
                 assert not changes, events
-                assert "retained LSP (version-confirmed edit)" not in after, after
-                expected = f"definition: src/app.rs:1 run -> src/{expected_target}.rs:1 choose"
+                assert not after.get("reused",False) or after["status"]!="resolved", after
+                expected = f"src/{expected_target}.rs"
                 recovered = after
                 for i in range(6):
-                    if expected in recovered:
+                    if recovered["status"]=="resolved":
+                        assert recovered["target"]["path"]==expected,recovered
                         break
-                    recovered = mcp.mapping(f"{mode}-cold-{i}")
+                    recovered = mcp.lookup(f"{mode}-cold-{i}")
                     time.sleep(.2)
                 else:
                     raise RuntimeError("cold restart did not recover on unexpected/default edit")
@@ -254,9 +274,9 @@ def run(binary, mode, real):
             assert changes[0]["version"] > old_open["version"], events
             subsequent = events[events.index(changes[0])+1:]
             if mode == "confirmed":
-                assert "retained LSP (version-confirmed edit)" in after, after
-                assert "definition: src/app.rs:1 run -> src/other.rs:1 choose" in after, after
-                assert "definition: src/app.rs:1 run -> src/first.rs:1 choose" not in after, after
+                assert after["status"]=="resolved" and after["target"]["path"]=="src/other.rs",after
+                assert after.get("reused") and after["generation"]!=before["generation"],after
+                assert after["document_version"]>before["document_version"],after
                 definitions = [e for e in subsequent if e["kind"] == "definition"]
                 assert definitions and all(e["pid"] == old_pid and e["version"] == changes[0]["version"]
                                            for e in definitions), events
@@ -264,12 +284,14 @@ def run(binary, mode, real):
                 print("TRACE same PID", old_pid, "old version", old_open["version"], "new version", changes[0]["version"], flush=True)
             else:
                 expected = "edit_version_unconfirmed" if mode == "no_version" else "edit_readiness_unconfirmed"
-                assert f"AST fallback ({expected})" in after, after
-                assert "definition: src/app.rs" not in after, after
+                assert after["status"]==expected, after
+                assert "target" not in after, after
                 assert not any(e["kind"] == "definition" for e in subsequent), events
                 for i in range(6):
-                    recovered = mcp.mapping(f"{mode}-recovered-{i}")
-                    if "definition: src/app.rs:1 run -> src/other.rs:1 choose" in recovered: break
+                    recovered = mcp.lookup(f"{mode}-recovered-{i}")
+                    if recovered["status"]=="resolved":
+                        assert recovered["target"]["path"]=="src/other.rs",recovered
+                        break
                     time.sleep(.2)
                 else: raise RuntimeError("unconfirmed generation did not recover cold")
                 events = [json.loads(line) for line in trace.read_text().splitlines()]
