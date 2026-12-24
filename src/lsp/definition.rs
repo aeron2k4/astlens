@@ -117,7 +117,11 @@ fn checked_path(root: &Path, raw: &str, directory: bool) -> Option<PathBuf> {
     }
     let meta = path.symlink_metadata().ok()?;
     if meta.file_type().is_symlink()
-        || if directory { !meta.is_dir() } else { !meta.is_file() }
+        || if directory {
+            !meta.is_dir()
+        } else {
+            !meta.is_file()
+        }
     {
         return None;
     }
@@ -153,22 +157,31 @@ fn visible(root: &Path, path: &Path) -> bool {
 }
 
 fn identifier_at(tree: &tree_sitter::Tree, byte: usize) -> Option<Range<usize>> {
-    let token = tree.root_node().descendant_for_byte_range(byte, byte.checked_add(1)?)?;
+    let token = tree
+        .root_node()
+        .descendant_for_byte_range(byte, byte.checked_add(1)?)?;
     let range = token.byte_range();
     // Comments, strings, keywords and punctuation never become requests.
     // Refuse error recovery; generated/macro expansions are outside the
     // local source-level guarantee.
     (!tree.root_node().has_error()
         && token.child_count() == 0
-        && matches!(token.kind(), "identifier" | "field_identifier" | "type_identifier")
+        && matches!(
+            token.kind(),
+            "identifier" | "field_identifier" | "type_identifier"
+        )
         && range.contains(&byte)
         && range.len() <= MAX_TOKEN_BYTES)
         .then_some(range)
 }
 
-fn parse_at(source: &str, deadline: Instant) -> Result<(tree_sitter::Tree, Vec<parser::Symbol>), AdapterError> {
-    let (tree, symbols, incomplete) = parser::navigation_tree(Lang::Rust, source, remaining(deadline)?)
-        .map_err(|_| AdapterError::Unsupported)?;
+fn parse_at(
+    source: &str,
+    deadline: Instant,
+) -> Result<(tree_sitter::Tree, Vec<parser::Symbol>), AdapterError> {
+    let (tree, symbols, incomplete) =
+        parser::navigation_tree(Lang::Rust, source, remaining(deadline)?)
+            .map_err(|_| AdapterError::Unsupported)?;
     remaining(deadline)?;
     if incomplete || tree.root_node().has_error() {
         return Err(AdapterError::Unsupported);
@@ -176,7 +189,13 @@ fn parse_at(source: &str, deadline: Instant) -> Result<(tree_sitter::Tree, Vec<p
     Ok((tree, symbols))
 }
 
-fn endpoint(root: &Path, path: &Path, source: &str, range: Range<usize>, symbols: &[parser::Symbol]) -> Option<Endpoint> {
+fn endpoint(
+    root: &Path,
+    path: &Path,
+    source: &str,
+    range: Range<usize>,
+    symbols: &[parser::Symbol],
+) -> Option<Endpoint> {
     let relative = path.strip_prefix(root).ok()?;
     let label = relative_label(root, path)?;
     let token = source.get(range.clone())?;
@@ -195,11 +214,15 @@ fn endpoint(root: &Path, path: &Path, source: &str, range: Range<usize>, symbols
     // declaration, not for local bindings or ambiguous enclosing symbols.
     let name = token.strip_prefix("r#").unwrap_or(token);
     let mut matching = symbols.iter().filter(|symbol| {
-        symbol.kind != SymbolKind::Impl && symbol.name == name
-            && symbol.start_byte <= range.start && range.end <= symbol.end_byte
+        symbol.kind != SymbolKind::Impl
+            && symbol.name == name
+            && symbol.start_byte <= range.start
+            && range.end <= symbol.end_byte
             && symbol.body.is_none_or(|(start, _)| range.end <= start)
     });
-    let symbol = matching.next().filter(|_| matching.next().is_none())
+    let symbol = matching
+        .next()
+        .filter(|_| matching.next().is_none())
         .and_then(|symbol| navigation::symbol_identity(relative, Lang::Rust, symbol, source));
 
     Some(Endpoint {
@@ -231,7 +254,11 @@ impl Snapshot {
     }
 }
 
-pub fn find_definition(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) -> String {
+pub fn find_definition(
+    root: &Path,
+    p: &DefinitionParams,
+    current_root: impl Fn() -> bool,
+) -> String {
     // Serialize structured statuses as the MCP text payload, matching the
     // existing tool transport. No unverified server text or absolute target
     // path is included in output.
@@ -256,7 +283,8 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
         None => root.to_owned(),
     };
     result.scope = relative_label(root, &scope).unwrap_or_else(|| ".".into());
-    let Some(path) = checked_path(root, &p.path, false).filter(|path| path.starts_with(&scope)) else {
+    let Some(path) = checked_path(root, &p.path, false).filter(|path| path.starts_with(&scope))
+    else {
         return result.failure("invalid_workspace");
     };
     if Lang::from_path(&path) != Some(Lang::Rust) {
@@ -275,8 +303,12 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
         Ok(source) => source,
         Err(error) => return result.failure(error.code()),
     };
-    let Some(byte) = position_to_byte(&source.source, Position { line, character }, p.encoding.into())
-        .filter(|byte| *byte < source.source.len()) else {
+    let Some(byte) = position_to_byte(
+        &source.source,
+        Position { line, character },
+        p.encoding.into(),
+    )
+    .filter(|byte| *byte < source.source.len()) else {
         return result.failure("invalid_position");
     };
     let (tree, _) = match parse_at(&source.source, query_deadline) {
@@ -302,7 +334,9 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
         Ok((outcome, version)) => {
             result.document_version = version;
             let (status, endpoint) = match outcome {
-                DefinitionOutcome::Located(loc) => validate_target(root, &source.source, byte, &lease, loc, deadline),
+                DefinitionOutcome::Located(loc) => {
+                    validate_target(root, &source.source, byte, &lease, loc, deadline)
+                }
                 DefinitionOutcome::Ambiguous => ("ambiguous", None),
                 DefinitionOutcome::Unresolved => ("unresolved", None),
                 DefinitionOutcome::OutOfScope => ("out_of_scope", None),
@@ -312,9 +346,9 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
         Err(error) => (error.code(), None, error == AdapterError::Warming),
     };
     let source_fresh = source.matches(root, &path, deadline) && current_root();
-    let target_fresh = target.as_ref().is_none_or(|(path, snapshot, _)| {
-        snapshot.matches(root, path, deadline)
-    });
+    let target_fresh = target
+        .as_ref()
+        .is_none_or(|(path, snapshot, _)| snapshot.matches(root, path, deadline));
     let fresh = source_fresh && target_fresh;
     let finished = lease.finish(healthy && fresh, deadline);
     if !fresh || !current_root() {
@@ -333,20 +367,31 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
 }
 
 type CheckedTarget = (PathBuf, Snapshot, Endpoint);
-fn validate_target(root: &Path, source: &str, byte: usize, lease: &RustLease, loc: DefinitionLocation, deadline: Instant)
-    -> (&'static str, Option<CheckedTarget>) {
+fn validate_target(
+    root: &Path,
+    source: &str,
+    byte: usize,
+    lease: &RustLease,
+    loc: DefinitionLocation,
+    deadline: Instant,
+) -> (&'static str, Option<CheckedTarget>) {
     if !loc.origin_matches(source, byte) {
         return ("invalid_response", None);
     }
     if Lang::from_path(&loc.path) != Some(Lang::Rust)
-        || !lease.covers_target(&loc.path) || !visible(root, &loc.path) {
+        || !lease.covers_target(&loc.path)
+        || !visible(root, &loc.path)
+    {
         return ("out_of_scope", None);
     }
     let snapshot = match Snapshot::read(root, &loc.path, deadline) {
         Ok(snapshot) => snapshot,
         Err(error) => return (error.code(), None),
     };
-    let Some(range) = loc.byte_range(&snapshot.source).filter(|range| !range.is_empty()) else {
+    let Some(range) = loc
+        .byte_range(&snapshot.source)
+        .filter(|range| !range.is_empty())
+    else {
         return ("invalid_response", None);
     };
     let (tree, symbols) = match parse_at(&snapshot.source, deadline) {
@@ -370,14 +415,21 @@ mod tests {
     #[test]
     fn exact_token_and_unicode_coordinates() {
         let text = "fn run() { let café = \"🦀\"; café; }\r\n";
-        let (tree, _) = parse_at(text, Instant::now()+Duration::from_secs(1)).unwrap();
+        let (tree, _) = parse_at(text, Instant::now() + Duration::from_secs(1)).unwrap();
         let start = text.rfind("café").unwrap();
-        for encoding in [PositionEncoding::Utf8, PositionEncoding::Utf16, PositionEncoding::Utf32] {
+        for encoding in [
+            PositionEncoding::Utf8,
+            PositionEncoding::Utf16,
+            PositionEncoding::Utf32,
+        ] {
             let pos = byte_to_position(text, start, encoding).unwrap();
             assert_eq!(position_to_byte(text, pos, encoding), Some(start));
-            assert_eq!(identifier_at(&tree, start), Some(start..start+"café".len()));
+            assert_eq!(
+                identifier_at(&tree, start),
+                Some(start..start + "café".len())
+            );
         }
-        assert_eq!(identifier_at(&tree, start+"café".len()), None);
+        assert_eq!(identifier_at(&tree, start + "café".len()), None);
         assert_eq!(identifier_at(&tree, text.find('🦀').unwrap()), None);
     }
 
@@ -392,7 +444,8 @@ mod tests {
         assert!(checked_path(&root, "../outside", false).is_none());
         assert!(visible(&root, &root.join("ok.rs")));
         assert!(!visible(&root, &root.join("hidden.rs")));
-        #[cfg(unix)] {
+        #[cfg(unix)]
+        {
             std::os::unix::fs::symlink(root.join("ok.rs"), root.join("alias.rs")).unwrap();
             assert!(checked_path(&root, "alias.rs", false).is_none());
             assert!(!visible(&root, &root.join("alias.rs")));

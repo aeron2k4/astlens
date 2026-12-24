@@ -276,7 +276,11 @@ pub struct DefinitionLocation {
 
 impl DefinitionLocation {
     pub(crate) fn origin_matches(&self, source: &str, byte: usize) -> bool {
-        self.origin_range.is_none_or(|range| range.byte_range(source, self.encoding).is_some_and(|range| range.contains(&byte)))
+        self.origin_range.is_none_or(|range| {
+            range
+                .byte_range(source, self.encoding)
+                .is_some_and(|range| range.contains(&byte))
+        })
     }
 
     pub fn byte_range(&self, source: &str) -> Option<Range<usize>> {
@@ -307,7 +311,10 @@ pub(crate) enum DefinitionOutcome {
 
 impl DefinitionOutcome {
     fn location(self) -> Option<DefinitionLocation> {
-        match self { Self::Located(location) => Some(location), _ => None }
+        match self {
+            Self::Located(location) => Some(location),
+            _ => None,
+        }
     }
 }
 
@@ -339,10 +346,16 @@ fn parse_definition_outcome(
         if selection.start < outer.start || selection.end > outer.end {
             return Err(AdapterError::InvalidResponse);
         }
-        let origin = location.get("originSelectionRange").map(|value| parse_range(Some(value))).transpose()?;
+        let origin = location
+            .get("originSelectionRange")
+            .map(|value| parse_range(Some(value)))
+            .transpose()?;
         (uri, selection, Some(outer), origin)
     } else {
-        if location.get("targetRange").is_some() || location.get("targetSelectionRange").is_some() || location.get("originSelectionRange").is_some() {
+        if location.get("targetRange").is_some()
+            || location.get("targetSelectionRange").is_some()
+            || location.get("originSelectionRange").is_some()
+        {
             return Err(AdapterError::InvalidResponse);
         }
         let uri = location.get("uri").and_then(Value::as_str);
@@ -366,7 +379,11 @@ fn parse_definition_outcome(
 }
 
 #[cfg(test)]
-fn parse_definition(root: &Path, value: &Value, encoding: PositionEncoding) -> Result<Option<DefinitionLocation>, AdapterError> {
+fn parse_definition(
+    root: &Path,
+    value: &Value,
+    encoding: PositionEncoding,
+) -> Result<Option<DefinitionLocation>, AdapterError> {
     parse_definition_outcome(root, value, encoding).map(DefinitionOutcome::location)
 }
 
@@ -733,7 +750,11 @@ impl RustSession {
     }
 
     fn document_version(&self, uri: &str) -> Option<i32> {
-        self.open.0.iter().find(|document| document.uri == uri).map(|document| document.version)
+        self.open
+            .0
+            .iter()
+            .find(|document| document.uri == uri)
+            .map(|document| document.version)
     }
 
     fn query_definition(

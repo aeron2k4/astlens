@@ -1179,7 +1179,11 @@ impl Workspace {
     pub fn find_definition(&self, params: &crate::lsp::rust::DefinitionParams) -> Result<String> {
         let state = self.root_state();
         self.require_scoped_root(&state)?;
-        Ok(crate::lsp::rust::find_definition(&state.path, params, || self.root() == state.path))
+        Ok(crate::lsp::rust::find_definition(
+            &state.path,
+            params,
+            || self.root() == state.path,
+        ))
     }
 
     pub fn find_references(
@@ -2456,7 +2460,12 @@ impl AstLens {
 
     #[tool(
         description = "Experimental Rust definition lookup at an exact identifier position (line and column 1-based, UTF-8 byte columns by default). Requires explicitly trusted configured rust-analyzer and Cargo; returns structured JSON status and snapshot-bound source/target ranges. No name-only guessing or runtime dispatch claim.",
-        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true, open_world_hint = false)
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn find_definition(
         &self,

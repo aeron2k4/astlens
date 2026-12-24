@@ -583,17 +583,24 @@ impl RustLease {
         byte_offset: usize,
         deadline: Instant,
     ) -> Result<Option<DefinitionLocation>, AdapterError> {
-        self.definition_exact(path, source, byte_offset, deadline).map(|(outcome, _)| outcome.location())
+        self.definition_exact(path, source, byte_offset, deadline)
+            .map(|(outcome, _)| outcome.location())
     }
 
-    pub(crate) fn generation(&self) -> u64 { self.reservation.stamp().generation }
+    pub(crate) fn generation(&self) -> u64 {
+        self.reservation.stamp().generation
+    }
 
     pub(crate) fn covers_target(&self, target: &Path) -> bool {
         self.authority.covers_source(&self.scope, target)
     }
 
     pub(crate) fn definition_exact(
-        &mut self, path: &Path, source: &str, byte_offset: usize, deadline: Instant,
+        &mut self,
+        path: &Path,
+        source: &str,
+        byte_offset: usize,
+        deadline: Instant,
     ) -> Result<(DefinitionOutcome, Option<i32>), AdapterError> {
         let result = self.definition_inner(path, source, byte_offset, deadline);
         self.state.observe(&result);
@@ -629,7 +636,10 @@ impl RustLease {
             self.invalidate();
             return Err(AdapterError::Stale);
         }
-        let session = self.reservation.session_mut(Instant::now()).ok_or(AdapterError::Stale)?;
+        let session = self
+            .reservation
+            .session_mut(Instant::now())
+            .ok_or(AdapterError::Stale)?;
         let version = session.document_version(&uri).ok_or(AdapterError::Stale)?;
         let result = session.query_definition(uri, position, deadline)?;
         if !self.fresh() {
@@ -639,7 +649,9 @@ impl RustLease {
         self.reservation
             .with_reply(Instant::now(), || {
                 let result = match result {
-                    DefinitionOutcome::Located(loc) if !loc.path.starts_with(&self.scope) => DefinitionOutcome::OutOfScope,
+                    DefinitionOutcome::Located(loc) if !loc.path.starts_with(&self.scope) => {
+                        DefinitionOutcome::OutOfScope
+                    }
                     other => other,
                 };
                 (result, Some(version))
