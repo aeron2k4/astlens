@@ -245,13 +245,12 @@ fn canonical_existing(path: &Path, directory: bool) -> Result<PathBuf, ResolveEr
 }
 
 fn in_scope(path: &Path, root: &Path) -> Result<(), ResolveError> {
-    if let Ok(relative) = path.strip_prefix(root) {
-        if relative
+    if let Ok(relative) = path.strip_prefix(root)
+        && relative
             .components()
             .all(|part| matches!(part, Component::Normal(_)))
-        {
-            return Ok(());
-        }
+    {
+        return Ok(());
     }
     #[cfg(windows)]
     {
