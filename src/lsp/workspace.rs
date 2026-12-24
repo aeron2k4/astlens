@@ -4,7 +4,7 @@
 //! Cargo metadata is cooperative, not a sandbox. This module only prepares
 //! and validates a metadata exchange; it does not launch Cargo or an LSP.
 
-use crate::index::worktree::WorktreeRoot;
+use crate::index::{stamp::FileStamp, worktree::WorktreeRoot};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,12 +100,10 @@ fn alias(metadata: &fs::Metadata) -> bool {
     }
 }
 
-fn canonical_existing(path: &Path, directory: bool) -> Result<(), ResolveError> {
+fn canonical_existing(path: &Path, directory: bool) -> Result<PathBuf, ResolveError> {
     if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
         return Err(ResolveError::InvalidPath);
     }
-    // Inspect all existing components rather than canonicalizing through an
-    // internal alias and accidentally accepting its target.
     for ancestor in path.ancestors() {
         let info = ancestor
             .symlink_metadata()
@@ -117,7 +115,11 @@ fn canonical_existing(path: &Path, directory: bool) -> Result<(), ResolveError> 
     let info = path
         .symlink_metadata()
         .map_err(|_| ResolveError::InvalidPath)?;
-    if path.canonicalize().map_err(|_| ResolveError::InvalidPath)? != path
+    let canonical = path.canonicalize().map_err(|_| ResolveError::InvalidPath)?;
+    // Cargo can report an ordinary Windows drive path while canonicalize
+    // returns the verbatim equivalent. Keep alias checks above and compare
+    // the URI spelling rather than relaxing the verified path boundary.
+    if super::position::path_to_file_uri(&canonical) != super::position::path_to_file_uri(path)
         || if directory {
             !info.is_dir()
         } else {
@@ -126,18 +128,41 @@ fn canonical_existing(path: &Path, directory: bool) -> Result<(), ResolveError> 
     {
         return Err(ResolveError::InvalidPath);
     }
-    Ok(())
+    Ok(canonical)
 }
 
 fn in_scope(path: &Path, root: &Path) -> Result<(), ResolveError> {
-    let relative = path.strip_prefix(root).map_err(|_| ResolveError::Outside)?;
-    if relative
-        .components()
-        .any(|part| !matches!(part, Component::Normal(_)))
-    {
-        return Err(ResolveError::Outside);
+    if let Ok(relative) = path.strip_prefix(root) {
+        if relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Ok(());
+        }
     }
-    Ok(())
+    #[cfg(windows)]
+    {
+        // Accept only an equivalent ordinary/verbatim component spelling,
+        // not case guessing, drive changes, aliases, or traversal.
+        let root_path = crate::index::slash_path(root);
+        let path = crate::index::slash_path(path);
+        if let Some(suffix) = path.strip_prefix(&root_path) {
+            let relative = if suffix.is_empty() {
+                Some("")
+            } else {
+                suffix.strip_prefix('/')
+            };
+            if let Some(relative) = relative
+                && relative.split('/').all(|part| part != ".." && part != ".")
+                && Path::new(relative)
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err(ResolveError::Outside)
 }
 
 impl WorkspaceResolver {
@@ -149,13 +174,13 @@ impl WorkspaceResolver {
         result_root: PathBuf,
         cargo: PathBuf,
     ) -> Result<Self, ResolveError> {
-        canonical_existing(&trust_root, true)?;
+        let trust_root = canonical_existing(&trust_root, true)?;
         if trust_root.parent().is_none() {
             return Err(ResolveError::Outside);
         }
         in_scope(&result_root, &trust_root)?;
-        canonical_existing(&result_root, true)?;
-        canonical_existing(&cargo, false)?;
+        let result_root = canonical_existing(&result_root, true)?;
+        let cargo = canonical_existing(&cargo, false)?;
         Ok(Self {
             trust_root,
             result_root,
@@ -167,14 +192,14 @@ impl WorkspaceResolver {
     /// search a parent above the execution root or follow internal aliases.
     pub fn discover_manifest(&self, source: &Path) -> Result<PathBuf, ResolveError> {
         in_scope(source, &self.result_root)?;
-        canonical_existing(source, false)?;
+        let source = canonical_existing(source, false)?;
+        in_scope(&source, &self.result_root)?;
         let mut dir = source.parent().ok_or(ResolveError::InvalidPath)?;
         loop {
             let candidate = dir.join("Cargo.toml");
             match candidate.symlink_metadata() {
                 Ok(_) => {
-                    canonical_existing(&candidate, false)?;
-                    return Ok(candidate);
+                    return canonical_existing(&candidate, false);
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => return Err(ResolveError::InvalidPath),
@@ -186,11 +211,22 @@ impl WorkspaceResolver {
         }
     }
 
+    /// Validate an LSP-returned file separately from the Cargo workspace
+    /// root. A narrowed result scope may use a broader *already trusted*
+    /// workspace, but must never accept a definition outside that scope.
+    pub fn accept_result_path(&self, path: &Path) -> Result<PathBuf, ResolveError> {
+        in_scope(path, &self.result_root)?;
+        let canonical = canonical_existing(path, false)?;
+        in_scope(&canonical, &self.result_root)?;
+        Ok(canonical)
+    }
+
     /// Plans exactly a bounded, read-only metadata query. This is a data
     /// structure, NOT permission to launch arbitrary project executables.
     pub fn metadata_plan(&self, manifest: &Path) -> Result<MetadataPlan, ResolveError> {
         in_scope(manifest, &self.trust_root)?;
-        canonical_existing(manifest, false)?;
+        let manifest = canonical_existing(manifest, false)?;
+        in_scope(&manifest, &self.trust_root)?;
         if manifest.file_name().and_then(|n| n.to_str()) != Some("Cargo.toml") {
             return Err(ResolveError::InvalidPath);
         }
@@ -208,7 +244,13 @@ impl WorkspaceResolver {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 _ => return Err(ResolveError::Outside),
             }
-            for name in [".cargo/config", ".cargo/config.toml"] {
+            for name in [
+                "Cargo.toml",
+                ".cargo/config",
+                ".cargo/config.toml",
+                "rust-toolchain",
+                "rust-toolchain.toml",
+            ] {
                 match ancestor.join(name).symlink_metadata() {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     _ => return Err(ResolveError::Outside),
@@ -241,7 +283,8 @@ impl WorkspaceResolver {
     }
 
     /// Validate a bounded successful response (e.g. from a fake runner). All
-    /// accepted paths stay inside the result scope. An inaccessible local
+    /// metadata paths must stay inside the execution scope. Result
+    /// URIs are validated separately with accept_result_path. An inaccessible local
     /// dependency, external member, symlink, or missing target is an error.
     /// This does not establish that Cargo itself never accessed other files.
     pub fn validate_metadata(
@@ -252,18 +295,20 @@ impl WorkspaceResolver {
         if bytes.len() > MAX_METADATA_BYTES {
             return Err(ResolveError::Limit);
         }
-        in_scope(manifest, &self.result_root)?;
-        canonical_existing(manifest, false)?;
-        let data: Metadata = serde_json::from_slice(bytes).map_err(|_| ResolveError::Metadata)?;
+        in_scope(manifest, &self.trust_root)?;
+        let manifest = canonical_existing(manifest, false)?;
+        let mut data: Metadata =
+            serde_json::from_slice(bytes).map_err(|_| ResolveError::Metadata)?;
         if data.packages.is_empty()
             || data.packages.len() > MAX_PACKAGES
             || data.workspace_members.len() > MAX_PACKAGES
         {
             return Err(ResolveError::Limit);
         }
-        in_scope(&data.workspace_root, &self.result_root)?;
-        canonical_existing(&data.workspace_root, true)?;
-        in_scope(manifest, &data.workspace_root)?;
+        in_scope(&data.workspace_root, &self.trust_root)?;
+        data.workspace_root = canonical_existing(&data.workspace_root, true)?;
+        in_scope(&data.workspace_root, &self.trust_root)?;
+        in_scope(&manifest, &data.workspace_root)?;
 
         let members: BTreeSet<_> = data.workspace_members.iter().collect();
         if members.len() != data.workspace_members.len() || members.len() != data.packages.len() {
@@ -279,9 +324,10 @@ impl WorkspaceResolver {
                 return Err(ResolveError::Metadata);
             }
             in_scope(&pkg.manifest_path, &data.workspace_root)?;
-            canonical_existing(&pkg.manifest_path, false)?;
-            if pkg.manifest_path.file_name().and_then(|n| n.to_str()) != Some("Cargo.toml")
-                || !manifests.insert(pkg.manifest_path.clone())
+            let member_manifest = canonical_existing(&pkg.manifest_path, false)?;
+            in_scope(&member_manifest, &data.workspace_root)?;
+            if member_manifest.file_name().and_then(|n| n.to_str()) != Some("Cargo.toml")
+                || !manifests.insert(member_manifest)
             {
                 return Err(ResolveError::Metadata);
             }
@@ -292,21 +338,23 @@ impl WorkspaceResolver {
                 return Err(ResolveError::Limit);
             }
             for target in &pkg.targets {
-                in_scope(&target.src_path, &self.result_root)?;
-                canonical_existing(&target.src_path, false)?;
+                in_scope(&target.src_path, &self.trust_root)?;
+                let target_path = canonical_existing(&target.src_path, false)?;
+                in_scope(&target_path, &self.trust_root)?;
             }
             for dep in &pkg.dependencies {
                 if let Some(path) = &dep.path {
-                    in_scope(path, &self.result_root)?;
-                    canonical_existing(path, true)?;
-                    let dep_manifest = path.join("Cargo.toml");
-                    canonical_existing(&dep_manifest, false)?;
+                    in_scope(path, &self.trust_root)?;
+                    let path = canonical_existing(path, true)?;
+                    in_scope(&path, &self.trust_root)?;
+                    let dep_manifest = canonical_existing(&path.join("Cargo.toml"), false)?;
+                    in_scope(&dep_manifest, &self.trust_root)?;
                     dependencies.insert(dep_manifest);
                 }
             }
         }
         let workspace_manifest = data.workspace_root.join("Cargo.toml");
-        if manifest != workspace_manifest && !manifests.contains(manifest) {
+        if manifest != workspace_manifest && !manifests.contains(&manifest) {
             return Err(ResolveError::Metadata);
         }
         manifests.insert(workspace_manifest);
@@ -338,6 +386,9 @@ impl WorkspaceResolver {
                     ".cargo/config.toml",
                     "rust-toolchain",
                     "rust-toolchain.toml",
+                    "rust-analyzer.toml",
+                    ".rust-analyzer.toml",
+                    "rust-project.json",
                 ] {
                     paths.entry(dir.join(name)).or_insert(false);
                 }
@@ -376,15 +427,41 @@ impl WorkspaceResolver {
             match path.symlink_metadata() {
                 Err(e) if !required && e.kind() == io::ErrorKind::NotFound => digest.update([0]),
                 Ok(info) if info.is_file() && !alias(&info) => {
-                    let file = root.open(relative).ok_or(ResolveError::InvalidPath)?;
+                    if path.file_name().and_then(|n| n.to_str()) == Some("rust-project.json") {
+                        return Err(ResolveError::Metadata);
+                    }
+                    let mut file = root.open(relative).ok_or(ResolveError::InvalidPath)?;
+                    let before = FileStamp::from_metadata(
+                        &file.metadata().map_err(|_| ResolveError::InvalidPath)?,
+                    )
+                    .map_err(|_| ResolveError::InvalidPath)?;
+                    if before.len > MAX_CONFIG_BYTES {
+                        return Err(ResolveError::Limit);
+                    }
                     let mut bytes = Vec::new();
-                    file.take(MAX_CONFIG_BYTES + 1)
+                    (&mut file)
+                        .take(MAX_CONFIG_BYTES + 1)
                         .read_to_end(&mut bytes)
                         .map_err(|_| ResolveError::InvalidPath)?;
                     total_bytes = total_bytes.saturating_add(bytes.len());
                     if bytes.len() as u64 > MAX_CONFIG_BYTES || total_bytes > MAX_TOTAL_CONFIG_BYTES
                     {
                         return Err(ResolveError::Limit);
+                    }
+                    let final_stamp = FileStamp::from_metadata(
+                        &file.metadata().map_err(|_| ResolveError::InvalidPath)?,
+                    )
+                    .map_err(|_| ResolveError::InvalidPath)?;
+                    let reopened = root.open(relative).ok_or(ResolveError::InvalidPath)?;
+                    let current = FileStamp::from_metadata(
+                        &reopened.metadata().map_err(|_| ResolveError::InvalidPath)?,
+                    )
+                    .map_err(|_| ResolveError::InvalidPath)?;
+                    if before != final_stamp
+                        || before != current
+                        || before.len != bytes.len() as u64
+                    {
+                        return Err(ResolveError::InvalidPath);
                     }
                     digest.update([1]);
                     digest.update(bytes.len().to_le_bytes());
@@ -537,6 +614,39 @@ mod tests {
             ),
             Err(ResolveError::Outside)
         ));
+    }
+
+    #[test]
+    fn scoped_query_can_reuse_broader_explicit_workspace_but_not_external_results() {
+        let f = Fixture::new();
+        let scoped =
+            WorkspaceResolver::new(f.root.clone(), f.root.join("src"), f.resolver.cargo.clone())
+                .unwrap();
+        let outside_scope = f.root.join("other.rs");
+        fs::write(&outside_scope, "").unwrap();
+        assert_eq!(scoped.discover_manifest(&f.source).unwrap(), f.manifest);
+        assert_eq!(
+            scoped
+                .validate_metadata(&f.manifest, &serde_json::to_vec(&f.metadata()).unwrap())
+                .unwrap()
+                .workspace_root,
+            f.root
+        );
+        assert_eq!(scoped.accept_result_path(&f.source).unwrap(), f.source);
+        assert_eq!(
+            scoped.accept_result_path(&outside_scope),
+            Err(ResolveError::Outside)
+        );
+    }
+
+    #[test]
+    fn ancestor_manifest_blocks_predictably_wider_metadata_execution() {
+        let f = Fixture::new();
+        fs::write(f.root.parent().unwrap().join("Cargo.toml"), "[workspace]\n").unwrap();
+        assert_eq!(
+            f.resolver.metadata_plan(&f.manifest),
+            Err(ResolveError::Outside)
+        );
     }
 
     #[cfg(unix)]
