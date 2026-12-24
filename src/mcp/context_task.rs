@@ -3,7 +3,8 @@
 use super::*;
 use std::collections::BTreeSet;
 
-const MAX_TERMS: usize = 12;
+pub(super) const MAX_TERMS: usize = 16;
+const MAX_ANCHORS: usize = 8;
 const MAX_TERM_BYTES: usize = 48;
 pub(super) const MAX_TASK_SCAN_BYTES: usize = 48 * 1024 * 1024;
 const MAX_SYMBOL_LINE_VISITS: usize = 200_000;
@@ -13,6 +14,8 @@ pub(super) const TASK_ITEM_BYTES: usize = 2800;
 #[derive(Debug)]
 pub(super) struct TaskQuery {
     terms: Vec<String>,
+    technical: u16,
+    anchors: Vec<String>,
 }
 
 fn stem(word: &str) -> &str {
@@ -23,10 +26,18 @@ fn stem(word: &str) -> &str {
     for suffix in ["ing", "ed", "s"] {
         if let Some(stem) = word.strip_suffix(suffix)
             && stem.len() >= 4
+            && !(suffix == "s"
+                && (word.ends_with("us") || word.ends_with("ss") || word.ends_with("is")))
         {
             base = stem;
             break;
         }
+    }
+    // A light suffix heuristic; do not plural-strip words like focus.
+    if let Some(stem) = base.strip_suffix("ion")
+        && stem.len() >= 4
+    {
+        base = stem;
     }
     // restore/restored, cache/caches; this is a lexical heuristic.
     if let Some(stem) = base.strip_suffix('e')
@@ -102,6 +113,30 @@ fn stopword(word: &str) -> bool {
             | "instead"
             | "return"
             | "returns"
+            | "regression"
+            | "smallest"
+            | "production"
+            | "modify"
+            | "modification"
+            | "behavior"
+            | "identify"
+            | "cause"
+            | "continues"
+            | "appear"
+            | "appears"
+            | "report"
+            | "reports"
+            | "preserve"
+            | "preserv"
+            | "relevant"
+            | "unrelated"
+            | "explicit"
+            | "requested"
+            | "request"
+            | "both"
+            | "another"
+            | "same"
+            | "different"
     )
 }
 
@@ -141,26 +176,95 @@ fn words(text: &str, mut visit: impl FnMut(&str)) {
     flush(&mut word, &mut too_long, &mut visit);
 }
 
+fn identifiers(text: &str, mut visit: impl FnMut(&str)) {
+    for token in text.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        if !token.is_empty() && token.len() <= MAX_TERM_BYTES {
+            visit(token);
+        }
+    }
+}
+
+fn code_like(token: &str) -> bool {
+    token.contains('_')
+        || token
+            .chars()
+            .zip(token.chars().skip(1))
+            .any(|(a, b)| a.is_lowercase() && b.is_uppercase())
+}
+
+fn similar_term(word: &str, term: &str) -> bool {
+    word == term
+        || (word.is_ascii()
+            && term.is_ascii()
+            && word.len().min(term.len()) >= 5
+            && word.len().abs_diff(term.len()) <= 3
+            && (word.starts_with(term) || term.starts_with(word)))
+}
+
 impl TaskQuery {
     pub(super) fn new(query: &str) -> Result<Self> {
+        let mut technical = BTreeSet::new();
+        let mut anchors = Vec::new();
+        // Keep explicitly spelled identifiers (including compounds) and path
+        // components. A full compound is independent evidence from its words.
+        identifiers(query, |token| {
+            if code_like(token) && token.len() >= 3 {
+                let lower = token.to_lowercase();
+                if anchors.len() < MAX_ANCHORS && !anchors.contains(&lower) {
+                    anchors.push(lower);
+                }
+                words(token, |word| {
+                    technical.insert(stem(word).to_owned());
+                });
+            }
+        });
+        for token in query.split_whitespace() {
+            if token.contains('/') || token.contains("::") || token.starts_with('`') {
+                words(token, |word| {
+                    technical.insert(stem(word).to_owned());
+                });
+                identifiers(token, |word| {
+                    let lower = word.to_lowercase();
+                    if word.len() >= 3 && anchors.len() < MAX_ANCHORS && !anchors.contains(&lower) {
+                        anchors.push(lower);
+                    }
+                });
+            }
+        }
         let mut seen = BTreeSet::new();
         let mut terms = Vec::new();
         words(query, |word| {
             let word = stem(word);
-            let min = if word.is_ascii() { 3 } else { 2 };
-            if word.chars().count() >= min && !stopword(word) && seen.insert(word.to_owned()) {
-                terms.push(word.to_owned());
+            let is_technical = technical.contains(word);
+            let min = if word.is_ascii() && !is_technical {
+                3
+            } else {
+                2
+            };
+            if word.chars().count() >= min
+                && (is_technical || !stopword(word))
+                && seen.insert(word.to_owned())
+            {
+                terms.push((word.to_owned(), is_technical));
             }
         });
-        if terms.len() > MAX_TERMS {
-            // Prefer longer distinctive words, with original order as the tie-break.
-            terms.sort_by_key(|s| std::cmp::Reverse(s.chars().count()));
-            terms.truncate(MAX_TERMS);
-        }
+        // Prefer technical spelling, retain original order for prose and short
+        // words rather than discarding map/io/etc in favor of long generic prose.
+        terms.sort_by_key(|(_, technical)| !*technical);
+        terms.truncate(MAX_TERMS);
         if terms.is_empty() {
             bail!("task query needs at least one nontrivial keyword");
         }
-        Ok(Self { terms })
+        let technical =
+            terms.iter().enumerate().fold(
+                0,
+                |mask, (i, (_, technical))| if *technical { mask | (1 << i) } else { mask },
+            );
+        Ok(Self {
+            terms: terms.into_iter().map(|(word, _)| word).collect(),
+            technical,
+            anchors,
+        })
     }
 
     pub(super) fn mask(&self, text: &str) -> u16 {
@@ -168,12 +272,32 @@ impl TaskQuery {
         words(text, |word| {
             let word = stem(word);
             for (i, term) in self.terms.iter().enumerate() {
-                if word == term {
+                if similar_term(word, term) {
                     mask |= 1 << i;
                 }
             }
         });
         mask
+    }
+
+    pub(super) fn anchor_mask(&self, text: &str) -> u8 {
+        if self.anchors.is_empty() {
+            return 0;
+        }
+        let mut mask = 0;
+        identifiers(text, |token| {
+            let token = token.to_lowercase();
+            for (i, anchor) in self.anchors.iter().enumerate() {
+                if token == *anchor {
+                    mask |= 1 << i;
+                }
+            }
+        });
+        mask
+    }
+
+    pub(super) fn priors(&self) -> [u8; MAX_TERMS] {
+        std::array::from_fn(|i| if self.technical & (1 << i) != 0 { 4 } else { 2 })
     }
 
     pub(super) fn label(&self, mask: u16) -> String {
@@ -187,12 +311,100 @@ impl TaskQuery {
     }
 }
 
+/// Corpus statistics apply only to the verified, bounded scope actually read.
+#[derive(Debug, Default)]
+pub(super) struct TaskStats {
+    files: usize,
+    freq: [usize; MAX_TERMS],
+}
+
+impl TaskStats {
+    pub(super) fn observe(&mut self, mask: u16) {
+        self.files += 1;
+        for (i, count) in self.freq.iter_mut().enumerate() {
+            *count += usize::from(mask & (1 << i) != 0);
+        }
+    }
+
+    pub(super) fn weights(&self, query: &TaskQuery) -> [u8; MAX_TERMS] {
+        let prior = query.priors();
+        std::array::from_fn(|i| {
+            let ratio = ((self.files + 1) / (self.freq[i] + 1)).max(1);
+            prior[i] + (ratio.ilog2().min(5) as u8) * 2
+        })
+    }
+}
+
+fn weight(mask: u16, weights: &[u8; MAX_TERMS]) -> u32 {
+    weights
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| mask & (1 << i) != 0)
+        .map(|(_, &w)| u32::from(w))
+        .sum()
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LexEvidence {
+    name: u16,
+    signature: u16,
+    parent: u16,
+    body: u16,
+    path: u16,
+    local: u16,
+    center: u16,
+    name_anchor: u8,
+    body_anchor: u8,
+    file_anchor: u8,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TaskHit {
     pub(super) score: u32,
     pub(super) line: usize,
     pub(super) mask: u16,
     pub(super) is_test: bool,
+    evidence: LexEvidence,
+    kind: SymbolKind,
+    kind_explicit: bool,
+}
+
+impl TaskHit {
+    pub(super) fn rerank(&mut self, weights: &[u8; MAX_TERMS]) {
+        let e = self.evidence;
+        let direct = e.name | e.signature | e.body;
+        let mut relevance = weight(direct, weights) * 18
+            + weight(e.name, weights) * 20
+            + weight(e.signature, weights) * 8
+            + weight(e.body, weights) * 4
+            + weight(e.parent, weights) * 4
+            // Directory and file-name affinity remains meaningful even when
+            // the term occurs in body code; not a semantic relationship.
+            + weight(e.path, weights) * 13
+            + weight(e.local, weights) * 8
+            + weight(e.center, weights) * 6
+            + e.name_anchor.count_ones() * 80
+            + e.body_anchor.count_ones() * 30
+            + e.file_anchor.count_ones() * 12;
+        if self.kind.is_callable() {
+            relevance += 30;
+        } else if !self.kind_explicit && e.name_anchor == 0 {
+            // Declaration bodies and prose constants collect many unrelated
+            // words. Prefer callable evidence unless a type is explicitly named.
+            relevance = match self.kind {
+                SymbolKind::Constant | SymbolKind::Variable | SymbolKind::Module => relevance / 8,
+                SymbolKind::Impl
+                | SymbolKind::Class
+                | SymbolKind::Trait
+                | SymbolKind::Interface => relevance / 4,
+                _ => relevance / 2,
+            };
+        }
+        if self.is_test {
+            relevance = relevance * 3 / 4;
+        }
+        self.score = u32::MAX - relevance;
+    }
 }
 
 fn test_path(path: &Path) -> bool {
@@ -221,7 +433,9 @@ fn test_symbol(sym: &Symbol) -> bool {
 /// source. Whole-file byte bounds are enforced by the caller.
 pub(super) struct TaskIndex<'a> {
     query: &'a TaskQuery,
-    lines: Vec<u16>,
+    lines: Vec<(u16, u8)>,
+    file_anchor: u8,
+    kind_explicit: bool,
     source: &'a str,
     path_mask: u16,
     test_path: bool,
@@ -232,9 +446,17 @@ pub(super) struct TaskIndex<'a> {
 
 impl<'a> TaskIndex<'a> {
     pub(super) fn new(query: &'a TaskQuery, path: &Path, source: &'a str) -> Self {
+        let lines: Vec<_> = source
+            .lines()
+            .map(|line| (query.mask(line), query.anchor_mask(line)))
+            .collect();
+        let file_anchor =
+            lines.iter().fold(0, |a, (_, b)| a | b) | query.anchor_mask(&path.to_string_lossy());
         Self {
             query,
-            lines: source.lines().map(|line| query.mask(line)).collect(),
+            lines,
+            file_anchor,
+            kind_explicit: false,
             source,
             path_mask: query.mask(&path.to_string_lossy()),
             test_path: test_path(path),
@@ -242,6 +464,11 @@ impl<'a> TaskIndex<'a> {
             boundary_bytes: 0,
             partial: false,
         }
+    }
+
+    pub(super) fn with_kind(mut self, explicit: bool) -> Self {
+        self.kind_explicit = explicit;
+        self
     }
 
     pub(super) fn rank(&mut self, sym: &Symbol) -> Option<TaskHit> {
@@ -278,8 +505,14 @@ impl<'a> TaskIndex<'a> {
         let name = self.query.mask(&sym.name);
         let parent = sym.parent.as_ref().map_or(0, |p| self.query.mask(p));
         let signature = self.query.mask(&sym.signature);
-        let first_mask = self.query.mask(first_text);
-        let last_mask = self.query.mask(last_text);
+        let first_mask = (
+            self.query.mask(first_text),
+            self.query.anchor_mask(first_text),
+        );
+        let last_mask = (
+            self.query.mask(last_text),
+            self.query.anchor_mask(last_text),
+        );
         let line_mask = |i: usize| {
             if i == 0 {
                 first_mask
@@ -290,23 +523,31 @@ impl<'a> TaskIndex<'a> {
             }
         };
         let mut body = 0;
+        let mut body_anchor = 0;
         let (mut local_best, mut best_line) = (0u32, sym.start_line);
+        let (mut best_near, mut best_center) = (0u16, 0u16);
+        let priors = self.query.priors();
         let mut previous = 0;
         for i in 0..lines.len() {
-            let line = line_mask(i);
+            let (line, anchor) = line_mask(i);
             body |= line;
+            body_anchor |= anchor;
             let nearby = previous
                 | line
                 | if i + 1 < lines.len() {
-                    line_mask(i + 1)
+                    line_mask(i + 1).0
                 } else {
                     0
                 };
-            // Distinct terms matter, not repeated occurrences or sheer body size.
-            let local = nearby.count_ones() * 3 + line.count_ones() * 2;
+            // Exact code-like spelling and nearby distinct terms select useful
+            // evidence; repeating a common term doesn't increase the score.
+            let local =
+                weight(nearby, &priors) * 3 + weight(line, &priors) * 2 + anchor.count_ones() * 12;
             if line != 0 && local > local_best {
                 local_best = local;
                 best_line = first + i + 1;
+                best_near = nearby;
+                best_center = line;
             }
             previous = line;
         }
@@ -316,41 +557,29 @@ impl<'a> TaskIndex<'a> {
         }
         let mask = direct | parent | self.path_mask;
         let is_test = self.test_path || test_symbol(sym);
-        let distinct = direct.count_ones();
-        let mut relevance = distinct * 18
-            + name.count_ones() * 25
-            + signature.count_ones() * 10
-            + body.count_ones() * 4
-            + parent.count_ones() * 4
-            + (self.path_mask & !direct).count_ones() * 3
-            + local_best * 8;
-        if sym.kind.is_callable() {
-            relevance += 12;
-        } else if matches!(
-            sym.kind,
-            SymbolKind::Impl
-                | SymbolKind::Module
-                | SymbolKind::Class
-                | SymbolKind::Trait
-                | SymbolKind::Interface
-        ) {
-            // Containers inherit their children's terms. Don't let them drown
-            // the narrower executable definitions unless directly named.
-            relevance = if name == 0 {
-                relevance / 4
-            } else {
-                relevance / 2
-            };
-        }
-        if is_test {
-            relevance = relevance * 3 / 4;
-        }
-        Some(TaskHit {
-            score: u32::MAX - relevance,
+        let evidence = LexEvidence {
+            name,
+            signature,
+            parent,
+            body,
+            path: self.path_mask,
+            local: best_near,
+            center: best_center,
+            name_anchor: self.query.anchor_mask(&sym.name),
+            body_anchor,
+            file_anchor: self.file_anchor,
+        };
+        let mut hit = TaskHit {
+            score: 0,
             line: best_line,
             mask,
             is_test,
-        })
+            evidence,
+            kind: sym.kind,
+            kind_explicit: self.kind_explicit,
+        };
+        hit.rerank(&priors);
+        Some(hit)
     }
 }
 
@@ -362,8 +591,8 @@ mod tests {
     fn task_terms_normalize_bound_and_preserve_unicode() {
         let q = TaskQuery::new("stale cache restored timestamp café cache").unwrap();
         assert_eq!(q.mask("staleCache restore_timestamp CAFÉ").count_ones(), 5);
-        let q = TaskQuery::new("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar").unwrap();
-        assert_eq!(q.mask("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar").count_ones(), MAX_TERMS as u32);
+        let q = TaskQuery::new("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango").unwrap();
+        assert_eq!(q.mask("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango").count_ones(), MAX_TERMS as u32);
         assert!(TaskQuery::new("the and the").is_err());
     }
 }
