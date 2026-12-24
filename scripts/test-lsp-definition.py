@@ -179,7 +179,7 @@ def run(binary, real):
                 code = code.replace(name,repr(str(path)))
             server.write_text("#!"+sys.executable+"\n"+code)
             server.chmod(0o755)
-        env = dict(os.environ, ASTLENS_LSP_TRUSTED_ROOT=str(root), ASTLENS_LSP_CARGO_HOME=str(home),
+        env = dict(os.environ, ASTLENS_LSP_PROFILE="managed-full", ASTLENS_LSP_TRUSTED_ROOT=str(root), ASTLENS_LSP_CARGO_HOME=str(home),
                    ASTLENS_LSP_RUST_ANALYZER=str(server), ASTLENS_CACHE_DIR=str(cache),
                    ASTLENS_LOG="off")
         for key in ("ASTLENS_ROOT_FILE", "ASTLENS_CLIENT", "ASTLENS_LSP_INCREMENTAL_EDITS"):

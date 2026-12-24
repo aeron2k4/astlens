@@ -180,7 +180,10 @@ impl Authority {
         for p in [&tools.cargo, &tools.rustc, &tools.cargo_home] {
             hash_part(&mut config, p.as_os_str().as_encoded_bytes());
         }
-        hash_part(&mut config, settings().to_string().as_bytes());
+        let profile = Profile::enabled()?;
+        hash_part(&mut config, settings_for(profile).to_string().as_bytes());
+        config.update(profile.rss_mib.to_le_bytes());
+        config.update(profile.idle_secs.to_le_bytes());
         let mut authority = Sha256::new();
         hash_part(&mut authority, trusted.root.as_os_str().as_encoded_bytes());
         hash_part(
@@ -246,11 +249,47 @@ impl Authority {
     }
 }
 struct Service {
-    epoch: AtomicU64,
     manager: SessionManager<RustSession>,
     authority: Mutex<Option<Arc<Authority>>>,
 }
+impl Service {
+    fn track_idle<T>(&self, action: impl FnOnce() -> T) -> T {
+        let marker = self.manager.idle_marker(RustSession::resource_trip);
+        let result = action();
+        if let Some((identity, trip)) = marker
+            && trip.failure().is_some()
+        {
+            self.manager
+                .record_resource_failure(identity, Instant::now());
+        }
+        result
+    }
+    fn select(&self, identity: Option<SessionIdentity>) {
+        self.track_idle(|| self.manager.select(identity));
+    }
+    fn reap(&self, now: Instant) -> SessionState {
+        self.track_idle(|| self.manager.reap(now))
+    }
+    fn checkout(
+        &self,
+        now: Instant,
+        readiness: bool,
+    ) -> Result<Reservation<RustSession>, SessionState> {
+        self.track_idle(|| self.manager.checkout(now, readiness))
+    }
+}
 static SERVICE: OnceLock<Service> = OnceLock::new();
+// Independent of lazy service creation: root switch and EOF must also
+// revoke requests that have not yet reached semantic execution.
+static WORKSPACE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+pub fn semantic_epoch() -> u64 {
+    WORKSPACE_EPOCH.load(Ordering::Acquire)
+}
+pub fn invalidate_workspace_epoch() {
+    WORKSPACE_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
 static REAPER: OnceLock<bool> = OnceLock::new();
 
 // Until real peers provide a version-bound causal barrier reliably, an
@@ -265,9 +304,8 @@ fn incremental_edits_enabled() -> bool {
 
 fn service() -> &'static Service {
     SERVICE.get_or_init(|| Service {
-        epoch: AtomicU64::new(0),
         manager: SessionManager::new(SessionLimits {
-            idle: Duration::from_secs(45),
+            idle: Profile::enabled().expect("enabled profile").idle(),
             ..SessionLimits::default()
         }),
         authority: Mutex::new(None),
@@ -283,21 +321,35 @@ fn ensure_reaper() -> bool {
                     let service = service();
                     // Preserve lock order authority -> lifecycle.
                     if let Ok(mut authority) = service.authority.try_lock() {
-                        let state = service.manager.reap(Instant::now());
+                        let now = Instant::now();
+                        service
+                            .manager
+                            .retire_failed_idle(now, RustSession::resource_error);
+                        let state = service.reap(now);
                         // A Ready owned idle process has no in-flight reply.
                         // Preserve its queued events for exclusive checkout
                         // classification. Other states remain fail-closed.
                         if authority.as_ref().is_some_and(|a| {
-                            a.service_epoch != service.epoch.load(Ordering::Acquire)
+                            a.service_epoch != semantic_epoch()
                                 || !a.config_current(&a.trusted.root)
                                 || ((state != SessionState::Ready || !incremental_edits_enabled())
                                     && !a.current(&a.trusted.root))
                         }) {
-                            service.manager.select(None);
+                            service.select(None);
                             *authority = None;
                         }
                         if state == SessionState::Disabled {
                             *authority = None;
+                        }
+                        if matches!(
+                            state,
+                            SessionState::Disabled
+                                | SessionState::Stopped
+                                | SessionState::Backoff
+                                | SessionState::Stale
+                        ) && !service.manager.has_slot()
+                        {
+                            super::definition::clear_syntax_cache();
                         }
                     }
                 }
@@ -306,14 +358,149 @@ fn ensure_reaper() -> bool {
     })
 }
 pub fn clear_idle_session() {
+    invalidate_workspace_epoch();
+    super::definition::clear_syntax_cache();
     if let Some(service) = SERVICE.get() {
-        service.epoch.fetch_add(1, Ordering::AcqRel);
-        service.manager.select(None);
+        service
+            .manager
+            .retire_failed_idle(Instant::now(), RustSession::resource_error);
+        service.select(None);
         if let Ok(mut authority) = service.authority.try_lock() {
             *authority = None;
         }
     }
 }
+#[derive(Default)]
+struct WarmState {
+    worker: Option<thread::JoinHandle<()>>,
+    failure: Option<(u64, Instant, AdapterError)>,
+}
+static WARM: OnceLock<Mutex<WarmState>> = OnceLock::new();
+fn warm_state() -> &'static Mutex<WarmState> {
+    WARM.get_or_init(|| Mutex::new(WarmState::default()))
+}
+
+fn schedule_warmup(
+    root: &Path,
+    scope: &Path,
+    source: &Path,
+    epoch: u64,
+) -> Result<RustLease, AdapterError> {
+    // Fast trust check: no child starts if explicit trust is absent.
+    TrustedConfig::from_env(scope)?;
+    if SHUTTING_DOWN.load(Ordering::Acquire) || semantic_epoch() != epoch {
+        return Err(AdapterError::Stale);
+    }
+    let mut state = warm_state().try_lock().map_err(|e| match e {
+        TryLockError::WouldBlock => AdapterError::Warming,
+        TryLockError::Poisoned(_) => AdapterError::Transport,
+    })?;
+    if SHUTTING_DOWN.load(Ordering::Acquire) || semantic_epoch() != epoch {
+        return Err(AdapterError::Stale);
+    }
+    if state
+        .worker
+        .as_ref()
+        .is_some_and(|worker| !worker.is_finished())
+    {
+        return Err(AdapterError::Warming);
+    }
+    if let Some(worker) = state.worker.take() {
+        let _ = worker.join();
+    }
+    if let Some((previous, until, error)) = state.failure
+        && previous == epoch
+        && Instant::now() < until
+    {
+        return Err(error);
+    }
+    state.failure = None;
+    let root = root.to_owned();
+    let scope = scope.to_owned();
+    let source = source.to_owned();
+    state.worker = Some(
+        thread::Builder::new()
+            .name("astlens-lsp-warm".into())
+            .spawn(move || {
+                let result = warm_background(&root, &scope, &source, epoch);
+                if let Err(error) = result
+                    && let Ok(mut state) = warm_state().lock()
+                {
+                    // A root change supersedes this failure. Other failures
+                    // are sticky briefly, preventing repeated cold metadata or
+                    // startup when every map arrives while the peer is invalid.
+                    let delay = match error {
+                        AdapterError::Busy | AdapterError::Stale => Duration::from_secs(1),
+                        _ => Duration::from_secs(60),
+                    };
+                    state.failure = Some((epoch, Instant::now() + delay, error));
+                }
+            })
+            .map_err(|_| AdapterError::Transport)?,
+    );
+    Err(AdapterError::Warming)
+}
+
+fn warm_background(
+    root: &Path,
+    scope: &Path,
+    source: &Path,
+    epoch: u64,
+) -> Result<(), AdapterError> {
+    let until = Instant::now() + SessionLimits::default().startup;
+    let mut generation = None;
+    loop {
+        if SHUTTING_DOWN.load(Ordering::Acquire) || semantic_epoch() != epoch {
+            return Err(AdapterError::Stale);
+        }
+        remaining(until)?;
+        if !super::definition::visible(root, source) {
+            return Err(AdapterError::Stale);
+        }
+        let deadline = until.min(Instant::now() + MAX_SESSION_TIME);
+        let mut lease =
+            RustLease::checkout_internal(scope, source, deadline, Some(epoch), generation)?;
+        let current = lease.generation();
+        if generation.is_some_and(|old| old != current) {
+            let _ = lease.finish(false, deadline);
+            return Err(AdapterError::Stale);
+        }
+        generation = Some(current);
+        let query_until = deadline
+            .checked_sub(Duration::from_millis(100))
+            .ok_or(AdapterError::Timeout)?;
+        let result = lease.warm_document(root, source, query_until);
+        let pending = result == Err(AdapterError::Warming);
+        let finished = lease.finish(result.is_ok() || pending, deadline);
+        if pending {
+            finished?;
+            thread::sleep(Duration::from_millis(25));
+        } else {
+            result?;
+            return finished;
+        }
+    }
+}
+
+/// MCP exit (not a root switch) waits for the one background warm job to
+/// relinquish its owned child before process teardown. The job's request
+/// deadlines and revoked epoch remain bounded; no new work is admitted.
+pub fn shutdown_sessions() {
+    SHUTTING_DOWN.store(true, Ordering::Release);
+    clear_idle_session();
+    let worker = WARM.get().and_then(|state| {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .worker
+            .take()
+    });
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
+    clear_idle_session();
+}
+
 fn adapter_state(state: SessionState) -> AdapterError {
     match state {
         SessionState::Disabled => AdapterError::Disabled,
@@ -363,10 +550,33 @@ pub struct RustLease {
     resumed_warming: bool,
     synchronized_edit: bool,
     state: LeaseState,
-    resource_failed: bool,
+    resource_failed: Option<AdapterError>,
+    trip: Trip,
 }
 impl RustLease {
-    pub fn checkout(scope: &Path, source: &Path, deadline: Instant) -> Result<Self, AdapterError> {
+    pub(crate) fn checkout_at_epoch(
+        scope: &Path,
+        source: &Path,
+        deadline: Instant,
+        epoch: u64,
+    ) -> Result<Self, AdapterError> {
+        Self::checkout_internal(scope, source, deadline, Some(epoch), None)
+    }
+
+    fn checkout_internal(
+        scope: &Path,
+        source: &Path,
+        deadline: Instant,
+        expected_epoch: Option<u64>,
+        expected_generation: Option<u64>,
+    ) -> Result<Self, AdapterError> {
+        Profile::enabled()?;
+        if SHUTTING_DOWN.load(Ordering::Acquire) {
+            return Err(AdapterError::Stale);
+        }
+        if quarantined() {
+            return Err(AdapterError::ResourceEscape);
+        }
         let deadline = deadline.min(Instant::now() + MAX_SESSION_TIME);
         remaining(deadline)?;
         let service = service();
@@ -374,13 +584,31 @@ impl RustLease {
             TryLockError::WouldBlock => AdapterError::Busy,
             TryLockError::Poisoned(_) => AdapterError::Transport,
         })?;
-        let epoch = service.epoch.load(Ordering::Acquire);
+        if expected_generation.is_some_and(|generation| !service.manager.has_generation(generation))
+        {
+            return Err(AdapterError::Stale);
+        }
+        if let Some(error) = service
+            .manager
+            .retire_failed_idle(Instant::now(), RustSession::resource_error)
+        {
+            return Err(error);
+        }
+        let epoch = semantic_epoch();
+        if SHUTTING_DOWN.load(Ordering::Acquire) || expected_epoch.is_some_and(|e| e != epoch) {
+            return Err(AdapterError::Stale);
+        }
+        if expected_generation.is_some() && service.reap(Instant::now()) == SessionState::Ready {
+            // A direct request completed readiness while the warm worker
+            // was parked. Do not touch/rebind that now-ready process.
+            return Err(AdapterError::Busy);
+        }
         let trusted = TrustedConfig::from_env(scope).inspect_err(|_| {
-            service.manager.select(None);
+            service.select(None);
             *cached = None;
         })?;
         let tools = Toolchain::from_env().inspect_err(|_| {
-            service.manager.select(None);
+            service.select(None);
             *cached = None;
         })?;
         if cached.as_ref().is_some_and(|a| {
@@ -390,21 +618,18 @@ impl RustLease {
                 || !a.config_current(scope)
                 || !a.covers_source(scope, source)
         }) {
-            service.manager.select(None);
+            service.select(None);
             *cached = None;
         }
         let mut prepared = None;
         let mut synchronized_edit = false;
         if let Some(authority) = cached.as_ref().cloned() {
             let now = Instant::now();
-            if service.manager.reap(now) == SessionState::Ready && incremental_edits_enabled() {
+            if service.reap(now) == SessionState::Ready && incremental_edits_enabled() {
                 // Reserve before consuming any events. No mutable access to
                 // the process, reaper or other requester can race this idle
                 // classification while the authority lock is held.
-                let mut candidate = service
-                    .manager
-                    .checkout(now, false)
-                    .map_err(adapter_state)?;
+                let mut candidate = service.checkout(now, false).map_err(adapter_state)?;
                 let known = candidate
                     .session(Instant::now())
                     .ok_or(AdapterError::Stale)?
@@ -429,7 +654,7 @@ impl RustLease {
                             // Verify all queued changes after the confined
                             // read and before touching the analyzer.
                             if !generation_fresh(&service.manager, &candidate, || {
-                                authority.service_epoch == service.epoch.load(Ordering::Acquire)
+                                authority.service_epoch == semantic_epoch()
                                     && authority.current(scope)
                             }) {
                                 return Err(AdapterError::Stale);
@@ -439,7 +664,7 @@ impl RustLease {
                                 .ok_or(AdapterError::Stale)?
                                 .apply_idle_edit(edit, deadline)?;
                             if !generation_fresh(&service.manager, &candidate, || {
-                                authority.service_epoch == service.epoch.load(Ordering::Acquire)
+                                authority.service_epoch == semantic_epoch()
                                     && authority.current(scope)
                             }) || !candidate.mark_ready(Instant::now())
                             {
@@ -451,9 +676,13 @@ impl RustLease {
                         // failure retires this process and drops authority;
                         // the next call must establish a fresh generation.
                         if let Err(error) = result {
-                            service.manager.invalidate_if(candidate.stamp());
-                            drop(candidate);
-                            service.manager.select(None);
+                            if is_resource_failure(error) {
+                                candidate.resource_failure(Instant::now());
+                            } else {
+                                service.manager.invalidate_if(candidate.stamp());
+                                drop(candidate);
+                            }
+                            service.select(None);
                             *cached = None;
                             return Err(error);
                         }
@@ -463,16 +692,19 @@ impl RustLease {
                     IdleEdit::Invalid => {
                         service.manager.invalidate_if(candidate.stamp());
                         drop(candidate);
-                        service.manager.select(None);
+                        service.select(None);
                         *cached = None;
                     }
                 }
             } else if !authority.current(scope) {
-                service.manager.select(None);
+                service.select(None);
                 *cached = None;
             }
         }
         if cached.is_none() {
+            if expected_generation.is_some() {
+                return Err(AdapterError::Stale);
+            }
             if service.manager.has_slot() {
                 return Err(AdapterError::Busy);
             }
@@ -480,39 +712,43 @@ impl RustLease {
                 return Err(AdapterError::Transport);
             }
             let authority = Authority::build(trusted, tools, epoch, scope, source, deadline)?;
-            if authority.service_epoch != service.epoch.load(Ordering::Acquire)
-                || !authority.current(scope)
-            {
+            if authority.service_epoch != semantic_epoch() || !authority.current(scope) {
                 return Err(AdapterError::Stale);
             }
-            service.manager.select(Some(authority.identity.clone()));
+            service.select(Some(authority.identity.clone()));
             *cached = Some(Arc::new(authority));
         }
         let authority = cached.as_ref().expect("established authority").clone();
-        if authority.service_epoch != service.epoch.load(Ordering::Acquire) {
-            service.manager.select(None);
+        if authority.service_epoch != semantic_epoch() {
+            service.select(None);
             *cached = None;
             return Err(AdapterError::Stale);
         }
         let now = Instant::now();
-        let mut state = service.manager.reap(now);
+        let mut state = service.reap(now);
         let reused =
             prepared.is_some() || matches!(state, SessionState::Ready | SessionState::Indexing);
         let resumed_warming = prepared.is_none() && state == SessionState::Indexing;
         if prepared.is_none() && matches!(state, SessionState::Stopped | SessionState::Stale) {
+            if expected_generation.is_some()
+                || SHUTTING_DOWN.load(Ordering::Acquire)
+                || semantic_epoch() != epoch
+            {
+                return Err(AdapterError::Stale);
+            }
             let mut start = service.manager.start(now).map_err(adapter_state)?;
             let (config, server) = authority.server()?;
             let session = match RustSession::start_with(config, server, deadline) {
                 Ok(session) => session,
                 Err(error) => {
-                    if matches!(error, AdapterError::Timeout | AdapterError::Transport) {
+                    if is_resource_failure(error) {
                         start.resource_failure(Instant::now());
                     }
                     return Err(error);
                 }
             };
             if start.attach(session).is_err()
-                || authority.service_epoch != service.epoch.load(Ordering::Acquire)
+                || authority.service_epoch != semantic_epoch()
                 || !authority.current(scope)
             {
                 return Err(AdapterError::Stale);
@@ -526,7 +762,6 @@ impl RustLease {
             prepared
         } else {
             service
-                .manager
                 .checkout(
                     Instant::now(),
                     match state {
@@ -540,10 +775,17 @@ impl RustLease {
         let session = reservation
             .session_mut(Instant::now())
             .ok_or(AdapterError::Stale)?;
+        if let Some(error) = session.resource_error() {
+            reservation.resource_failure(Instant::now());
+            return Err(error);
+        }
         if session.is_closed() {
+            reservation.resource_failure(Instant::now());
             return Err(AdapterError::Transport);
         }
+        let trip = session.resource_trip();
         session.deadline = deadline;
+        session.query_window = MIN_QUERY_WINDOW;
         session.definitions = 0;
         session.check_ready_on_query = true;
         Ok(Self {
@@ -554,9 +796,154 @@ impl RustLease {
             resumed_warming,
             synchronized_edit,
             state: LeaseState::Warming,
-            resource_failed: false,
+            resource_failed: None,
+            trip,
         })
     }
+    /// Hybrid maps may borrow an already-Ready peer only. No cold
+    /// metadata, executable hashing, startup or edit acknowledgement waits
+    /// run on the caller. A single background worker warms explicit focus.
+    pub fn checkout_hybrid(
+        root: &Path,
+        scope: &Path,
+        source: &Path,
+        deadline: Instant,
+        epoch: u64,
+    ) -> Result<Self, AdapterError> {
+        Profile::enabled()?;
+        if quarantined() {
+            return Err(AdapterError::ResourceEscape);
+        }
+        if semantic_epoch() != epoch || SHUTTING_DOWN.load(Ordering::Acquire) {
+            return Err(AdapterError::Stale);
+        }
+        match Self::checkout_ready(scope, source, deadline, epoch) {
+            Err(AdapterError::Warming | AdapterError::Stale) => {
+                schedule_warmup(root, scope, source, epoch)
+            }
+            other => other,
+        }
+    }
+    fn checkout_ready(
+        scope: &Path,
+        source: &Path,
+        deadline: Instant,
+        epoch: u64,
+    ) -> Result<Self, AdapterError> {
+        remaining(deadline)?;
+        let service = service();
+        if SHUTTING_DOWN.load(Ordering::Acquire) {
+            return Err(AdapterError::Stale);
+        }
+        let cached = service.authority.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => AdapterError::Busy,
+            TryLockError::Poisoned(_) => AdapterError::Transport,
+        })?;
+        let Some(authority) = cached.as_ref().cloned() else {
+            return Err(AdapterError::Warming);
+        };
+        if let Some(error) = service
+            .manager
+            .retire_failed_idle(Instant::now(), RustSession::resource_error)
+        {
+            return Err(error);
+        }
+        if semantic_epoch() != epoch {
+            return Err(AdapterError::Stale);
+        }
+        let state = service.reap(Instant::now());
+        if state != SessionState::Ready {
+            return Err(match state {
+                SessionState::Stopped | SessionState::Stale | SessionState::Disabled => {
+                    AdapterError::Warming
+                }
+                other => adapter_state(other),
+            });
+        }
+        if authority.service_epoch != epoch
+            || !authority.current(scope)
+            || !authority.covers_source(scope, source)
+        {
+            // The background/direct path retires or synchronizes. Never
+            // consume edit acknowledgement time on the map request.
+            return Err(AdapterError::Stale);
+        }
+        remaining(deadline)?;
+        let mut reservation = service
+            .checkout(Instant::now(), false)
+            .map_err(adapter_state)?;
+        let session = reservation
+            .session_mut(Instant::now())
+            .ok_or(AdapterError::Stale)?;
+        if let Some(error) = session.resource_error() {
+            reservation.resource_failure(Instant::now());
+            return Err(error);
+        }
+        if session.is_closed() {
+            reservation.resource_failure(Instant::now());
+            return Err(AdapterError::Transport);
+        }
+        let trip = session.resource_trip();
+        session.deadline = deadline;
+        session.query_window = Duration::from_millis(25);
+        session.definitions = 0;
+        session.check_ready_on_query = true;
+        Ok(Self {
+            reservation,
+            authority,
+            scope: scope.to_owned(),
+            reused: true,
+            resumed_warming: false,
+            synchronized_edit: false,
+            state: LeaseState::Healthy,
+            resource_failed: None,
+            trip,
+        })
+    }
+
+    /// Background work synchronizes an approved focused source and confirms
+    /// readiness, but never sends a definition RPC or returns semantic evidence.
+    fn warm_document(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        deadline: Instant,
+    ) -> Result<(), AdapterError> {
+        let result = (|| {
+            if let Some(error) = trip_error(&self.trip) {
+                return Err(error);
+            }
+            if !self.fresh()
+                || !self.authority.covers_source(&self.scope, path)
+                || !super::definition::visible(root, path)
+            {
+                return Err(AdapterError::Stale);
+            }
+            let (source, _) =
+                read_open_snapshot(&self.authority.resolved.workspace_root, path, deadline)?;
+            if !self.fresh() || !self.reservation.begin_indexing(Instant::now()) {
+                return Err(AdapterError::Stale);
+            }
+            let session = self
+                .reservation
+                .session_mut(Instant::now())
+                .ok_or(AdapterError::Stale)?;
+            session.prepare_definition(path, &source, 0, deadline)?;
+            if !self.fresh() || !self.reservation.mark_ready(Instant::now()) {
+                return Err(AdapterError::Stale);
+            }
+            Ok(())
+        })();
+        let result = trip_error(&self.trip).map_or(result, Err);
+        self.state.observe(&result);
+        if let Err(error) = result.as_ref()
+            && is_resource_failure(*error)
+        {
+            self.resource_failed = Some(*error);
+        }
+        result
+    }
+
     pub fn reused(&self) -> bool {
         self.reused
     }
@@ -569,8 +956,7 @@ impl RustLease {
     }
     fn fresh(&self) -> bool {
         generation_fresh(&service().manager, &self.reservation, || {
-            self.authority.service_epoch == service().epoch.load(Ordering::Acquire)
-                && self.authority.current(&self.scope)
+            self.authority.service_epoch == semantic_epoch() && self.authority.current(&self.scope)
         })
     }
     fn invalidate(&self) {
@@ -602,12 +988,18 @@ impl RustLease {
         byte_offset: usize,
         deadline: Instant,
     ) -> Result<(DefinitionOutcome, Option<i32>), AdapterError> {
-        let result = self.definition_inner(path, source, byte_offset, deadline);
+        let result = if let Some(error) = trip_error(&self.trip) {
+            Err(error)
+        } else {
+            self.definition_inner(path, source, byte_offset, deadline)
+        };
+        let result = trip_error(&self.trip).map_or(result, Err);
         self.state.observe(&result);
-        self.resource_failed |= matches!(
-            &result,
-            Err(AdapterError::Timeout | AdapterError::Transport)
-        );
+        if let Err(error) = result.as_ref()
+            && is_resource_failure(*error)
+        {
+            self.resource_failed = Some(*error);
+        }
         result
     }
     fn definition_inner(
@@ -661,9 +1053,9 @@ impl RustLease {
     /// Every semantic edge must be discarded on failure, even when endpoint
     /// bytes match, because an unseen module may have changed.
     pub fn finish(mut self, healthy: bool, deadline: Instant) -> Result<(), AdapterError> {
-        if self.resource_failed {
+        if let Some(error) = trip_error(&self.trip).or(self.resource_failed) {
             self.reservation.resource_failure(Instant::now());
-            return Err(AdapterError::Transport);
+            return Err(error);
         }
         remaining(deadline)?;
         if !self.fresh() {
@@ -675,15 +1067,31 @@ impl RustLease {
         }
         let ready = self.state == LeaseState::Healthy;
         if ready {
-            self.reservation
+            let result = self
+                .reservation
                 .session_mut(Instant::now())
                 .ok_or(AdapterError::Stale)?
                 .client
-                .wait_for_rust_analyzer_ready(remaining(deadline)?)?;
+                .wait_for_rust_analyzer_ready(remaining(deadline)?)
+                .map_err(AdapterError::from);
+            if let Err(error) = trip_error(&self.trip).map_or(result, Err) {
+                if is_resource_failure(error) {
+                    self.reservation.resource_failure(Instant::now());
+                }
+                return Err(error);
+            }
+        }
+        if let Some(error) = trip_error(&self.trip) {
+            self.reservation.resource_failure(Instant::now());
+            return Err(error);
         }
         if !self.fresh() {
             self.invalidate();
             return Err(AdapterError::Stale);
+        }
+        if let Some(error) = trip_error(&self.trip) {
+            self.reservation.resource_failure(Instant::now());
+            return Err(error);
         }
         if self.reservation.release(Instant::now(), ready) {
             Ok(())

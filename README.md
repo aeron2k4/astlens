@@ -328,6 +328,7 @@ home. The current freshness fence is Linux-only on supported local
 filesystems; other platforms fall back to AST.
 
 ```sh
+export ASTLENS_LSP_PROFILE=managed-full
 export ASTLENS_LSP_TRUSTED_ROOT="$(pwd -P)"
 export ASTLENS_LSP_RUST_ANALYZER="$(rustup which rust-analyzer)"
 export ASTLENS_LSP_CARGO="$(rustup which cargo)"
@@ -360,6 +361,13 @@ busy, backoff, invalid position/response and other bounded failures are
 explicit statuses; never choose a candidate just because it is first.
 A unique validated source-level definition is not proof of runtime dispatch,
 nor support for all generated, macro or virtual definitions.
+A small bounded exact-byte syntax LRU (four entries, 16 MiB estimated
+weight) avoids repeated parsing of unchanged files. It retains no semantic
+answers or authority. Observed root/session retirement clears the cache; a
+concurrent parse may retain bounded, non-authoritative syntax until a later
+retirement.
+Same-file source/target declarations share a syntax snapshot, then current
+bytes, identity and workspace generation are rechecked after the RPC.
 The direct tool uses the same single analyzer and trust/freshness checks as
 hybrid map, with a five-second request deadline for startup, synchronization, one
 query and validation; filesystem operations can exceed a deadline. The default AST tools do not start it.
@@ -371,10 +379,24 @@ nonmember local dependency graphs and custom configuration fail closed.
 The dedicated Cargo home needs any dependencies required for offline tooling.
 Registry contents and other trusted toolchain internals are not transactional.
 
+Profile `off` (also the default when omitted) denies LSP before workspace
+resolution, even with trusted-root settings. Use `managed-low` (640 MiB RSS
+goal, 20s idle TTL, one analysis/priming worker) or `managed-full` (2048 MiB, 90s TTL,
+with priming); Linux only. Explicit `ASTLENS_LSP_MAX_RSS_MIB` and
+`ASTLENS_LSP_IDLE_SECS` may lower or adjust these within bounded ranges
+(low: 32–768 MiB, 1–30s; full: 32–8192 MiB, 1–120s).
+Malformed profile/settings fail closed. The RSS watchdog is implemented
+with sampled Linux process-group RSS (~100ms between bounded censuses);
+it is not an OS-enforced hard memory limit. Excess or an unobservable
+census kills the group and enters a 60-second per-workspace cooldown.
+Detected descendants outside the owned group quarantine future launches
+for this MCP process; escaped processes cannot safely be signaled by the
+group supervisor. Use only trusted cooperative analyzers/toolchains.
+
 Only one analyzer may run in the process, including while an old child awaits
 reaping. Each map samples at most 64 call sites in up to eight selected Rust
 files, bounded by its enrichment deadline. A healthy analyzer may stay warm
-for 45 seconds of idle time independently of AST inventory or selected file
+for the selected profile's idle TTL independently of AST inventory or selected file
 scope. A bounded recursive inotify fence covers the trusted workspace before
 metadata is captured. New directories, changes to even unsampled source
 files, root switches, trust/config changes, event overflow and watch loss
@@ -382,8 +404,13 @@ retire the generation. Unsupported/incomplete coverage falls back to AST.
 This fence is not a filesystem transaction: mmap and mount changes may not
 generate ordinary file events.
 
-If indexing remains pending, the map returns AST fallback without issuing an
-unready query. A bounded startup lifetime can span subsequent calls. Requests
+Hybrid maps need explicit selected Rust file or directory focus. Cold,
+busy or indexing peers return AST fallback immediately; one epoch-bound
+background warmup can prepare a trusted, visible source without querying.
+A ready peer receives a separate 90ms enrichment budget. Any pending
+readiness invalidates partial evidence. Closing MCP revokes the session
+and joins its background warmup; root switches also revoke old work.
+A bounded startup lifetime can span subsequent calls. Requests
 validate authority, synchronize exact bytes with increasing document versions,
 and poll readiness before querying. At most eight source documents
 (512 KiB each) stay open. Endpoints are revalidated against their exact AST
@@ -391,8 +418,8 @@ snapshot and all semantic evidence discarded if the generation is stale at
 final validation. No semantic edges are cached across calls.
 
 Ordinary disk edits still retire the analyzer immediately by default. The
-strict experimental path is separately enabled with
-`ASTLENS_LSP_INCREMENTAL_EDITS=1`; an idle analyzer may then retain its process
+strict experimental path for direct `find_definition` is separately enabled with
+`ASTLENS_LSP_INCREMENTAL_EDITS=1`; hybrid maps never wait for this acknowledgement and restart conservatively; an idle analyzer may then retain its process
 for a completed in-place edit to one already-open regular Rust source inode. Checkout exclusively advances
 the generation, reads and verifies confined actual bytes, sends a monotonic
 document version, and requires an exact versioned diagnostic notification

@@ -13,3 +13,4 @@ pub mod workspace;
 pub mod session;
 
 mod watch;
+mod watchdog;

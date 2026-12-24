@@ -15,6 +15,7 @@ use super::position::{
     workspace_file_uri,
 };
 use super::watch::{KnownDocument, regular_identity};
+use super::watchdog::{ResourceFailure, Trip, quarantined};
 use crate::index::{stamp::FileStamp, worktree::WorktreeRoot};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -27,10 +28,16 @@ use std::time::{Duration, Instant};
 
 #[path = "pool.rs"]
 mod pool;
-pub use pool::{RustLease, clear_idle_session};
+#[path = "profile.rs"]
+mod profile;
+pub use pool::{
+    RustLease, clear_idle_session, invalidate_workspace_epoch, semantic_epoch, shutdown_sessions,
+};
+use profile::Profile;
 
 #[path = "definition.rs"]
 mod definition;
+pub(crate) use definition::declaration_owner;
 pub use definition::{DefinitionParams, find_definition};
 
 const MAX_SESSION_TIME: Duration = Duration::from_secs(5);
@@ -77,6 +84,12 @@ pub enum AdapterError {
     SourceLimit,
     #[error("language-server query budget exceeded")]
     QueryLimit,
+    #[error("sampled language-server RSS limit exceeded")]
+    ResourceLimit,
+    #[error("language-server resource census unavailable")]
+    ResourceUnavailable,
+    #[error("language-server descendant escaped process group; launch quarantined")]
+    ResourceEscape,
     #[error("invalid language-server response")]
     InvalidResponse,
     #[error("language-server transport failed")]
@@ -100,16 +113,39 @@ impl AdapterError {
             Self::InvalidPosition => "invalid_position",
             Self::SourceLimit => "source_limit",
             Self::QueryLimit => "query_limit",
+            Self::ResourceLimit => "resource_limit",
+            Self::ResourceUnavailable => "resource_unavailable",
+            Self::ResourceEscape => "resource_escape",
             Self::InvalidResponse => "invalid_response",
             Self::Transport => "transport",
         }
     }
 }
 
+fn trip_error(trip: &Trip) -> Option<AdapterError> {
+    trip.failure().map(|failure| match failure {
+        ResourceFailure::Limit => AdapterError::ResourceLimit,
+        ResourceFailure::Unobservable => AdapterError::ResourceUnavailable,
+        ResourceFailure::EscapedDescendant => AdapterError::ResourceEscape,
+    })
+}
+fn is_resource_failure(error: AdapterError) -> bool {
+    matches!(
+        error,
+        AdapterError::ResourceLimit
+            | AdapterError::ResourceUnavailable
+            | AdapterError::ResourceEscape
+            | AdapterError::Timeout
+            | AdapterError::Transport
+    )
+}
 impl From<LspError> for AdapterError {
     fn from(error: LspError) -> Self {
         match error {
             LspError::Timeout => Self::Timeout,
+            LspError::ResourceLimit => Self::ResourceLimit,
+            LspError::ResourceUnavailable => Self::ResourceUnavailable,
+            LspError::ResourceEscape => Self::ResourceEscape,
             LspError::EditVersionUnconfirmed => Self::EditVersionUnconfirmed,
             LspError::EditReadinessUnconfirmed => Self::EditReadinessUnconfirmed,
             LspError::Unsupported => Self::Unsupported,
@@ -209,6 +245,19 @@ fn settings() -> Value {
         // explicitly opt-in and owns a single idle-expiring process.
         "cachePriming": { "enable": true, "numThreads": 2 }
     })
+}
+
+fn settings_for(profile: Profile) -> Value {
+    let mut value = settings();
+    // Use one analysis/priming worker in low mode. Without priming, RA
+    // reports ready before expensive lazy analysis: both the small real
+    // fixture and Tokio timed out its first RPC under low mode. Keep
+    // readiness causal and the sampled RSS guard active during priming.
+    if profile.low {
+        value["numThreads"] = json!(1);
+        value["cachePriming"]["numThreads"] = json!(1);
+    }
+    value
 }
 
 fn command(config: &TrustedConfig, tools: &pool::Toolchain) -> Result<ServerCommand, AdapterError> {
@@ -520,6 +569,7 @@ pub struct RustSession {
     pending_since: Option<Instant>,
     deadline: Instant,
     definitions: usize,
+    query_window: Duration,
 }
 
 impl RustSession {
@@ -530,7 +580,7 @@ impl RustSession {
     ) -> Result<Self, AdapterError> {
         let deadline = deadline.min(Instant::now() + MAX_SESSION_TIME);
         remaining(deadline)?;
-        let options = settings();
+        let options = settings_for(Profile::enabled()?);
         let params = json!({
             "processId": std::process::id(),
             "clientInfo": {"name": "astlens", "version": env!("CARGO_PKG_VERSION")},
@@ -553,7 +603,16 @@ impl RustSession {
             max_request_timeout: remaining(deadline)?,
             ..Limits::default()
         };
-        let client = Client::launch(server, params, configuration, limits)?;
+        let client = Client::launch(
+            server,
+            params,
+            configuration,
+            limits,
+            Profile::enabled()?.rss_mib,
+        )?;
+        if let Some(error) = trip_error(&client.resource_trip()) {
+            return Err(error);
+        }
         remaining(deadline)?;
         if !client.supports(Query::Definition) {
             return Err(AdapterError::Unsupported);
@@ -572,11 +631,18 @@ impl RustSession {
             pending_since: None,
             deadline,
             definitions: 0,
+            query_window: MIN_QUERY_WINDOW,
         })
     }
 
     pub fn is_closed(&self) -> bool {
         self.client.is_closed()
+    }
+    fn resource_trip(&self) -> Trip {
+        self.client.resource_trip()
+    }
+    fn resource_error(&self) -> Option<AdapterError> {
+        trip_error(&self.resource_trip())
     }
 
     fn close_document(&mut self, doc: OpenDocument, deadline: Instant) -> Result<(), AdapterError> {
@@ -740,7 +806,7 @@ impl RustSession {
             // second didOpen, but it MUST complete readiness before any
             // semantic query. A passive receive timeout is not an RPC
             // failure; it may be parked by an explicitly permitting caller.
-            let wait = remaining(deadline)?.saturating_sub(MIN_QUERY_WINDOW);
+            let wait = remaining(deadline)?.saturating_sub(self.query_window);
             if wait.is_zero() || !self.client.poll_rust_analyzer_ready(wait)? {
                 return Err(AdapterError::Warming);
             }
@@ -861,6 +927,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn low_profile_primes_with_one_worker_and_no_build_execution() {
+        let settings = settings_for(Profile {
+            rss_mib: 640,
+            idle_secs: 20,
+            low: true,
+        });
+        assert_eq!(settings["cachePriming"]["enable"], true);
+        assert_eq!(settings["cachePriming"]["numThreads"], 1);
+        assert_eq!(settings["numThreads"], 1);
+        assert_eq!(settings["cargo"]["buildScripts"]["enable"], false);
+        assert_eq!(settings["procMacro"]["enable"], false);
+    }
     #[test]
     fn priming_is_bounded_and_build_execution_stays_disabled() {
         let config = settings();

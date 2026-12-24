@@ -493,3 +493,124 @@ python3 scripts/test-lsp-definition.py target/debug/astlens
 export ASTLENS_LSP_RUST_ANALYZER="$(rustup which rust-analyzer)"
 python3 scripts/test-lsp-definition.py target/debug/astlens --real
 ```
+
+### N07 managed Rust navigation and resource gates (Linux)
+
+Release-profile binary from runtime commit `0c5f67d`, Rust/rust-analyzer
+1.101.0 (two Cargo build jobs, one MCP process at a time, offline dependency
+cache). Binary SHA-256:
+`dfb0f8f9e31f60791a4d60015da33a9831c829f217514fada01deb4208b8a10c`.
+These are MCP stdio round-trip timings, including source and target
+validation, visibility and freshness checks. The 17 labeled query positions
+were fixed from source before measuring; each label specifies its expected
+target path and byte offset. Warm requests are separate queries, not cached
+semantic answers. The bounded syntax-only cache uses exact byte equality.
+The warm series excludes the initial readiness probe, and coverage counts
+all warm requests (including failures). Nearest-rank P95, ten repetitions
+per label, resource sampler disabled during latency calls.
+
+| Corpus (managed-full) | Correct / warm requests | Wrong | P50 | P95 | Worst |
+|---|---:|---:|---:|---:|---:|
+| Small Rust workspace | 40/40 | 0 | 43.83 ms | 46.35 ms | 51.53 ms |
+| astlens (031437576a5824c32a3489b81becaa846da76eb8) | 60/60 | 0 | 45.77 ms | 49.65 ms | 79.18 ms |
+| Tokio (556820ff84030b37e74e11b86b7733f5795770ea) | 70/70 | 0 | 52.40 ms | 81.96 ms | 159.01 ms |
+
+All 170 warm requests resolved the predeclared target; precision and coverage
+were both 100% on this fixed corpus. These results do not establish universal
+language or repository support. Initial readiness returned warming on each
+corpus after about four seconds. The initial run before syntax reuse had P95
+143.48 ms (astlens) and 118.49 ms (Tokio), above the 100 ms gate. An intermediate
+syntax-cache run improved them to 67.48/81.62 ms; the exact final run above
+repeats the gate. Freshness validation remains required.
+
+**Resource policy and lifecycle.** RSS is summed over the owned analyzer
+process group; PSS is a sampled diagnostic, not the enforcement signal.
+Sampling is independent of requests, not an OS memory ceiling. Linux process
+group supervision assumes a trusted cooperative analyzer; detected escape
+quarantines launches for the process lifetime, but escaped processes cannot
+safely be signaled as group members. Sampled transient peaks can exceed the
+threshold. No automatic analyzer launch in default AST/off mode.
+
+| Probe | Observed result |
+|---|---|
+| managed-low, default 640 MiB / 20 s, small fixture | 12/12 warm definitions correct, P95 92.09 ms; peak group RSS 595.62 MiB / PSS 595.60 MiB; idle group reaped at about 20.19 s; next request starts a new PID |
+| managed-low, default 640 MiB, Tokio | Initial warming, sampled `resource_limit` then backoff; peak group RSS 641.53 MiB, PSS 611.89 MiB (sampled overshoot 1.53 MiB); 13/14 cooldown probes returned backoff; one new generation at observed gap 61.39 s |
+| managed-full, default 2048 MiB, Tokio | 70/70 direct warm definitions; no residual analyzer after MCP exit |
+| managed-full, Tokio, explicit 10 s idle override (intermediate optimized runtime 00438a2) | 21/21 warm correct, group RSS 1367.63 MiB / PSS 1367.33 MiB; combined peak 1407.95 MiB, then 40.32 MiB after group timeout; group gone about 10.29 s after last semantic response; new PID after idle |
+
+Low mode is intended for small workspaces; inability to resolve Tokio inside
+the budget is an expected bounded failure, not successful coverage. Before
+enabling one-worker priming, low mode timed out below the threshold and
+could not resolve the small fixture. The final low mode uses one worker and
+full mode uses two. All sampled resource runs observed at most one analyzer at a
+time and no helper residuals. Observed CPU deltas (100 ticks/s, process
+tree, transient processes may be missed) were 1,014 ticks for low fixture,
+1,365 for low Tokio and 2,626 for the intermediate full Tokio resource
+run, with maximum simultaneous sampled descendants 8, 9 and 8 respectively. Full-mode large-workspace memory remains
+substantial; AST mode is the default and hybrid stays opt-in.
+
+**Hybrid fallback.** Exact final runtime, Tokio, 100 AST warm calls and 31
+explicit focused hybrid calls while the analyzer was not ready. AST P95
+11.82 ms, repeated hybrid fallback P95 54.73 ms (+42.92 ms); all hybrid
+responses honestly reported warming/busy with zero verified edges. Cold
+focused fallback was 6.24 ms. No unconditional semantic ranking claim is
+made, and real edit ACK behavior remains experimental as noted above.
+
+**Default AST regression.** Paired release baseline source
+`031437576a5824c32a3489b81becaa846da76eb8` (binary SHA-256
+`d741e464bc2e49447e54aced0d8acd957057099943f988884b94567546c9aba4`).
+Four independent MCP sessions per binary per corpus, in balanced ABBA/BAAB
+order, 100 warm AST calls per session, private cache directory and no trusted
+root or analyzer profile, same host. Output digests match on all 404 cold and
+warm requests per binary/corpus. Boundary RSS sampled without interfering
+with timed calls; zero analyzer at boundaries and zero residual processes.
+The separate fake-peer off test also verifies no analyzer initialization.
+
+| Corpus | Baseline P95 | Candidate P95 | Change | Candidate AST RSS (boundary peak) |
+|---|---:|---:|---:|---:|
+| Tokio | 10.147 ms | 10.235 ms | +0.87% | 37.64 MiB |
+| astlens | 25.266 ms | 23.096 ms | -8.59% | 25.65 MiB |
+
+Both remain within the 110% P95 baseline and 128 MiB RSS gates. A separate
+100-call AST resource pass with 0.1 s sampling measured peak RSS/PSS
+38.26/38.14 MiB (Tokio), 26.45/25.92 MiB (astlens), no sampled analyzer
+or descendants and no residual processes. No sample is a hard peak limit.
+
+Reproduce with exact checked-out corpora, cached Cargo registry dependencies,
+and a Rust toolchain including rust-analyzer. For Tokio, the ignored Cargo.lock
+was generated before offline runs (SHA-256
+`4a4524d2914d441267a1c7aff28ba74df1b0b88eb65f45420a9949ea80a75199`).
+The harness writes raw MCP responses, each latency, target label check,
+source hashes, environment/tool versions, resource snapshots, summary,
+and residual process identities. Use separate empty output directories;
+do not overlap resource and latency runs.
+
+```sh
+cargo build --locked --release --bin astlens
+python3 scripts/bench-lsp.py --help
+python3 scripts/bench-lsp.py --binary target/release/astlens \
+  --root /path/to/pinned-tokio --corpus tokio --profile managed-full \
+  --analyzer "$(rustup which rust-analyzer)" --cargo "$(rustup which cargo)" \
+  --rustc "$(rustup which rustc)" --cargo-home "${CARGO_HOME:-$HOME/.cargo}" \
+  --output /path/to/empty-run --repetitions 10 --ast-calls 30
+# Separate resource pass: add --interval .1, appropriate --idle-seconds
+# and explicit lifecycle/cooldown probes. For managed-low substitute its profile.
+# Paired AST-only sessions: --profile off-no-trust --ast-only --ast-calls 100.
+python3 scripts/compare-lsp-ast.py /path/to/paired-run-directory
+```
+
+Exact final runtime debug binary SHA-256
+`58e0259e08ad1bd5fd27d1134c13ffc253c82d6baf990d100a2860cba6a756fc`: 479
+library + 7 integration checks passed (2 ignored); fmt, all-target/all-feature
+Clippy -D warnings and guard passed. Fake resource lifecycle 9/9 passed,
+including off, startup/active/idle memory excess, escape quarantine, TTL,
+fast hybrid startup, graceful EOF and root switch. Exact definition fake
+scenarios, all six direct edit modes and in-flight unseen re-export stale
+fallback passed.
+
+Run `scripts/test-lsp-resources.py`, `scripts/test-lsp-definition.py`, and
+`scripts/test-lsp-idle-edit.py` with a debug binary for deterministic correctness,
+resource-limit, quarantine, idle, teardown and freshness regressions. The
+sampled benchmark thresholds are release evidence for these pinned workloads,
+not a hard memory cap, global performance promise, or reason to enable hybrid
+automatically.

@@ -71,6 +71,9 @@ impl RootState {
     fn update(&mut self, path: PathBuf, explicit: bool) -> bool {
         let changed = self.path != path || self.explicit != explicit;
         if changed {
+            // Publish revocation before exposing the new root under its
+            // write lock. Lazy service creation must not miss this change.
+            crate::lsp::rust::invalidate_workspace_epoch();
             self.revision = self
                 .revision
                 .checked_add(1)
@@ -1290,18 +1293,27 @@ impl Workspace {
         focus: Vec<String>,
         mode: map::MapMode,
     ) -> Result<String> {
+        let state = (mode == map::MapMode::Hybrid).then(|| self.root_state());
+        let epoch = crate::lsp::rust::semantic_epoch();
         let (root, base) = self.resolve_dir(dir)?;
         let opts = MapOptions {
             max_tokens: max_tokens.clamp(1, MAX_BUDGET_TOKENS),
             focus,
             max_files: self.max_files,
         };
-        Ok(map::codebase_map_mode(
+        Ok(map::codebase_map_mode_guarded(
             &root,
             &base,
             &self.cache,
             &opts,
             mode,
+            epoch,
+            || {
+                state.as_ref().is_none_or(|state| {
+                    let now = self.root_state();
+                    now.path == state.path && now.revision == state.revision && root == state.path
+                })
+            },
         ))
     }
 
@@ -2301,7 +2313,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Map of a codebase for a first look: the symbols the rest of the code uses most (ranked by references between files), with signatures and line ranges, grouped by file, within a token budget. `focus` ranks around given files, directories or identifiers. `mode` defaults to ast; experimental hybrid samples verified Rust definition locations through a locally configured, trusted LSP, and falls back to AST if unavailable.",
+        description = "Map of a codebase for a first look: the symbols the rest of the code uses most (ranked by references between files), with signatures and line ranges, grouped by file, within a token budget. `focus` ranks around given files, directories or identifiers. `mode` defaults to ast; experimental hybrid requires an explicit Rust file or directory focus and only samples a ready, locally configured trusted LSP; it starts at most one bounded background warmup and returns AST immediately if unavailable.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

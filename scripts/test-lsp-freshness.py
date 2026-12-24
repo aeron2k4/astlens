@@ -65,7 +65,7 @@ while True:
 '''
 server.write_text("#!"+sys.executable+"\n"+code.replace("SEEN",repr(str(seen))).replace("GO",repr(str(go))).replace("SENT",repr(str(sent))))
 server.chmod(0o755)
-env=dict(os.environ,ASTLENS_LSP_TRUSTED_ROOT=str(root),ASTLENS_LSP_CARGO_HOME=str(home),ASTLENS_LSP_RUST_ANALYZER=str(server),ASTLENS_CACHE_DIR=str(cache),ASTLENS_LOG="off",ASTLENS_MAX_FILES="3",ASTLENS_CACHE_MB="32")
+env=dict(os.environ,ASTLENS_LSP_PROFILE="managed-full", ASTLENS_LSP_TRUSTED_ROOT=str(root),ASTLENS_LSP_CARGO_HOME=str(home),ASTLENS_LSP_RUST_ANALYZER=str(server),ASTLENS_CACHE_DIR=str(cache),ASTLENS_LOG="off",ASTLENS_MAX_FILES="3",ASTLENS_CACHE_MB="32")
 env.pop("ASTLENS_ROOT_FILE",None)
 env.pop("ASTLENS_CLIENT",None)
 child=subprocess.Popen([sys.argv[1],"--serve",str(root)],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
@@ -97,7 +97,7 @@ try:
  call("initialize",{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"midflight-fixture","version":"1"}})
  send({"jsonrpc":"2.0","method":"notifications/initialized"})
  driver=threading.Thread(target=mutate,daemon=True);driver.start()
- for i in range(4):
+ for i in range(60):
   started=time.monotonic()
   r=call("tools/call",{"name":"codebase_map","arguments":{"focus":["src/app.rs","src/first.rs","src/other.rs"],"mode":"hybrid","max_tokens":1800}})
   text=r["content"][0]["text"];print(i,round((time.monotonic()-started)*1000),text,flush=True)
@@ -109,7 +109,7 @@ try:
    assert "mapped 3 of 5" in text,text
    assert "\nsrc/facade.rs\n" not in text,text
    print("PASS: real MCP rejected fake stale response after unseen re-export changed in flight",flush=True);break
-  time.sleep(.2)
+  time.sleep(.1)
  else:raise RuntimeError("no definition RPC reached fake server")
 finally:
  child.stdin.close()
