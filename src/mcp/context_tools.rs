@@ -343,6 +343,8 @@ enum Matcher {
     Task(Box<TaskQuery>),
 }
 
+type CandidateIdentity = (String, Option<String>, SymbolKind);
+
 #[derive(Clone)]
 struct Candidate {
     path: PathBuf,
@@ -350,7 +352,7 @@ struct Candidate {
     score: u32,
     line: usize,
     offset: usize, // symbol index or text byte location
-    identity: Option<Arc<(String, Option<String>, SymbolKind)>>,
+    identity: Option<Arc<CandidateIdentity>>,
     task: Option<(TaskHit, (usize, usize))>,
 }
 
@@ -358,7 +360,7 @@ fn candidate_identity(
     name: &str,
     parent: Option<&str>,
     kind: SymbolKind,
-) -> Option<Arc<(String, Option<String>, SymbolKind)>> {
+) -> Option<Arc<CandidateIdentity>> {
     if name.len().saturating_add(parent.map_or(0, str::len)) > MAX_CANDIDATE_IDENTITY_BYTES {
         return None;
     }
@@ -916,7 +918,7 @@ impl Workspace {
                             }
                         }
                     } else {
-                        let factor = 2 + 2 * indexes
+                        let factor = 2 + 4 * indexes
                             .iter()
                             .filter(|&&i| matches!(searches[i].matcher, Matcher::Task(_)))
                             .count();
