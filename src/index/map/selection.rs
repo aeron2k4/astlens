@@ -62,12 +62,32 @@ pub(super) fn select(
     unlisted: bool,
     opts: &MapOptions,
 ) -> Selection {
+    let keep = opts.max_files;
+    // Common focused request: the whole ordinary inventory already fits.
+    // No package prior applies to a caller's explicit focus, and no extra
+    // walk or path-target allocation can improve this complete coverage.
+    if !unlisted
+        && listed.len() <= keep
+        && opts
+            .focus
+            .iter()
+            .any(|raw| !normalize_focus(raw).is_empty())
+    {
+        return Selection {
+            files: listed
+                .into_iter()
+                .filter(|p| Lang::from_path(p).is_some())
+                .collect(),
+            truncated_note: String::new(),
+            focus_note: String::new(),
+            layout: Layout::default(),
+        };
+    }
     let layout = Layout::from_inventory(&listed);
     let mut files: Vec<PathBuf> = listed
         .into_iter()
         .filter(|p| Lang::from_path(p).is_some())
         .collect();
-    let keep = opts.max_files;
     let targets: BTreeSet<_> = opts
         .focus
         .iter()
