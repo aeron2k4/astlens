@@ -344,7 +344,9 @@ an identifier position, not a symbol name. Example:
 `{"path":"src/main.rs","line":12,"column":9,"encoding":"utf-8"}`.
 Both coordinates are one-based, with UTF-8 byte columns by default; UTF-16
 and UTF-32 are also accepted. The input must fall within an actual Rust
-identifier token. An optional `dir` narrows source and target scope, never
+identifier token. Targets must be exact supported declaration names (or
+an explicitly mutable simple binding); broad, generated or syntactically
+ambiguous patterns remain unresolved. An optional `dir` narrows source and target scope, never
 execution trust. Hidden, ignored, aliased and external targets are rejected.
 
 The MCP text response contains JSON: provider, status, root-relative scope,
@@ -359,8 +361,8 @@ explicit statuses; never choose a candidate just because it is first.
 A unique validated source-level definition is not proof of runtime dispatch,
 nor support for all generated, macro or virtual definitions.
 The direct tool uses the same single analyzer and trust/freshness checks as
-hybrid map, with at most five seconds for startup, synchronization, one
-query and validation. The default AST tools do not start it.
+hybrid map, with a five-second request deadline for startup, synchronization, one
+query and validation; filesystem operations can exceed a deadline. The default AST tools do not start it.
 
 
 The approved workspace is resolved using bounded offline Cargo metadata.

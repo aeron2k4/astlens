@@ -6,6 +6,7 @@ use crate::ast::parser::{self, Lang, SymbolKind};
 use crate::index::{navigation, slash_path};
 use crate::lsp::position::position_to_byte;
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::path::Component;
 
 const VALIDATION_RESERVE: Duration = Duration::from_millis(250);
@@ -182,13 +183,29 @@ fn declaration_owner(tree: &tree_sitter::Tree, range: &Range<usize>) -> Option<R
     if identifier_at(tree, range.start).as_ref() != Some(range) {
         return None;
     }
-    let token = tree.root_node().descendant_for_byte_range(range.start, range.end)?;
+    let token = tree
+        .root_node()
+        .descendant_for_byte_range(range.start, range.end)?;
     let parent = token.parent()?;
-    let named = matches!(parent.kind(),
-        "function_item" | "function_signature_item" | "struct_item" | "enum_item"
-        | "union_item" | "trait_item" | "mod_item" | "const_item" | "static_item"
-        | "type_item" | "associated_type" | "macro_definition" | "field_declaration"
-        | "enum_variant" | "type_parameter" | "const_parameter");
+    let named = matches!(
+        parent.kind(),
+        "function_item"
+            | "function_signature_item"
+            | "struct_item"
+            | "enum_item"
+            | "union_item"
+            | "trait_item"
+            | "mod_item"
+            | "const_item"
+            | "static_item"
+            | "type_item"
+            | "associated_type"
+            | "macro_definition"
+            | "field_declaration"
+            | "enum_variant"
+            | "type_parameter"
+            | "const_parameter"
+    );
     if named && parent.child_by_field_name("name") == Some(token) {
         return Some(parent.byte_range());
     }
@@ -196,6 +213,9 @@ fn declaration_owner(tree: &tree_sitter::Tree, range: &Range<usize>) -> Option<R
     // could denote a constant or enum variant rather than a new binding.
     if matches!(parent.kind(), "let_declaration" | "parameter")
         && parent.child_by_field_name("pattern") == Some(token)
+        && parent
+            .named_children(&mut parent.walk())
+            .any(|child| child.kind() == "mutable_specifier")
     {
         return Some(parent.byte_range());
     }
@@ -214,6 +234,14 @@ fn parse_at(
         return Err(AdapterError::Unsupported);
     }
     Ok((tree, symbols))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut value = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(value, "{byte:02x}");
+    }
+    value
 }
 
 fn endpoint(
@@ -244,7 +272,9 @@ fn endpoint(
     let mut matching = symbols.iter().filter(|symbol| {
         symbol.kind != SymbolKind::Impl
             && symbol.name == name
-            && owner.as_ref().is_some_and(|owner| symbol.start_byte == owner.start && symbol.end_byte == owner.end)
+            && owner.as_ref().is_some_and(|owner| {
+                symbol.start_byte == owner.start && symbol.end_byte == owner.end
+            })
     });
     let symbol = matching
         .next()
@@ -259,8 +289,8 @@ fn endpoint(
         start_column: start.character.checked_add(1)?,
         end_line: end.line.checked_add(1)?,
         end_column: end.character.checked_add(1)?,
-        source_sha256: format!("{source_hash:x}"),
-        identity: format!("{:x}", fingerprint.finalize()),
+        source_sha256: hex(&source_hash),
+        identity: hex(&fingerprint.finalize()),
         symbol,
     })
 }
@@ -325,7 +355,9 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
     if !visible(root, &path) {
         return result.failure("out_of_scope");
     }
-    if remaining(query_deadline).is_err() { return result.failure("timeout"); }
+    if remaining(query_deadline).is_err() {
+        return result.failure("timeout");
+    }
     let source = match Snapshot::read(root, &path, query_deadline) {
         Ok(source) => source,
         Err(error) => return result.failure(error.code()),
@@ -374,14 +406,19 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
                 DefinitionOutcome::Unresolved => ("unresolved", None),
                 DefinitionOutcome::OutOfScope => ("out_of_scope", None),
             };
-            (status, endpoint, !matches!(status, "stale" | "invalid_response" | "timeout"))
+            (
+                status,
+                endpoint,
+                !matches!(status, "stale" | "invalid_response" | "timeout"),
+            )
         }
         Err(error) => (error.code(), None, error == AdapterError::Warming),
     };
-    let source_fresh = visible(root, &path) && source.matches(root, &path, deadline) && current_root();
-    let target_fresh = target
-        .as_ref()
-        .is_none_or(|(path, snapshot, _)| visible(root, path) && snapshot.matches(root, path, deadline));
+    let source_fresh =
+        visible(root, &path) && source.matches(root, &path, deadline) && current_root();
+    let target_fresh = target.as_ref().is_none_or(|(path, snapshot, _)| {
+        visible(root, path) && snapshot.matches(root, path, deadline)
+    });
     let fresh = source_fresh && target_fresh;
     let finished = lease.finish(healthy && fresh, deadline);
     if !fresh || !current_root() {
@@ -436,7 +473,14 @@ fn validate_target(
         // a verified declaration range. Do not guess a nearby symbol.
         return ("unresolved", None);
     };
-    let Some(endpoint) = endpoint(root, &loc.path, &snapshot.source, range, &symbols, Some(owner)) else {
+    let Some(endpoint) = endpoint(
+        root,
+        &loc.path,
+        &snapshot.source,
+        range,
+        &symbols,
+        Some(owner),
+    ) else {
         return ("invalid_response", None);
     };
     ("resolved", Some((loc.path, snapshot, endpoint)))
@@ -468,17 +512,17 @@ mod tests {
 
     #[test]
     fn only_exact_declaration_tokens_are_targets() {
-        let text = "fn foo(foo: Foo) { let value = foo; bar(value); }";
-        let (tree, _) = parse_at(text, Instant::now()+Duration::from_secs(1)).unwrap();
+        let text = "fn foo(mut foo: Foo) { let mut value = foo; bar(value); }";
+        let (tree, _) = parse_at(text, Instant::now() + Duration::from_secs(1)).unwrap();
         assert!(declaration_owner(&tree, &(3..6)).is_some());
         let param = text.find("foo:").unwrap();
-        assert!(declaration_owner(&tree, &(param..param+3)).is_some());
+        assert!(declaration_owner(&tree, &(param..param + 3)).is_some());
         let type_use = text.find("Foo").unwrap();
-        assert!(declaration_owner(&tree, &(type_use..type_use+3)).is_none());
+        assert!(declaration_owner(&tree, &(type_use..type_use + 3)).is_none());
         let call = text.find("bar").unwrap();
-        assert!(declaration_owner(&tree, &(call..call+3)).is_none());
+        assert!(declaration_owner(&tree, &(call..call + 3)).is_none());
         let binding = text.find("value").unwrap();
-        assert!(declaration_owner(&tree, &(binding..binding+5)).is_some());
+        assert!(declaration_owner(&tree, &(binding..binding + 5)).is_some());
     }
 
     #[test]

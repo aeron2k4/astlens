@@ -89,6 +89,9 @@ while True:
             result["uri"] = "file:///outside-secret.rs"
         elif case == "ignored":
             result = location("src/hidden.rs")
+        elif case == "reference":
+            result["uri"] = root + "/src/client/app.rs"
+            result["range"] = dict(start=pos,end=dict(line=0,character=pos["character"]+6))
         elif case == "invalid_range":
             result["range"]["end"]["character"] = 10000
         elif case == "bad_origin":
@@ -208,11 +211,14 @@ def run(binary, real):
             if not real:
                 for case, status in [
                     ("ambiguous","ambiguous"), ("unresolved","unresolved"), ("outside","out_of_scope"),
-                    ("ignored","out_of_scope"), ("invalid_range","invalid_response"), ("bad_origin","invalid_response")
+                    ("ignored","out_of_scope"), ("reference","unresolved"), ("invalid_range","invalid_response"), ("bad_origin","invalid_response")
                 ]:
                     mode.write_text(case)
-                    result = definition(mcp)
-                    assert result["status"] == status, result
+                    for _ in range(4):
+                        result = definition(mcp)
+                        if result["status"] == status: break
+                        assert result["status"] in ("warming","busy","timeout"), result
+                    else: raise RuntimeError(f"expected {status} for {case}")
                 mode.write_text("valid")
                 assert definition(mcp,dir="src/client")["status"] == "out_of_scope"
                 mode.write_text("stale")

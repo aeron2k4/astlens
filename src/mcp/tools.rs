@@ -71,7 +71,10 @@ impl RootState {
     fn update(&mut self, path: PathBuf, explicit: bool) -> bool {
         let changed = self.path != path || self.explicit != explicit;
         if changed {
-            self.revision = self.revision.checked_add(1).expect("workspace root revision exhausted");
+            self.revision = self
+                .revision
+                .checked_add(1)
+                .expect("workspace root revision exhausted");
             self.path = path;
             self.explicit = explicit;
         }
@@ -1190,7 +1193,10 @@ impl Workspace {
         Ok(crate::lsp::rust::find_definition(
             &state.path,
             params,
-            || { let now = self.root_state(); now.path == state.path && now.revision == state.revision },
+            || {
+                let now = self.root_state();
+                now.path == state.path && now.revision == state.revision
+            },
         ))
     }
 
