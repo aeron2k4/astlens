@@ -358,6 +358,18 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[test]
+    fn parallel_ranges_preserve_chunk_boundaries_and_order() {
+        for len in [0, 1, 17, 32, 33, 1000] {
+            let expected: Vec<_> = (0..len).map(|i| (i / 32, i)).collect();
+            let actual = par_ranges(len, 32, |range| {
+                let batch = range.start / 32;
+                range.map(|i| (batch, i)).collect()
+            });
+            assert_eq!(expected, actual);
+        }
+    }
+
     fn fixture() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

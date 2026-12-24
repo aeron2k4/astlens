@@ -987,6 +987,33 @@ mod tests {
         assert!(!retried.incomplete());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn confined_verified_reads_reject_non_regular_handles() {
+        use crate::index::worktree::WorktreeRoot;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipe.rs");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let root = WorktreeRoot::new(dir.path()).unwrap();
+        let file = root.open_for_verified_read(Path::new("pipe.rs")).unwrap();
+        let cache = ParseCache::default();
+        assert!(matches!(
+            cache.verified_symbol_names(&path, file),
+            Err(CacheError::NotAFile(_))
+        ));
+        let file = root.open_for_verified_read(Path::new("pipe.rs")).unwrap();
+        assert!(matches!(
+            cache.get_verified(&path, file),
+            Err(CacheError::NotAFile(_))
+        ));
+    }
+
     #[test]
     fn evicts_least_recently_used() {
         let dir = tempfile::tempdir().unwrap();
