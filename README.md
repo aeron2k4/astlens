@@ -379,7 +379,7 @@ Registry contents and other trusted toolchain internals are not transactional.
 
 Profile `off` (also the default when omitted) denies LSP before workspace
 resolution, even with trusted-root settings. Use `managed-low` (640 MiB RSS
-goal, 20s idle TTL, no eager priming) or `managed-full` (2048 MiB, 90s TTL,
+goal, 20s idle TTL, one analysis/priming worker) or `managed-full` (2048 MiB, 90s TTL,
 with priming); Linux only. Explicit `ASTLENS_LSP_MAX_RSS_MIB` and
 `ASTLENS_LSP_IDLE_SECS` may lower or adjust these within bounded ranges
 (low: 32–768 MiB, 1–30s; full: 32–8192 MiB, 1–120s).

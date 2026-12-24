@@ -249,9 +249,14 @@ fn settings() -> Value {
 
 fn settings_for(profile: Profile) -> Value {
     let mut value = settings();
-    // Low mode avoids eager cache priming; lazy indexing remains subject to
-    // the same sampled process-tree limit. Full mode retains priming.
-    value["cachePriming"]["enable"] = json!(!profile.low);
+    // Use one analysis/priming worker in low mode. Without priming, RA
+    // reports ready before expensive lazy analysis: both the small real
+    // fixture and Tokio timed out its first RPC under low mode. Keep
+    // readiness causal and the sampled RSS guard active during priming.
+    if profile.low {
+        value["numThreads"] = json!(1);
+        value["cachePriming"]["numThreads"] = json!(1);
+    }
     value
 }
 
@@ -922,6 +927,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn low_profile_primes_with_one_worker_and_no_build_execution() {
+        let settings = settings_for(Profile {
+            rss_mib: 640,
+            idle_secs: 20,
+            low: true,
+        });
+        assert_eq!(settings["cachePriming"]["enable"], true);
+        assert_eq!(settings["cachePriming"]["numThreads"], 1);
+        assert_eq!(settings["numThreads"], 1);
+        assert_eq!(settings["cargo"]["buildScripts"]["enable"], false);
+        assert_eq!(settings["procMacro"]["enable"], false);
+    }
     #[test]
     fn priming_is_bounded_and_build_execution_stays_disabled() {
         let config = settings();
