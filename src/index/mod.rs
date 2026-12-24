@@ -192,7 +192,13 @@ fn files_under_impl(
     let mut files = list(dir, max_files.saturating_add(1));
     let truncated = files.len() > max_files;
     files.truncate(max_files);
-    let files = files.into_iter().map(|p| prefix.join(p)).collect();
+    // The common workspace-root listing is already relative to the root.
+    // Preserve its owned paths instead of allocating another copy of each.
+    let files = if prefix.as_os_str().is_empty() {
+        files
+    } else {
+        files.into_iter().map(|p| prefix.join(p)).collect()
+    };
     (files, truncated)
 }
 

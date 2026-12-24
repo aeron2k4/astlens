@@ -171,14 +171,16 @@ fn rank_key(
 ) -> Option<[u8; 32]> {
     let mut key = Sha256::new();
     key_field(&mut key, b"astlens-map-rank-v2");
-    key_field(
-        &mut key,
-        root.canonicalize().ok()?.as_os_str().as_encoded_bytes(),
-    );
-    key_field(
-        &mut key,
-        dir.canonicalize().ok()?.as_os_str().as_encoded_bytes(),
-    );
+    let canonical_root = root.canonicalize().ok()?;
+    key_field(&mut key, canonical_root.as_os_str().as_encoded_bytes());
+    if root == dir {
+        key_field(&mut key, canonical_root.as_os_str().as_encoded_bytes());
+    } else {
+        key_field(
+            &mut key,
+            dir.canonicalize().ok()?.as_os_str().as_encoded_bytes(),
+        );
+    }
     key.update((max_files as u64).to_le_bytes());
     key.update(inputs);
     key.update((focus.files.len() as u64).to_le_bytes());
