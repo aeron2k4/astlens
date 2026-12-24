@@ -254,7 +254,7 @@ one command that uses the network.
 | `codebase_map`     | The symbols the rest of the code uses most, by file, within `max_tokens`         | read   |
 | `get_file_outline` | Symbols in a file with signatures and line ranges                                | read   |
 | `search_symbols`   | Ranked name search across the workspace (exact > prefix > substring)             | read   |
-| `get_context`      | Search and read relevant definitions from several symbol or text queries in one budgeted response | read   |
+| `get_context`      | Rank task symptoms or search symbol/text clues and read relevant definitions in one budgeted response | read   |
 | `read_symbol`      | Exact source of one or more definitions in a file, line-numbered                 | read   |
 | `read_symbols`     | Batch exact definition reads across files with one shared token budget         | read   |
 | `read_lines`       | A line range of a file, line-numbered, at most 400 lines per call                | read   |
@@ -282,17 +282,29 @@ does.
 ### Fewer round trips for coding agents
 
 Start with the narrowest operation that returns enough code to act on. Use
-`get_context` when you know likely symbol names or text patterns but still
-need their definitions. Group related queries into one request, scoped with
-`dir`, and set a shared approximate token budget. The default query mode is
-`symbol`; choose `text` for a literal or `regex` for a regular expression.
+`get_context` with `mode: "task"` first for bug reports and concrete tasks:
+pass the symptom and distinctive technical keywords instead of guessing
+function names or reading the whole file. It ranks AST definitions using
+lexical term coverage and co-occurrence in names, signatures, paths, and
+bodies. This is heuristic, not semantic binding or root-cause proof.
+Candidates are bounded and large definitions return **explicitly labeled
+partial excerpts** with exact numbered source, signature and full declaration
+range. Reuse an exact excerpt for `replace_text` or batch any missing exact
+definitions with `read_symbols`; do not reread returned bodies.
+
+For known symbol names or text patterns, group related queries into one
+request, scoped with `dir`. Set a shared approximate token budget (default
+4000); task candidates use at most about 700 tokens each. The default query
+mode is `symbol`; choose `text` for a literal or `regex` for a regular expression.
+Task lookup is bounded by file count, scan bytes and a cooperative deadline;
+narrow the scope when search coverage is incomplete.
 
 For example, arguments for one `get_context` call:
 
 ```json
 {
   "queries": [
-    {"query": "parse_config", "dir": "src"},
+    {"query": "Invalid configuration is accepted after settings reload; validation cache", "mode": "task", "dir": "src"},
     {"query": "invalid configuration", "mode": "text", "dir": "src"}
   ],
   "max_tokens": 2000

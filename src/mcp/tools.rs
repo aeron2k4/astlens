@@ -2370,7 +2370,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Combine symbol or text discovery and exact source reads in one call. Pass queries [{query,dir?,kind?,mode?}], mode symbol (default), text or regex. Shared max_tokens (default 4000), up to 8 queries, 3 candidates each (limit max 5). Ambiguous/incomplete results are explicitly labeled. Optional include_references adds syntax-only locators in selected files.",
+        description = "Find relevant code and read it together. For a symptom or issue, first use mode task with concrete task description/keywords (lexical name, signature, path and body ranking; bounded exact bodies or clearly labeled excerpts). Pass queries [{query,dir?,kind?,mode?}], symbol (default), text or regex for known clues. Shared max_tokens (default 4000), 1–8 queries, 3 candidates each (limit max 5). Results are candidates, not semantic bindings. Optional include_references adds syntax-only locators in selected files.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2706,7 +2706,7 @@ impl ServerHandler for AstLens {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "AST-aware code navigation. Start with get_context when you have symbol names or text clues; batch cross-file reads with read_symbols. Use codebase_map when the codebase is unfamiliar, \
+                "AST-aware code navigation. For a bug, symptom or concrete task, first call get_context with mode task and the task description/technical keywords rather than guessing symbol names. It ranks lexical candidates and returns exact bodies or labeled excerpts; reuse them. Batch missing known definitions with read_symbols, use replace_text for exact excerpts, and avoid repeated outlines or rereading returned code. For known names or literals use get_context symbol/text/regex. Use codebase_map only for an unfamiliar architecture, \
                  which shows the symbols the rest of the code uses most. Prefer get_file_outline \
                  and search_symbols to locate code, read_symbol to read one or several definitions, read_lines for a range of \
                  lines such as a compiler error's, and read_file_pruned to read a whole file \

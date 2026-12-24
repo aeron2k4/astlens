@@ -454,7 +454,7 @@ impl ContextOutput {
     ) -> bool {
         let label = format!(
             "… task candidate ({}) matched: {}\n",
-            if hit.is_test { "test" } else { "production" },
+            if hit.is_test { "test-like" } else { "non-test" },
             query.label(hit.mask)
         );
         // Leave a compact header and body budget for other candidates. Never
@@ -804,13 +804,16 @@ impl Workspace {
                                             }
                                             search.partial |=
                                                 file.parsed.incomplete || file.parsed.has_errors;
-                                            let mut index =
-                                                TaskIndex::new(query, &path, &file.source);
+                                            let mut index = TaskIndex::new(
+                                                query,
+                                                path.strip_prefix(&state.path).unwrap_or(&path),
+                                                &file.source,
+                                            );
                                             let mut hits = Vec::new();
                                             // Stream a bounded per-file top-k (and best test) instead of
                                             // retaining every candidate or source body.
                                             let mut best_test: Option<(TaskHit, usize)> = None;
-                                            let mut total = 0;
+                                            let mut total: usize = 0;
                                             for (offset, sym) in
                                                 file.parsed.symbols.iter().enumerate()
                                             {

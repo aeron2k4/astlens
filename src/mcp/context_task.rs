@@ -18,14 +18,22 @@ fn stem(word: &str) -> &str {
     if !word.is_ascii() {
         return word;
     }
+    let mut base = word;
     for suffix in ["ing", "ed", "s"] {
-        if let Some(base) = word.strip_suffix(suffix)
-            && base.len() >= 4
+        if let Some(stem) = word.strip_suffix(suffix)
+            && stem.len() >= 4
         {
-            return base;
+            base = stem;
+            break;
         }
     }
-    word
+    // restore/restored, cache/caches; this is a lexical heuristic.
+    if let Some(stem) = base.strip_suffix('e')
+        && stem.len() >= 4
+    {
+        base = stem;
+    }
+    base
 }
 
 fn stopword(word: &str) -> bool {
@@ -213,6 +221,7 @@ fn test_symbol(sym: &Symbol) -> bool {
 pub(super) struct TaskIndex<'a> {
     query: &'a TaskQuery,
     lines: Vec<u16>,
+    source: &'a str,
     path_mask: u16,
     test_path: bool,
     visits: usize,
@@ -220,10 +229,11 @@ pub(super) struct TaskIndex<'a> {
 }
 
 impl<'a> TaskIndex<'a> {
-    pub(super) fn new(query: &'a TaskQuery, path: &Path, source: &str) -> Self {
+    pub(super) fn new(query: &'a TaskQuery, path: &Path, source: &'a str) -> Self {
         Self {
             query,
             lines: source.lines().map(|line| query.mask(line)).collect(),
+            source,
             path_mask: query.mask(&path.to_string_lossy()),
             test_path: test_path(path),
             visits: 0,
@@ -244,12 +254,35 @@ impl<'a> TaskIndex<'a> {
         self.visits += inspected;
         self.partial |= inspected < lines.len();
         let lines = &lines[..inspected];
+        let exact = self.source.get(sym.start_byte..sym.end_byte)?;
+        let first_mask = self
+            .query
+            .mask(exact.split_once('\n').map_or(exact, |(line, _)| line));
+        let last_mask = self
+            .query
+            .mask(exact.rsplit_once('\n').map_or(exact, |(_, line)| line));
+        let line_mask = |i: usize| {
+            if i == 0 {
+                first_mask
+            } else if first + i + 1 == sym.end_line {
+                last_mask
+            } else {
+                lines.get(i).copied().unwrap_or_default()
+            }
+        };
         let mut body = 0;
         let (mut local_best, mut best_line) = (0u32, sym.start_line);
         let mut previous = 0;
-        for (i, &line) in lines.iter().enumerate() {
+        for i in 0..lines.len() {
+            let line = line_mask(i);
             body |= line;
-            let nearby = previous | line | lines.get(i + 1).copied().unwrap_or_default();
+            let nearby = previous
+                | line
+                | if i + 1 < lines.len() {
+                    line_mask(i + 1)
+                } else {
+                    0
+                };
             // Distinct terms matter, not repeated occurrences or sheer body size.
             let local = nearby.count_ones() * 3 + line.count_ones() * 2;
             if line != 0 && local > local_best {
@@ -265,13 +298,13 @@ impl<'a> TaskIndex<'a> {
         let mask = direct | parent | self.path_mask;
         let is_test = self.test_path || test_symbol(sym);
         let distinct = direct.count_ones();
-        let mut relevance = distinct * distinct * 8
-            + name.count_ones() * 20
-            + signature.count_ones() * 8
-            + body.count_ones() * 6
+        let mut relevance = distinct * 18
+            + name.count_ones() * 25
+            + signature.count_ones() * 10
+            + body.count_ones() * 4
             + parent.count_ones() * 4
             + (self.path_mask & !direct).count_ones() * 3
-            + local_best * 3;
+            + local_best * 8;
         if sym.kind.is_callable() {
             relevance += 12;
         } else if matches!(
