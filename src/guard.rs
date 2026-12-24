@@ -359,8 +359,8 @@ struct Hints {
 impl Hints {
     fn claude() -> Self {
         Self {
-            read_hint: "Use astlens MCP tools instead (load with ToolSearch \"select:mcp__astlens__get_file_outline,mcp__astlens__read_symbol,mcp__astlens__read_lines,mcp__astlens__read_file_pruned,mcp__astlens__replace_text\"): get_file_outline / read_symbol / read_lines (a line range) / read_file_pruned. To rewrite a whole function or class use replace_symbol, to add one use insert_symbol, and for any other change use replace_text (exact old text and its replacement; no read needed) or replace_lines.",
-            grep_hint: "Use astlens MCP tools instead (load with ToolSearch \"select:mcp__astlens__search_text,mcp__astlens__find_references\"): search_text for a literal or regex (.gitignore-aware, shows the enclosing symbol; takes dir), find_references for uses of a symbol. Searching non-code files stays allowed: pass a non-code path, or a filter such as --include=\"*.md\" / -g \"*.md\" / type md.",
+            read_hint: "Use astlens MCP tools instead (load with ToolSearch \"select:mcp__astlens__get_context,mcp__astlens__read_symbols,mcp__astlens__read_symbol,mcp__astlens__read_lines,mcp__astlens__get_file_outline,mcp__astlens__read_file_pruned,mcp__astlens__replace_text\"): get_context for combined search and relevant code; read_symbols for known symbols across files; read_symbol for one definition; read_lines for a known line range; get_file_outline for inventory only; read_file_pruned for a large file. Reuse returned code. Edit with replace_symbol (expected_source), replace_text or replace_lines using exact source; insert_symbol adds a definition.",
+            grep_hint: "Use astlens MCP tools instead (load with ToolSearch \"select:mcp__astlens__get_context,mcp__astlens__search_text,mcp__astlens__find_references\"): get_context (mode text or regex) to find and read relevant code together; search_text for matches only (.gitignore-aware, shows the enclosing symbol; takes dir); find_references for symbol uses. Searching non-code files stays allowed: pass a non-code path, or a filter such as --include=\"*.md\" / -g \"*.md\" / type md.",
             whole_read: "Read",
             limit_wording: "Read only the needed lines with offset and a limit of",
         }
@@ -368,8 +368,8 @@ impl Hints {
 
     fn opencode() -> Self {
         Self {
-            read_hint: "Use astlens MCP tools instead: astlens_get_file_outline / astlens_read_symbol / astlens_read_lines (a line range) / astlens_read_file_pruned. To rewrite a whole function or class use astlens_replace_symbol, to add one use astlens_insert_symbol, and for any other change use astlens_replace_text (exact old text and its replacement; no read needed) or astlens_replace_lines.",
-            grep_hint: "Use astlens MCP tools instead: astlens_search_text for a literal or regex (.gitignore-aware, shows the enclosing symbol; takes dir), astlens_find_references for uses of a symbol. Searching non-code files stays allowed: pass a non-code path, or a filter such as include \"*.md\".",
+            read_hint: "Use astlens MCP tools instead: astlens_get_context for combined search and relevant code; astlens_read_symbols for known symbols across files; astlens_read_symbol for one definition; astlens_read_lines for a known line range; astlens_get_file_outline for inventory only; astlens_read_file_pruned for a large file. Reuse returned code. Edit with astlens_replace_symbol (expected_source), astlens_replace_text or astlens_replace_lines using exact source; astlens_insert_symbol adds a definition.",
+            grep_hint: "Use astlens MCP tools instead: astlens_get_context (mode text or regex) to find and read relevant code together; astlens_search_text for matches only (.gitignore-aware, shows the enclosing symbol; takes dir); astlens_find_references for symbol uses. Searching non-code files stays allowed: pass a non-code path, or a filter such as include \"*.md\".",
             whole_read: "Read",
             limit_wording: "Read only the needed lines with offset and a limit of",
         }
@@ -377,8 +377,8 @@ impl Hints {
 
     fn antigravity() -> Self {
         Self {
-            read_hint: "Use astlens MCP tools instead (via call_mcp_tool with ServerName=\"astlens\"): get_file_outline / read_symbol / read_lines (a line range) / read_file_pruned. To rewrite a whole function or class use replace_symbol, to add one use insert_symbol, and for any other change use replace_text (exact old text and its replacement; no read needed) or replace_lines.",
-            grep_hint: "Use astlens MCP tools instead (via call_mcp_tool with ServerName=\"astlens\"): search_text for a literal or regex (.gitignore-aware, shows the enclosing symbol; takes dir), find_references for uses of a symbol. Searching non-code files stays allowed: pass a non-code path, or a filter such as --include=\"*.md\" / -g \"*.md\" / type md.",
+            read_hint: "Use astlens MCP tools instead (via call_mcp_tool with ServerName=\"astlens\"): get_context for combined search and relevant code; read_symbols for known symbols across files; read_symbol for one definition; read_lines for a known line range; get_file_outline for inventory only; read_file_pruned for a large file. Reuse returned code. Edit with replace_symbol (expected_source), replace_text or replace_lines using exact source; insert_symbol adds a definition.",
+            grep_hint: "Use astlens MCP tools instead (via call_mcp_tool with ServerName=\"astlens\"): get_context (mode text or regex) to find and read relevant code together; search_text for matches only (.gitignore-aware, shows the enclosing symbol; takes dir); find_references for symbol uses. Searching non-code files stays allowed: pass a non-code path, or a filter such as --include=\"*.md\" / -g \"*.md\" / type md.",
             whole_read: "read_file",
             limit_wording: "pass StartLine and EndLine spanning",
         }
@@ -1782,6 +1782,8 @@ mod tests {
             "{claude}"
         );
         assert!(claude.contains("ToolSearch"), "{claude}");
+        assert!(claude.contains("mcp__astlens__get_context"), "{claude}");
+        assert!(claude.contains("mcp__astlens__read_symbols"), "{claude}");
 
         let opencode = evaluate(
             &json!({
@@ -1794,6 +1796,8 @@ mod tests {
         )
         .unwrap();
         assert!(opencode.contains("astlens_read_symbol"), "{opencode}");
+        assert!(opencode.contains("astlens_get_context"), "{opencode}");
+        assert!(opencode.contains("astlens_read_symbols"), "{opencode}");
 
         assert!(
             evaluate(
@@ -1864,6 +1868,10 @@ mod tests {
                 deny_v["reason"].as_str().unwrap().contains("call_mcp_tool"),
                 "{deny}"
             );
+            let reason = deny_v["reason"].as_str().unwrap();
+            assert!(reason.contains("get_context"), "{deny}");
+            assert!(reason.contains("read_symbols"), "{deny}");
+            assert!(!reason.contains("astlens_get_context"), "{deny}");
         }
 
         // Logical workspacePaths URI also blocks reads targeting the canonical path.
