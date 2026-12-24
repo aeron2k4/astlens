@@ -256,6 +256,13 @@ impl<'a> MapAccess<'a> {
     fn open(&self, path: &Path) -> Option<std::fs::File> {
         self.anchor.open(path.strip_prefix(self.base).ok()?)
     }
+
+    // ParseCache::read_open_source checks regular-file metadata before it
+    // reads. Retain confinement while avoiding a duplicate fstat per file.
+    fn open_for_verified_read(&self, path: &Path) -> Option<std::fs::File> {
+        self.anchor
+            .open_for_verified_read(path.strip_prefix(self.base).ok()?)
+    }
 }
 
 /// The map of the supported files under `dir`; see the module docs.
@@ -302,7 +309,7 @@ pub fn codebase_map_mode(
         range
             .map(|i| {
                 let path = root.join(&files[i]);
-                let source = access.open(&path)?;
+                let source = access.open_for_verified_read(&path)?;
                 match cache.verified_symbol_names(&path, source) {
                     Ok((names, digest)) => {
                         if names.incomplete() {

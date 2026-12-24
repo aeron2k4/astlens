@@ -69,7 +69,7 @@ impl Renderer<'_> {
             range
                 .map(|i| {
                     let path = self.root.join(&paths[wanted[i] as usize]);
-                    let source = self.access.open(&path)?;
+                    let source = self.access.open_for_verified_read(&path)?;
                     self.cache.get_verified(&path, source).ok().filter(|file| {
                         content_digest(file.source.as_bytes()) == self.digests[wanted[i] as usize]
                     })
