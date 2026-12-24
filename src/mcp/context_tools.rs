@@ -11,6 +11,7 @@ use task::{
 };
 const TASK_POOL: usize = 96;
 const TASK_FILE_POOL: usize = 16;
+const MAX_CANDIDATE_IDENTITY_BYTES: usize = 1024;
 
 const MIN_CONTEXT_TOKENS: usize = 256;
 const MAX_CONTEXT_TOKENS: usize = 16_000;
@@ -349,8 +350,19 @@ struct Candidate {
     score: u32,
     line: usize,
     offset: usize, // symbol index or text byte location
-    identity: Option<(String, Option<String>, SymbolKind)>,
+    identity: Option<Arc<(String, Option<String>, SymbolKind)>>,
     task: Option<(TaskHit, (usize, usize))>,
+}
+
+fn candidate_identity(
+    name: &str,
+    parent: Option<&str>,
+    kind: SymbolKind,
+) -> Option<Arc<(String, Option<String>, SymbolKind)>> {
+    if name.len().saturating_add(parent.map_or(0, str::len)) > MAX_CANDIDATE_IDENTITY_BYTES {
+        return None;
+    }
+    Some(Arc::new((name.to_owned(), parent.map(str::to_owned), kind)))
 }
 
 fn verify_symbol_candidate<'a>(
@@ -363,7 +375,7 @@ fn verify_symbol_candidate<'a>(
     }
     let names = SymbolNames::new(&file.parsed, &file.source);
     let index = candidate.offset;
-    let (name, parent, kind) = candidate.identity.as_ref()?;
+    let (name, parent, kind) = candidate.identity.as_deref()?;
     let matched = names.name(index) == Some(name.as_str())
         && names.parent(index) == parent.as_deref()
         && names.kind_and_line(index) == Some((*kind, candidate.line))
@@ -376,7 +388,7 @@ fn verify_task_candidate<'a>(file: &'a CachedFile, candidate: &Candidate) -> Opt
         return None;
     }
     let (_, span) = candidate.task?;
-    let (name, parent, kind) = candidate.identity.as_ref()?;
+    let (name, parent, kind) = candidate.identity.as_deref()?;
     let sym = file.parsed.symbols.get(candidate.offset)?;
     (sym.name == *name
         && &sym.parent == parent
@@ -831,7 +843,7 @@ impl Workspace {
                     break;
                 }
                 remaining_files -= 1;
-                if !path.starts_with(&scope) {
+                if !path.starts_with(&scope) || path.as_os_str().len() > MAX_CONTEXT_PATH_BYTES {
                     partial = true;
                     continue;
                 }
@@ -869,6 +881,14 @@ impl Workspace {
                         search.matches += total - candidates.len();
                         search.exact += exact - candidates.iter().filter(|c| c.0 == 0).count();
                         for (score, line, offset) in candidates {
+                            let Some(identity) = candidate_identity(
+                                names.name(offset).unwrap_or_default(),
+                                names.parent(offset),
+                                names.kind_and_line(offset).expect("matching symbol").0,
+                            ) else {
+                                search.partial = true;
+                                continue;
+                            };
                             search.record(
                                 Candidate {
                                     path: path.clone(),
@@ -877,11 +897,7 @@ impl Workspace {
                                     line,
                                     offset,
                                     task: None,
-                                    identity: Some((
-                                        names.name(offset).unwrap_or_default().to_owned(),
-                                        names.parent(offset).map(str::to_owned),
-                                        names.kind_and_line(offset).expect("matching symbol").0,
-                                    )),
+                                    identity: Some(identity),
                                 },
                                 limit,
                             );
@@ -976,6 +992,13 @@ impl Workspace {
                                                 {
                                                     continue;
                                                 }
+                                                if sym.name.len().saturating_add(
+                                                    sym.parent.as_ref().map_or(0, String::len),
+                                                ) > MAX_CANDIDATE_IDENTITY_BYTES
+                                                {
+                                                    search.partial = true;
+                                                    continue;
+                                                }
                                                 let Some(hit) = index.rank(sym) else { continue };
                                                 total += 1;
                                                 for (i, slot) in term_best.iter_mut().enumerate() {
@@ -1038,11 +1061,11 @@ impl Workspace {
                                                         score: hit.score,
                                                         line: sym.start_line,
                                                         offset,
-                                                        identity: Some((
-                                                            sym.name.clone(),
-                                                            sym.parent.clone(),
+                                                        identity: candidate_identity(
+                                                            &sym.name,
+                                                            sym.parent.as_deref(),
                                                             sym.kind,
-                                                        )),
+                                                        ),
                                                         task: Some((
                                                             hit,
                                                             (sym.start_byte, sym.end_byte),
@@ -1426,7 +1449,7 @@ mod tests {
             score: 0,
             line: 1,
             offset: 0,
-            identity: Some(("first".to_owned(), None, SymbolKind::Function)),
+            identity: candidate_identity("first", None, SymbolKind::Function),
             task: None,
         };
         assert!(verify_symbol_candidate(&file, &candidate, &query).is_some());
@@ -1596,7 +1619,7 @@ mod tests {
             score: hit.score,
             line: sym.start_line,
             offset: 0,
-            identity: Some((sym.name.clone(), sym.parent.clone(), sym.kind)),
+            identity: candidate_identity(&sym.name, sym.parent.as_deref(), sym.kind),
             task: Some((hit, (sym.start_byte, sym.end_byte))),
         };
         assert!(verify_task_candidate(&file, &candidate).is_some());
@@ -1681,5 +1704,23 @@ mod tests {
             serde_json::json!({"queries":[{"mode":"task","query":query,"kind":"constant"}],"limit":1}),
         );
         assert!(constants.contains("const HELP"), "{constants}");
+    }
+    #[test]
+    fn task_pool_identity_cap_reports_incomplete_search() {
+        let root = tempfile::tempdir().unwrap();
+        let long_name = format!("needle_{}", "x".repeat(MAX_CANDIDATE_IDENTITY_BYTES + 10));
+        fs::write(
+            root.path().join("long.rs"),
+            format!("fn {long_name}() {{ let _ = marker; }}"),
+        )
+        .unwrap();
+        let ws = Workspace::new(root.path()).unwrap();
+        assert!(candidate_identity(&long_name, None, SymbolKind::Function).is_none());
+        let out = search(
+            &ws,
+            serde_json::json!({"queries":[{"mode":"task","query":"needle marker"}],"limit":1}),
+        );
+        assert!(out.contains("incomplete search"), "{out}");
+        assert!(!out.contains(&long_name), "{out}");
     }
 }

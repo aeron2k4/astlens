@@ -496,6 +496,12 @@ impl<'a> TaskIndex<'a> {
             .saturating_add(sym.signature.len())
             .saturating_add(first_text.len())
             .saturating_add(last_text.len());
+        // Explicit compound anchors require a second identifier pass.
+        let cost = if self.query.anchors.is_empty() {
+            cost
+        } else {
+            cost.saturating_mul(2)
+        };
         if cost > MAX_BOUNDARY_BYTES.saturating_sub(self.boundary_bytes) {
             self.boundary_bytes = MAX_BOUNDARY_BYTES;
             self.partial = true;
