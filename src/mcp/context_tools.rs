@@ -6,7 +6,11 @@ use crate::index::worktree::WorktreeRoot;
 use std::collections::HashSet;
 #[path = "context_task.rs"]
 mod task;
-use task::{MAX_TASK_SCAN_BYTES, TASK_ITEM_BYTES, TaskHit, TaskIndex, TaskQuery};
+use task::{
+    MAX_TASK_SCAN_BYTES, MAX_TERMS, TASK_ITEM_BYTES, TaskHit, TaskIndex, TaskQuery, TaskStats,
+};
+const TASK_POOL: usize = 96;
+const TASK_FILE_POOL: usize = 16;
 
 const MIN_CONTEXT_TOKENS: usize = 256;
 const MAX_CONTEXT_TOKENS: usize = 16_000;
@@ -311,8 +315,9 @@ pub struct ContextQuery {
     pub query: String,
     /// Optional readable directory or file.
     pub dir: Option<String>,
-    /// Symbol kind restriction, for symbol or task mode only.
-    pub kind: Option<SymbolKind>,
+    /// Optional symbol kind (function, method, struct, class, etc.); for symbol/task only.
+    /// Invalid names are reported per query so valid siblings still run.
+    pub kind: Option<String>,
     #[serde(default)]
     pub mode: ContextQueryMode,
 }
@@ -331,6 +336,7 @@ pub struct GetContextParams {
 }
 
 enum Matcher {
+    Invalid(&'static str),
     Symbol(Box<Query>),
     Text(regex::Regex),
     Task(Box<TaskQuery>),
@@ -385,6 +391,8 @@ struct Search {
     kind: Option<SymbolKind>,
     best: Vec<Candidate>,
     best_test: Option<Candidate>,
+    term_best: [Option<Candidate>; MAX_TERMS],
+    task_stats: TaskStats,
     matches: usize,
     exact: usize,
     skipped: usize,
@@ -392,6 +400,78 @@ struct Search {
 }
 
 impl Search {
+    fn new(matcher: Matcher, kind: Option<SymbolKind>) -> Self {
+        Self {
+            matcher,
+            kind,
+            best: Vec::new(),
+            best_test: None,
+            term_best: std::array::from_fn(|_| None),
+            task_stats: TaskStats::default(),
+            matches: 0,
+            exact: 0,
+            skipped: 0,
+            partial: false,
+        }
+    }
+
+    fn finalize_task(&mut self, limit: usize) {
+        let Matcher::Task(query) = &self.matcher else {
+            return;
+        };
+        let weights = self.task_stats.weights(query);
+        for candidate in self.term_best.iter_mut().filter_map(Option::take) {
+            if !self
+                .best
+                .iter()
+                .any(|c| c.path == candidate.path && c.offset == candidate.offset)
+            {
+                self.best.push(candidate);
+            }
+        }
+        if let Some(test) = self.best_test.take()
+            && !self
+                .best
+                .iter()
+                .any(|c| c.path == test.path && c.offset == test.offset)
+        {
+            self.best.push(test);
+        }
+        for c in &mut self.best {
+            if let Some((ref mut hit, _)) = c.task {
+                hit.rerank(&weights);
+                c.score = hit.score;
+            }
+        }
+        self.best.sort_by(|a, b| {
+            (a.score, &a.path, a.line, a.offset).cmp(&(b.score, &b.path, b.line, b.offset))
+        });
+        let best_test = self
+            .best
+            .iter()
+            .find(|c| {
+                c.task
+                    .is_some_and(|(h, _)| h.is_test && h.mask.count_ones() >= 2)
+            })
+            .cloned();
+        self.best.truncate(limit);
+        if limit >= 3
+            && self.best.len() >= 3
+            && !self
+                .best
+                .iter()
+                .any(|c| c.task.is_some_and(|(h, _)| h.is_test))
+            && let Some(test) = best_test
+            && self
+                .best
+                .last()
+                .is_some_and(|last| (u32::MAX - test.score) * 3 >= (u32::MAX - last.score) * 2)
+        {
+            self.best.pop();
+            self.best.push(test);
+        }
+    }
+
     fn record(&mut self, candidate: Candidate, limit: usize) {
         self.matches += 1;
         self.exact +=
@@ -406,6 +486,25 @@ impl Search {
         {
             self.best_test = Some(candidate.clone());
         }
+        let limit = if let Some((hit, _)) = candidate.task {
+            for (i, slot) in self.term_best.iter_mut().enumerate() {
+                if hit.mask & (1 << i) != 0
+                    && slot.as_ref().is_none_or(|prev| {
+                        (
+                            candidate.score,
+                            &candidate.path,
+                            candidate.line,
+                            candidate.offset,
+                        ) < (prev.score, &prev.path, prev.line, prev.offset)
+                    })
+                {
+                    *slot = Some(candidate.clone());
+                }
+            }
+            TASK_POOL
+        } else {
+            limit
+        };
         let idx = self.best.partition_point(|c| {
             (c.score, &c.path, c.line, c.offset)
                 <= (
@@ -601,55 +700,93 @@ impl Workspace {
         let mut groups: Vec<(PathBuf, Vec<usize>)> = Vec::new();
         let mut searches = Vec::new();
         for (i, query) in params.queries.iter().enumerate() {
-            if query.query.trim().is_empty() || query.query.len() > MAX_CONTEXT_QUERY_BYTES {
-                bail!("query {} must contain 1–512 bytes of nonblank text", i + 1);
-            }
+            // Scope authorization is global and fail-closed. Missing/invalid
+            // directories and malformed patterns are local query failures.
             let scope = if let Some(dir) = &query.dir {
                 if dir.len() > MAX_CONTEXT_PATH_BYTES || dir.trim().is_empty() {
-                    bail!("invalid directory in query {}", i + 1);
+                    searches.push(Search::new(Matcher::Invalid("invalid dir"), None));
+                    continue;
                 }
-                self.resolve_read_in(&state.path, dir)?
+                let path = match canonical_in(&state.path, dir) {
+                    Ok(path) => path,
+                    Err(_) => {
+                        searches.push(Search::new(
+                            Matcher::Invalid("dir missing or unreadable"),
+                            None,
+                        ));
+                        continue;
+                    }
+                };
+                if !path.starts_with(&state.path) && !self.in_library(&state.path, &path) {
+                    bail!("query {} path escapes approved read scope", i + 1);
+                }
+                if !path.is_file() && !path.is_dir() {
+                    searches.push(Search::new(
+                        Matcher::Invalid("dir must be a file or directory"),
+                        None,
+                    ));
+                    continue;
+                }
+                path
             } else {
                 self.require_scoped_root(&state)?;
                 state.path.clone()
             };
-            if let Some((_, indexes)) = groups.iter_mut().find(|(path, _)| path == &scope) {
-                indexes.push(i);
-            } else {
-                groups.push((scope, vec![i]));
+            if query.query.trim().is_empty() || query.query.len() > MAX_CONTEXT_QUERY_BYTES {
+                searches.push(Search::new(
+                    Matcher::Invalid("query must contain 1–512 bytes of nonblank text"),
+                    None,
+                ));
+                continue;
             }
+            let kind = if let Some(kind) = &query.kind {
+                match serde_json::from_value::<SymbolKind>(serde_json::Value::String(kind.clone()))
+                {
+                    Ok(kind) => Some(kind),
+                    Err(_) => {
+                        searches.push(Search::new(Matcher::Invalid("unknown symbol kind"), None));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             let matcher = match query.mode {
                 ContextQueryMode::Symbol => {
                     Matcher::Symbol(Box::new(Query::new(query.query.trim())))
                 }
-                ContextQueryMode::Task => Matcher::Task(Box::new(TaskQuery::new(&query.query)?)),
+                ContextQueryMode::Task => match TaskQuery::new(&query.query) {
+                    Ok(query) => Matcher::Task(Box::new(query)),
+                    Err(_) => Matcher::Invalid("task query needs nontrivial technical keywords"),
+                },
                 ContextQueryMode::Text | ContextQueryMode::Regex => {
-                    if query.kind.is_some() {
-                        bail!("kind applies only to symbol or task queries");
-                    }
-                    let pattern = match query.mode {
-                        ContextQueryMode::Text => regex::escape(&query.query),
-                        _ => query.query.clone(),
-                    };
-                    Matcher::Text(
-                        regex::RegexBuilder::new(&pattern)
+                    if kind.is_some() {
+                        Matcher::Invalid("kind applies only to symbol or task queries")
+                    } else {
+                        let pattern = match query.mode {
+                            ContextQueryMode::Text => regex::escape(&query.query),
+                            _ => query.query.clone(),
+                        };
+                        match regex::RegexBuilder::new(&pattern)
                             .multi_line(true)
                             .crlf(true)
                             .size_limit(MAX_REGEX_BYTES)
-                            .build()?,
-                    )
+                            .build()
+                        {
+                            Ok(pattern) => Matcher::Text(pattern),
+                            Err(_) => Matcher::Invalid("invalid or oversized regex pattern"),
+                        }
+                    }
                 }
             };
-            searches.push(Search {
-                matcher,
-                kind: query.kind,
-                best: Vec::new(),
-                best_test: None,
-                matches: 0,
-                exact: 0,
-                skipped: 0,
-                partial: false,
-            });
+            if !matches!(matcher, Matcher::Invalid(_)) {
+                if let Some((_, indexes)) = groups.iter_mut().find(|(path, _)| path == &scope) {
+                    indexes.push(i);
+                } else {
+                    groups.push((scope, vec![i]));
+                }
+            }
+            searches.push(Search::new(matcher, kind));
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         let limit = params.limit.unwrap_or(3).clamp(1, 5);
@@ -785,11 +922,19 @@ impl Workspace {
                                     task_bytes -= cost;
                                     let digest = content_digest(raw.as_bytes());
                                     // Parse only files that actually contain task terms.
-                                    let relevant =
-                                        indexes.iter().any(|&i| match &searches[i].matcher {
-                                            Matcher::Task(query) => query.mask(&raw) != 0,
-                                            _ => false,
-                                        });
+                                    let relative = path.strip_prefix(&state.path).unwrap_or(&path);
+                                    let display_path = relative.to_string_lossy();
+                                    let mut relevant = false;
+                                    for &i in &indexes {
+                                        let search = &mut searches[i];
+                                        if let Matcher::Task(query) = &search.matcher {
+                                            let mask = query.mask(&raw);
+                                            search
+                                                .task_stats
+                                                .observe(mask | query.mask(&display_path));
+                                            relevant |= mask != 0;
+                                        }
+                                    }
                                     if relevant {
                                         let snapshot = open(&path)
                                             .and_then(|h| Ok(self.cache.get_verified(&path, h)?));
@@ -808,15 +953,15 @@ impl Workspace {
                                             }
                                             search.partial |=
                                                 file.parsed.incomplete || file.parsed.has_errors;
-                                            let mut index = TaskIndex::new(
-                                                query,
-                                                path.strip_prefix(&state.path).unwrap_or(&path),
-                                                &file.source,
-                                            );
+                                            let mut index =
+                                                TaskIndex::new(query, relative, &file.source)
+                                                    .with_kind(search.kind.is_some());
                                             let mut hits = Vec::new();
                                             // Stream a bounded per-file top-k (and best test) instead of
                                             // retaining every candidate or source body.
                                             let mut best_test: Option<(TaskHit, usize)> = None;
+                                            let mut term_best: [Option<(TaskHit, usize)>;
+                                                MAX_TERMS] = [None; MAX_TERMS];
                                             let mut total: usize = 0;
                                             for (offset, sym) in
                                                 file.parsed.symbols.iter().enumerate()
@@ -833,6 +978,18 @@ impl Workspace {
                                                 }
                                                 let Some(hit) = index.rank(sym) else { continue };
                                                 total += 1;
+                                                for (i, slot) in term_best.iter_mut().enumerate() {
+                                                    if hit.mask & (1 << i) != 0
+                                                        && slot.as_ref().is_none_or(
+                                                            |(prev, prev_offset)| {
+                                                                (hit.score, offset)
+                                                                    < (prev.score, *prev_offset)
+                                                            },
+                                                        )
+                                                    {
+                                                        *slot = Some((hit, offset));
+                                                    }
+                                                }
                                                 if hit.is_test
                                                     && hit.mask.count_ones() >= 2
                                                     && best_test.as_ref().is_none_or(
@@ -854,9 +1011,9 @@ impl Workspace {
                                                         ) <= rank
                                                     },
                                                 );
-                                                if at < limit {
+                                                if at < TASK_FILE_POOL {
                                                     hits.insert(at, (hit, offset));
-                                                    hits.truncate(limit);
+                                                    hits.truncate(TASK_FILE_POOL);
                                                 }
                                             }
                                             search.partial |= index.partial;
@@ -864,6 +1021,12 @@ impl Workspace {
                                                 && !hits.iter().any(|(_, offset)| *offset == hit.1)
                                             {
                                                 hits.push(hit);
+                                            }
+                                            for hit in term_best.into_iter().flatten() {
+                                                if !hits.iter().any(|(_, offset)| *offset == hit.1)
+                                                {
+                                                    hits.push(hit);
+                                                }
                                             }
                                             search.matches += total.saturating_sub(hits.len());
                                             for (hit, offset) in hits {
@@ -954,27 +1117,20 @@ impl Workspace {
         }
 
         let mut out = ContextOutput::new(params.max_tokens);
-        for (query, mut search) in params.queries.iter().zip(searches) {
+        for (i, (query, mut search)) in params.queries.iter().zip(searches).enumerate() {
+            self.ensure_context_root(&state)?;
+            if let Matcher::Invalid(reason) = search.matcher {
+                out.note(format!(
+                    "… query {} invalid: {reason}; other queries processed independently\n",
+                    i + 1
+                ));
+                continue;
+            }
             if search.exact > 0 {
                 search.best.retain(|c| c.score == 0);
                 search.matches = search.exact;
             }
-            if matches!(search.matcher, Matcher::Task(_))
-                && limit >= 3
-                && search.best.len() >= 3
-                && !search
-                    .best
-                    .iter()
-                    .any(|c| c.task.is_some_and(|(h, _)| h.is_test))
-                && let Some(test) = search.best_test.take()
-                && search
-                    .best
-                    .last()
-                    .is_some_and(|last| (u32::MAX - test.score) * 3 >= (u32::MAX - last.score) * 2)
-            {
-                search.best.pop();
-                search.best.push(test);
-            }
+            search.finalize_task(limit);
             self.ensure_context_root(&state)?;
             if !out.note(format!(
                 "// query {:?}: {}{} candidate(s){}\n",
@@ -1021,6 +1177,7 @@ impl Workspace {
                             verify_symbol_candidate(file, &candidate, query)
                         }
                         Matcher::Task(_) => verify_task_candidate(file, &candidate),
+                        Matcher::Invalid(_) => None,
                         Matcher::Text(_) => file
                             .parsed
                             .symbols
