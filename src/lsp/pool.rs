@@ -888,7 +888,10 @@ impl RustLease {
             if let Some(error) = trip_error(&self.trip) {
                 return Err(error);
             }
-            if !self.fresh() || !self.authority.covers_source(&self.scope, path) {
+            if !self.fresh()
+                || !self.authority.covers_source(&self.scope, path)
+                || !super::definition::visible(root, path)
+            {
                 return Err(AdapterError::Stale);
             }
             let (source, _) =

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import sys
 import tempfile
 import time
@@ -57,7 +58,7 @@ while True:
         root=msg["params"]["rootUri"];log("initialize")
         if mode=="startup":
             allocate();time.sleep(5)
-        if mode=="slow-start":time.sleep(1)
+        if mode in ("slow-start","early-eof","root-switch"):time.sleep(1)
         send(dict(jsonrpc="2.0",id=msg["id"],result=dict(capabilities=dict(
             definitionProvider=True,textDocumentSync=dict(openClose=True,change=2),positionEncoding="utf-8"))))
     elif method in ("initialized","textDocument/didOpen"):
@@ -125,6 +126,10 @@ def run(binary,mode):
         if mode=="off":env.pop("ASTLENS_LSP_PROFILE")
         if mode=="ttl":env["ASTLENS_LSP_IDLE_SECS"]="2"
         if mode in ("ttl","slow-start","escape"):env["ASTLENS_LSP_MAX_RSS_MIB"]="128"
+        if mode=="root-switch":
+            other=base/"other";shutil.copytree(root,other)
+            root_file=base/"dynamic-root";root_file.write_text(str(root))
+            env["ASTLENS_ROOT_FILE"]=str(root_file)
         mcp=MCP(binary,root,env);escape_pidfd=None
         try:
             ast,ast_ms=call(mcp,"codebase_map",dict(focus=["src/app.rs"]))
@@ -134,6 +139,20 @@ def run(binary,mode):
                 hybrid,_=call(mcp,"codebase_map",dict(mode="hybrid",focus=["src/app.rs"]))
                 assert "disabled" in hybrid,hybrid
                 time.sleep(.25);assert not trace.exists()
+            elif mode in ("early-eof","root-switch"):
+                first,ms=call(mcp,"codebase_map",dict(mode="hybrid",focus=["src/app.rs"]))
+                assert "AST fallback" in first and ms<=150,(ms,first)
+                end=time.monotonic()+6
+                while time.monotonic()<end and not events(trace):time.sleep(.02)
+                assert any(e["kind"]=="initialize" for e in events(trace)),events(trace)
+                if mode=="root-switch":
+                    old=next(e["pid"] for e in events(trace) if e["kind"]=="initialize")
+                    root_file.write_text(str(other))
+                    fallback,ms=call(mcp,"codebase_map",dict(mode="hybrid",focus=["src/app.rs"]))
+                    assert "AST fallback" in fallback and "definition: src/app.rs" not in fallback,fallback
+                    wait_dead(old,6)
+                    assert len([e for e in events(trace) if e["kind"]=="initialize"])==1
+                # finally closes while background startup still owns the child.
             elif mode=="slow-start":
                 broad,_=call(mcp,"codebase_map",dict(mode="hybrid"))
                 assert "focus required" in broad and not trace.exists(),broad
@@ -194,4 +213,4 @@ def run(binary,mode):
 if __name__=="__main__":
     if not sys.platform.startswith("linux") or len(sys.argv)<2:raise SystemExit("Linux: python3 test-lsp-resources.py /path/to/astlens [mode ...]")
     if not all(os.environ.get(k) for k in ("ASTLENS_LSP_CARGO","ASTLENS_LSP_RUSTC")):raise SystemExit("provide canonical toolchain paths")
-    for mode in sys.argv[2:] or ("off","startup","active","idle","escape","ttl","slow-start"):run(sys.argv[1],mode)
+    for mode in sys.argv[2:] or ("off","startup","active","idle","escape","ttl","slow-start","early-eof","root-switch"):run(sys.argv[1],mode)

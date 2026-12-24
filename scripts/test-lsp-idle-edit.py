@@ -93,8 +93,9 @@ while True:
 
 class MCP:
     def __init__(self, binary, root, env):
+        command=[binary,"--serve"]+([] if "ASTLENS_ROOT_FILE" in env else [str(root)])
         self.child = subprocess.Popen(
-            [binary, "--serve", str(root)], env=env, stdin=subprocess.PIPE,
+            command, env=env, cwd=root, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.buf = b""
         self.seq = 0

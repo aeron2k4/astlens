@@ -605,6 +605,9 @@ impl RustSession {
             limits,
             Profile::enabled()?.rss_mib,
         )?;
+        if let Some(error) = trip_error(&client.resource_trip()) {
+            return Err(error);
+        }
         remaining(deadline)?;
         if !client.supports(Query::Definition) {
             return Err(AdapterError::Unsupported);

@@ -117,6 +117,7 @@ mod linux {
                 Err(e)
                     if e.kind() == io::ErrorKind::NotFound
                         || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) => {}
+                Err(_) if !std::path::Path::new(&format!("/proc/{pid}")).exists() => {}
                 Err(_) => return Err(invalid),
             }
         }
