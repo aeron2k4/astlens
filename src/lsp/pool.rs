@@ -341,6 +341,16 @@ fn ensure_reaper() -> bool {
                         if state == SessionState::Disabled {
                             *authority = None;
                         }
+                        if matches!(
+                            state,
+                            SessionState::Disabled
+                                | SessionState::Stopped
+                                | SessionState::Backoff
+                                | SessionState::Stale
+                        ) && !service.manager.has_slot()
+                        {
+                            super::definition::clear_syntax_cache();
+                        }
                     }
                 }
             })
@@ -349,6 +359,7 @@ fn ensure_reaper() -> bool {
 }
 pub fn clear_idle_session() {
     invalidate_workspace_epoch();
+    super::definition::clear_syntax_cache();
     if let Some(service) = SERVICE.get() {
         service
             .manager

@@ -8,6 +8,7 @@ use crate::lsp::position::position_to_byte;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::Component;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const VALIDATION_RESERVE: Duration = Duration::from_millis(250);
 const MAX_TOKEN_BYTES: usize = 512;
@@ -239,6 +240,99 @@ fn parse_at(
     Ok((tree, symbols))
 }
 
+// Keep a small exact-byte syntax LRU solely for direct navigation. It
+// stores no semantic answers, path authority, document version or generation.
+// Every caller still independently reads and verifies current disk bytes.
+const MAX_SYNTAX_ENTRIES: usize = 4;
+const MAX_SYNTAX_WEIGHT: usize = 16 * 1024 * 1024;
+struct DefinitionSyntax {
+    source: String,
+    tree: tree_sitter::Tree,
+    symbols: Vec<parser::Symbol>,
+    weight: usize,
+}
+#[derive(Default)]
+struct SyntaxCache {
+    entries: VecDeque<Arc<DefinitionSyntax>>,
+    weight: usize,
+}
+impl SyntaxCache {
+    fn get(&mut self, source: &str) -> Option<Arc<DefinitionSyntax>> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.source == source)?;
+        let entry = self.entries.remove(index)?;
+        self.entries.push_back(Arc::clone(&entry));
+        Some(entry)
+    }
+    fn insert(&mut self, entry: Arc<DefinitionSyntax>) {
+        if entry.weight > MAX_SYNTAX_WEIGHT {
+            return;
+        }
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|old| old.source == entry.source)
+            && let Some(old) = self.entries.remove(index)
+        {
+            self.weight = self.weight.saturating_sub(old.weight);
+        }
+        while self.entries.len() >= MAX_SYNTAX_ENTRIES
+            || self.weight.saturating_add(entry.weight) > MAX_SYNTAX_WEIGHT
+        {
+            let Some(old) = self.entries.pop_front() else {
+                break;
+            };
+            self.weight = self.weight.saturating_sub(old.weight);
+        }
+        self.weight = self.weight.saturating_add(entry.weight);
+        self.entries.push_back(entry);
+    }
+}
+static SYNTAX_CACHE: OnceLock<Mutex<SyntaxCache>> = OnceLock::new();
+pub(super) fn clear_syntax_cache() {
+    if let Some(cache) = SYNTAX_CACHE.get()
+        && let Ok(mut cache) = cache.try_lock()
+    {
+        *cache = SyntaxCache::default();
+    }
+}
+fn parse_cached(source: &str, deadline: Instant) -> Result<Arc<DefinitionSyntax>, AdapterError> {
+    remaining(deadline)?;
+    let cache = SYNTAX_CACHE.get_or_init(|| Mutex::new(SyntaxCache::default()));
+    if let Ok(mut cache) = cache.try_lock()
+        && let Some(hit) = cache.get(source)
+    {
+        remaining(deadline)?;
+        return Ok(hit);
+    }
+    let (tree, symbols) = parse_at(source, deadline)?;
+    // Tree-sitter storage is opaque; bound retained entries and source size
+    // and use a conservative estimated node/symbol weight, not a hard RSS cap.
+    let mut weight = source
+        .len()
+        .saturating_add(tree.root_node().descendant_count().saturating_mul(128));
+    for symbol in &symbols {
+        weight = weight
+            .saturating_add(size_of::<parser::Symbol>())
+            .saturating_add(symbol.name.len())
+            .saturating_add(symbol.signature.len())
+            .saturating_add(symbol.parent.as_ref().map_or(0, String::len));
+    }
+    let syntax = Arc::new(DefinitionSyntax {
+        source: source.to_owned(),
+        tree,
+        symbols,
+        weight,
+    });
+    if let Ok(mut cache) = cache.try_lock() {
+        cache.insert(Arc::clone(&syntax));
+    }
+    remaining(deadline)?;
+    Ok(syntax)
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut value = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -298,6 +392,7 @@ fn endpoint(
     })
 }
 
+#[derive(Clone)]
 struct Snapshot {
     source: String,
     known: KnownDocument,
@@ -351,6 +446,9 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
     if Lang::from_path(&path) != Some(Lang::Rust) {
         return result.failure("unsupported");
     }
+    if let Err(error) = Profile::enabled() {
+        return result.failure(error.code());
+    }
     if let Err(error) = TrustedConfig::from_env(&scope) {
         return result.failure(error.code());
     }
@@ -375,11 +473,11 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
     .filter(|byte| *byte < source.source.len()) else {
         return result.failure("invalid_position");
     };
-    let (tree, _) = match parse_at(&source.source, query_deadline) {
-        Ok(tree) => tree,
+    let syntax = match parse_cached(&source.source, query_deadline) {
+        Ok(syntax) => syntax,
         Err(error) => return result.failure(error.code()),
     };
-    let Some(token) = identifier_at(&tree, byte) else {
+    let Some(token) = identifier_at(&syntax.tree, byte) else {
         return result.failure("invalid_position");
     };
     result.source = endpoint(root, &path, &source.source, token, &[], None);
@@ -404,9 +502,18 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
         Ok((outcome, version)) => {
             result.document_version = version;
             let (status, endpoint) = match outcome {
-                DefinitionOutcome::Located(loc) => {
-                    validate_target(root, &source.source, byte, &lease, loc, deadline)
-                }
+                DefinitionOutcome::Located(loc) => validate_target(
+                    root,
+                    SourceSyntax {
+                        path: &path,
+                        snapshot: &source,
+                        syntax: &syntax,
+                        byte,
+                    },
+                    &lease,
+                    loc,
+                    deadline,
+                ),
                 DefinitionOutcome::Ambiguous => ("ambiguous", None),
                 DefinitionOutcome::Unresolved => ("unresolved", None),
                 DefinitionOutcome::OutOfScope => ("out_of_scope", None),
@@ -421,8 +528,14 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
     };
     let source_fresh =
         visible(root, &path) && source.matches(root, &path, deadline) && current_root();
-    let target_fresh = target.as_ref().is_none_or(|(path, snapshot, _)| {
-        visible(root, path) && snapshot.matches(root, path, deadline)
+    let target_fresh = target.as_ref().is_none_or(|(target_path, snapshot, _)| {
+        // Same-file source and target validation share the exact same
+        // independently reread snapshot. Distinct files still reread both.
+        if target_path == &path {
+            source_fresh
+        } else {
+            visible(root, target_path) && snapshot.matches(root, target_path, deadline)
+        }
     });
     let fresh = source_fresh && target_fresh;
     let finished = lease.finish(healthy && fresh, deadline);
@@ -442,15 +555,20 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
 }
 
 type CheckedTarget = (PathBuf, Snapshot, Endpoint);
+struct SourceSyntax<'a> {
+    path: &'a Path,
+    snapshot: &'a Snapshot,
+    syntax: &'a Arc<DefinitionSyntax>,
+    byte: usize,
+}
 fn validate_target(
     root: &Path,
-    source: &str,
-    byte: usize,
+    source: SourceSyntax<'_>,
     lease: &RustLease,
     loc: DefinitionLocation,
     deadline: Instant,
 ) -> (&'static str, Option<CheckedTarget>) {
-    if !loc.origin_matches(source, byte) {
+    if !loc.origin_matches(&source.snapshot.source, source.byte) {
         return ("invalid_response", None);
     }
     if Lang::from_path(&loc.path) != Some(Lang::Rust)
@@ -459,9 +577,21 @@ fn validate_target(
     {
         return ("out_of_scope", None);
     }
-    let snapshot = match Snapshot::read(root, &loc.path, deadline) {
-        Ok(snapshot) => snapshot,
-        Err(error) => return (error.code(), None),
+    let (snapshot, syntax) = if loc.path == source.path {
+        // The exact source snapshot/tree remains a valid candidate for
+        // same-file declaration verification. Final byte/identity and
+        // workspace generation checks still gate the whole RPC result.
+        (source.snapshot.clone(), Arc::clone(source.syntax))
+    } else {
+        let snapshot = match Snapshot::read(root, &loc.path, deadline) {
+            Ok(snapshot) => snapshot,
+            Err(error) => return (error.code(), None),
+        };
+        let syntax = match parse_cached(&snapshot.source, deadline) {
+            Ok(syntax) => syntax,
+            Err(error) => return (error.code(), None),
+        };
+        (snapshot, syntax)
     };
     let Some(range) = loc
         .byte_range(&snapshot.source)
@@ -469,13 +599,7 @@ fn validate_target(
     else {
         return ("invalid_response", None);
     };
-    let (tree, symbols) = match parse_at(&snapshot.source, deadline) {
-        Ok(tree) => tree,
-        Err(error) => return (error.code(), None),
-    };
-    let Some(owner) = declaration_owner(&tree, &range) else {
-        // Broad/generated locations or obvious reference tokens are not
-        // a verified declaration range. Do not guess a nearby symbol.
+    let Some(owner) = declaration_owner(&syntax.tree, &range) else {
         return ("unresolved", None);
     };
     let Some(endpoint) = endpoint(
@@ -483,7 +607,7 @@ fn validate_target(
         &loc.path,
         &snapshot.source,
         range,
-        &symbols,
+        &syntax.symbols,
         Some(owner),
     ) else {
         return ("invalid_response", None);
@@ -494,6 +618,35 @@ fn validate_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn syntax_cache_requires_exact_bytes_and_bounded_weight() {
+        let mut cache = SyntaxCache::default();
+        let build = |text: &str, weight| {
+            let (tree, symbols) = parse_at(text, Instant::now() + Duration::from_secs(1)).unwrap();
+            Arc::new(DefinitionSyntax {
+                source: text.into(),
+                tree,
+                symbols,
+                weight,
+            })
+        };
+        let first = build("fn alpha() {}", 1);
+        cache.insert(Arc::clone(&first));
+        assert!(Arc::ptr_eq(&first, &cache.get("fn alpha() {}").unwrap()));
+        assert!(cache.get("fn bravo() {}").is_none());
+        for text in [
+            "fn one() {}",
+            "fn two() {}",
+            "fn three() {}",
+            "fn four() {}",
+        ] {
+            cache.insert(build(text, 1));
+        }
+        assert_eq!(cache.entries.len(), MAX_SYNTAX_ENTRIES);
+        assert!(cache.get("fn alpha() {}").is_none());
+        cache.insert(build("fn huge() {}", MAX_SYNTAX_WEIGHT + 1));
+        assert!(cache.get("fn huge() {}").is_none());
+    }
     #[test]
     fn exact_token_and_unicode_coordinates() {
         let text = "fn run() { let café = \"🦀\"; café; }\r\n";
