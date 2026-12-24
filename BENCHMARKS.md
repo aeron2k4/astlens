@@ -451,3 +451,45 @@ Future production retention requires a documented version-bound barrier
 tied to accepted changed VFS bytes and a fresh semantic snapshot. Cached
 quiescence, unversioned diagnostic notifications, and arbitrary sleeps
 cannot replace it.
+
+### N05a exact Rust definition correctness probe (Linux)
+
+Exact runtime `e385b9d` (Rust/rust-analyzer 1.101.0, clean dev build, two
+Cargo jobs, debug binary SHA-256
+`dc97d964a44813df9aa8d11fe8324bc06379233a766a75e38052822ab75fb567`).
+These are end-to-end MCP fixture timings, **not** optimized moderate-repo
+P95 or resource measurements. Both probes returned snapshot-bound byte
+ranges, source hashes, and generation/document version for exact supported
+local declaration names. 472 library + 7 integration tests passed (2
+ignored), formatting, all-feature/all-target Clippy -D warnings and guard
+passed.
+
+Fake peer + real offline Cargo metadata: initial query 2550 ms, subsequent
+UTF-16 and UTF-32 inputs in the same generation and document version 53 ms
+and 66 ms. Invalid positions (including an interior surrogate), alias and
+outside workspace paths, ambiguous/missing definitions, out-of-scope/ignored
+target, reference-shaped target, malformed target range/origin, narrowed
+scope and missing capability all denied. AST/off did not start the peer.
+A same-length restored-mtime intermediate re-export changed during an in-flight
+RPC; stale returned without target, then a new generation resolved the new
+target. A deliberately hung RPC returned timeout at 2334 ms; its process was
+reaped and the next call returned backoff in 8 ms.
+
+Actual rust-analyzer on the same tiny fixture returned warming at 4005,
+1496 and 1497 ms, first ready definition at 748 ms, then two same-generation
+warm queries with UTF-16/32 inputs at 53 and 55 ms. After the unseen
+re-export changed, new generation returned warming at 4003 and 1466 ms,
+then correct replacement target at 1398 ms. No stale resolved target
+occurred. This fixture does not establish warm P95 across a representative
+workload or managed-low/full resource behavior. N07 must measure those
+separately before stable release; async MCP cancellation is not immediate
+cancellation of the bounded blocking worker.
+
+```sh
+export ASTLENS_LSP_CARGO="$(rustup which cargo)"
+export ASTLENS_LSP_RUSTC="$(rustup which rustc)"
+cargo build --locked --bin astlens
+python3 scripts/test-lsp-definition.py target/debug/astlens
+export ASTLENS_LSP_RUST_ANALYZER="$(rustup which rust-analyzer)"
+python3 scripts/test-lsp-definition.py target/debug/astlens --real
+```
