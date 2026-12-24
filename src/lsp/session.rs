@@ -219,6 +219,7 @@ impl<S> SessionManager<S> {
             stamp,
             None,
             SessionState::Starting,
+            false,
         ))
     }
 
@@ -253,6 +254,7 @@ impl<S> SessionManager<S> {
             slot.stamp,
             Some(value),
             slot.phase,
+            !readiness_poll,
         ))
     }
 }
@@ -335,6 +337,7 @@ pub struct Reservation<S> {
     value: Option<S>,
     phase: SessionState,
     released: bool,
+    fresh_idle_checkout: bool,
 }
 
 impl<S> Reservation<S> {
@@ -343,6 +346,7 @@ impl<S> Reservation<S> {
         stamp: SessionStamp,
         value: Option<S>,
         phase: SessionState,
+        fresh_idle_checkout: bool,
     ) -> Self {
         Self {
             manager,
@@ -350,6 +354,7 @@ impl<S> Reservation<S> {
             value,
             phase,
             released: false,
+            fresh_idle_checkout,
         }
     }
 
@@ -367,17 +372,48 @@ impl<S> Reservation<S> {
         Ok(())
     }
 
+    /// Inspect owned documents before touching the process. The eligibility
+    /// to rebind is lost as soon as mutable process access is granted.
+    pub fn session(&self, now: Instant) -> Option<&S> {
+        self.manager.lock().current(self.stamp, now).then_some(())?;
+        self.value.as_ref()
+    }
+
+    /// Advance the generation only for a never-used exclusive checkout of
+    /// a previously Ready process, after classifying an idle known edit.
+    pub fn rebind_idle_for_sync(&mut self, now: Instant) -> bool {
+        let mut inner = self.manager.lock();
+        if !self.fresh_idle_checkout || self.phase != SessionState::Busy
+            || self.value.is_none() || !inner.current(self.stamp, now) {
+            return false;
+        }
+        inner.epoch = inner.epoch.checked_add(1).expect("epoch exhausted");
+        inner.generation = inner.generation.checked_add(1).expect("generation exhausted");
+        let stamp = SessionStamp { generation: inner.generation, epoch: inner.epoch };
+        let until = now + inner.limits.busy;
+        let slot = inner.slot.as_mut().expect("session slot missing");
+        slot.stamp = stamp;
+        slot.phase = SessionState::Indexing;
+        slot.until = until;
+        self.stamp = stamp;
+        self.phase = SessionState::Indexing;
+        self.fresh_idle_checkout = false;
+        true
+    }
+
     /// Borrow the process only while the reservation is current. Callers
     /// must also enforce transport deadlines and revalidate any reply.
     pub fn session_mut(&mut self, now: Instant) -> Option<&mut S> {
         if !self.manager.lock().current(self.stamp, now) {
             return None;
         }
+        self.fresh_idle_checkout = false;
         self.value.as_mut()
     }
 
     /// Readiness after synchronization is not semantic readiness.
     pub fn begin_indexing(&mut self, now: Instant) -> bool {
+        self.fresh_idle_checkout = false;
         let mut inner = self.manager.lock();
         if self.value.is_none() || !inner.current(self.stamp, now) {
             return false;
@@ -591,6 +627,28 @@ mod tests {
         assert!(!poll.mark_ready(now + Duration::from_secs(45)));
         drop(poll);
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn idle_edit_rebinds_generation_before_any_mutable_process_access() {
+        let (manager,key,count) = fixture();
+        let now = Instant::now();
+        manager.select(Some(key));
+        ready(&manager,&count,now);
+        let mut lease = manager.checkout(now,false).ok().unwrap();
+        let old = lease.stamp();
+        assert!(lease.session(now).is_some());
+        assert!(lease.rebind_idle_for_sync(now));
+        assert_ne!(lease.stamp(),old);
+        assert!(!lease.admits_reply(now));
+        manager.invalidate_if(old);
+        assert!(lease.is_current(now));
+        assert!(!lease.rebind_idle_for_sync(now));
+        assert!(lease.mark_ready(now));
+        assert!(lease.release(now,true));
+        let mut active = manager.checkout(now,false).ok().unwrap();
+        assert!(active.session_mut(now).is_some());
+        assert!(!active.rebind_idle_for_sync(now));
     }
 
     #[test]

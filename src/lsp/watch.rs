@@ -1,8 +1,33 @@
 //! Workspace-wide freshness fence established before metadata; independent
 //! of AST sample. Any event or watch loss invalidates the generation.
 //! Inotify is not a filesystem transaction; validate endpoint bytes too.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+/// Identity captured from the actual confined file opened by the client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct KnownDocument {
+    pub path: PathBuf,
+    pub identity: (u64, u64),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum IdleEdit {
+    Quiet,
+    Changed(PathBuf),
+    Invalid,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn regular_identity(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.is_file() && metadata.nlink() == 1).then_some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn regular_identity(_metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -14,7 +39,7 @@ mod linux {
     use std::fs;
     use std::mem::MaybeUninit;
     use std::os::unix::fs::MetadataExt;
-    use std::path::PathBuf;
+    use std::os::unix::ffi::OsStrExt;
     use std::time::Duration;
 
     const MAX_ENTRIES: usize = 32_768;
@@ -156,6 +181,7 @@ mod linux {
         fd: OwnedFd,
         boundary: Boundary,
         external_files: Vec<(PathBuf, (u64, u64))>,
+        directories: HashMap<i32, PathBuf>,
         root: PathBuf,
         root_identity: (u64, u64),
         expires: Instant,
@@ -175,6 +201,7 @@ mod linux {
             let boundary = Boundary::new(root, home)?;
             let fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok()?;
             let mut pending = vec![(root.to_owned(), 0)];
+            let mut directories = HashMap::new();
             let (mut dirs, mut entries, mut bytes) = (0, 0, 0usize);
             while let Some((dir, depth)) = pending.pop() {
                 dirs += 1;
@@ -186,7 +213,8 @@ mod linux {
                 }
                 // Register parent before enumerating. New directories or moves
                 // during the scan invalidate rather than silently evade coverage.
-                watch_dir(&fd, &dir)?;
+                let wd = watch_dir(&fd, &dir)?;
+                if directories.insert(wd, dir.clone()).is_some() { return None; }
                 for entry in fs::read_dir(&dir).ok()? {
                     entries += 1;
                     if entries > MAX_ENTRIES || Instant::now() >= deadline {
@@ -221,6 +249,7 @@ mod linux {
                 fd,
                 boundary,
                 external_files,
+                directories,
                 root: root.to_owned(),
                 root_identity,
                 expires: Instant::now() + MAX_AGE,
@@ -228,20 +257,76 @@ mod linux {
             };
             fence.quiet().then_some(fence)
         }
-        pub(super) fn quiet(&mut self) -> bool {
-            self.valid = self.valid
-                && Instant::now() < self.expires
+        fn integrity(&self) -> bool {
+            self.valid && Instant::now() < self.expires
                 && identity(&self.root) == Some(self.root_identity)
                 && self.root.canonicalize().ok().as_ref() == Some(&self.root)
-                && local(&self.root)
-                && unchanged(&self.fd)
-                && self.boundary.quiet()
-                && self.external_files.iter().all(|(path, id)| {
+                && local(&self.root) && self.boundary.quiet()
+                && self.external_files.iter().all(|(path,id)| {
                     path.canonicalize().ok().as_ref() == Some(path)
                         && file_identity(path) == Some(*id)
-                });
+                })
+        }
+
+        pub(super) fn quiet(&mut self) -> bool {
+            self.valid = self.integrity() && unchanged(&self.fd);
             self.valid
         }
+
+        /// Only an exclusively owned formerly-Ready session may call this.
+        /// All events must be ordinary completed writes/attributes on ONE
+        /// previously opened regular source inode. Any ambiguity is sticky.
+        pub(super) fn idle_edit(&mut self, known: &[KnownDocument]) -> IdleEdit {
+            let result = if self.integrity() {
+                self.classify_idle(known)
+            } else {
+                IdleEdit::Invalid
+            };
+            if result == IdleEdit::Invalid || !self.integrity() {
+                self.valid = false;
+                IdleEdit::Invalid
+            } else {
+                result
+            }
+        }
+
+        fn classify_idle(&self, known: &[KnownDocument]) -> IdleEdit {
+            let allowed = ReadFlags::MODIFY | ReadFlags::CLOSE_WRITE | ReadFlags::ATTRIB;
+            let mut changed = None::<PathBuf>;
+            let mut closed = false;
+            let mut buf = [MaybeUninit::uninit(); 4096];
+            let mut reader = Reader::new(&self.fd, &mut buf);
+            for _ in 0..1024 {
+                let event = match reader.next() {
+                    Err(Errno::AGAIN) => return match changed {
+                        None => IdleEdit::Quiet,
+                        Some(path) if closed => IdleEdit::Changed(path),
+                        Some(_) => IdleEdit::Invalid,
+                    },
+                    Err(_) => return IdleEdit::Invalid,
+                    Ok(event) => event,
+                };
+                let flags = event.events();
+                if flags.is_empty() || !allowed.contains(flags) {
+                    return IdleEdit::Invalid;
+                }
+                let (Some(dir), Some(name)) = (self.directories.get(&event.wd()), event.file_name()) else {
+                    return IdleEdit::Invalid;
+                };
+                let path = dir.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+                if path.extension().and_then(|e| e.to_str()) != Some("rs")
+                    || path.canonicalize().ok().as_ref() != Some(&path)
+                    || !known.iter().any(|doc| doc.path == path && file_identity(&path) == Some(doc.identity))
+                    || changed.as_ref().is_some_and(|old| old != &path)
+                {
+                    return IdleEdit::Invalid;
+                }
+                changed = Some(path);
+                closed |= flags.contains(ReadFlags::CLOSE_WRITE);
+            }
+            IdleEdit::Invalid
+        }
+
     }
     #[cfg(test)]
     mod tests {
@@ -256,6 +341,40 @@ mod linux {
                     .expect("supported filesystem must provide complete watcher fixture"),
             )
         }
+        #[test]
+        fn only_completed_single_known_regular_edit_is_reusable() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let source = root.join("known.rs");
+            let unseen = root.join("unseen.rs");
+            fs::write(&source, "fn a() {}").unwrap();
+            fs::write(&unseen, "fn b() {}").unwrap();
+            let known = KnownDocument { path: source.clone(), identity: file_identity(&source).unwrap() };
+            let Some(mut watch) = fence(&root) else { return; };
+            fs::write(&source, "fn c() {}").unwrap();
+            assert_eq!(watch.idle_edit(std::slice::from_ref(&known)), IdleEdit::Changed(source.clone()));
+            assert!(watch.quiet());
+            fs::write(&unseen, "fn d() {}").unwrap();
+            assert_eq!(watch.idle_edit(&[known]), IdleEdit::Invalid);
+            assert!(!watch.quiet());
+        }
+
+        #[test]
+        fn known_atomic_replacement_and_active_edit_are_stale() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let source = root.join("known.rs");
+            fs::write(&source, "fn a() {}").unwrap();
+            let known = KnownDocument { path: source.clone(), identity: file_identity(&source).unwrap() };
+            let Some(mut watch) = fence(&root) else { return; };
+            fs::write(root.join("new.rs"), "fn c() {}").unwrap();
+            fs::rename(root.join("new.rs"), &source).unwrap();
+            assert_eq!(watch.idle_edit(&[known]), IdleEdit::Invalid);
+            let mut watch = fence(&root).unwrap();
+            fs::write(&source, "fn d() {}").unwrap();
+            assert!(!watch.quiet());
+        }
+
         #[test]
         fn overflow_loss_and_read_failure_are_not_quiet() {
             assert!(quiet_result(Err(Errno::AGAIN)));
@@ -347,6 +466,12 @@ impl WorkspaceWatch {
             let _ = (root, files, home, deadline);
             None
         }
+    }
+    pub(super) fn idle_edit(&mut self, known: &[KnownDocument]) -> IdleEdit {
+        #[cfg(target_os = "linux")]
+        { self.inner.idle_edit(known) }
+        #[cfg(not(target_os = "linux"))]
+        { let _ = known; IdleEdit::Invalid }
     }
     pub(super) fn quiet(&mut self) -> bool {
         #[cfg(target_os = "linux")]
