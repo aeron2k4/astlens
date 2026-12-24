@@ -1,6 +1,6 @@
 //! Ownership and lifecycle of a workspace language-server session.
 //!
-//! A future runtime creates one manager per MCP process and shares its clones.
+//! The runtime creates one manager per MCP process and shares its clones.
 //! This module does not launch servers, establish trust, or synchronize documents.
 //! The caller must resolve/authorize the execution root, fingerprint the server
 //! and its effective configuration, and invalidate on watcher changes/overflow
@@ -171,6 +171,17 @@ impl<S> SessionManager<S> {
             inner.vacant = SessionState::Stale;
         }
     }
+
+    pub fn invalidate_if(&self, stamp: SessionStamp) {
+        let mut inner = self.lock();
+        if inner.slot.as_ref().is_some_and(|slot| slot.stamp == stamp)
+            && inner.epoch == stamp.epoch {
+            inner.retire();
+            if inner.identity.is_some() { inner.vacant = SessionState::Stale; }
+        }
+    }
+
+    pub fn has_slot(&self) -> bool { self.lock().slot.is_some() }
 
     pub fn reap(&self, now: Instant) -> SessionState {
         self.lock().state(now)
@@ -361,6 +372,38 @@ impl<S> Reservation<S> {
         self.value.as_mut()
     }
 
+    /// Readiness after synchronization is not semantic readiness.
+    pub fn begin_indexing(&mut self, now: Instant) -> bool {
+        let mut inner = self.manager.lock();
+        if self.value.is_none() || !inner.current(self.stamp, now) { return false; }
+        let until = now + inner.limits.startup;
+        let slot = inner.slot.as_mut().expect("session slot missing");
+        if self.phase == SessionState::Busy {
+            slot.phase = SessionState::Indexing;
+            slot.until = until;
+            self.phase = SessionState::Indexing;
+        }
+        self.phase == SessionState::Indexing
+    }
+
+    /// Promote the exclusive reservation only after confirmed readiness.
+    pub fn mark_ready(&mut self, now: Instant) -> bool {
+        let mut inner = self.manager.lock();
+        if self.value.is_none() || !inner.current(self.stamp, now) { return false; }
+        let until = now + inner.limits.busy;
+        let slot = inner.slot.as_mut().expect("session slot missing");
+        if self.phase == SessionState::Indexing {
+            slot.phase = SessionState::Busy;
+            slot.until = until;
+            self.phase = SessionState::Busy;
+        }
+        self.phase == SessionState::Busy
+    }
+
+    pub fn is_current(&self, now: Instant) -> bool {
+        self.manager.lock().current(self.stamp, now)
+    }
+
     /// Validate *after* an RPC returns, before admitting semantic evidence.
     pub fn admits_reply(&self, now: Instant) -> bool {
         self.phase == SessionState::Busy
@@ -413,7 +456,8 @@ impl<S> Reservation<S> {
     /// A stale owner cannot penalize the newly selected workspace.
     pub fn resource_failure(self, now: Instant) {
         let mut inner = self.manager.lock();
-        if inner.current(self.stamp, now) {
+        if inner.identity.is_some() && self.stamp.epoch == inner.epoch
+            && inner.slot.as_ref().is_some_and(|slot| slot.stamp == self.stamp) {
             inner.cooldown(now);
         }
     }
@@ -509,6 +553,30 @@ mod tests {
         assert_eq!(manager.reap(now), SessionState::Ready);
         assert_eq!(count.load(Ordering::SeqCst), 0);
         manager.select(None);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn semantic_lease_requires_readiness_and_pending_polls_do_not_extend_expiry() {
+        let (manager, key, count) = fixture();
+        let now = Instant::now();
+        manager.select(Some(key));
+        let mut start = manager.start(now).ok().unwrap();
+        assert!(start.attach(Fake(count.clone())).is_ok());
+        assert!(start.release(now, false));
+        let mut poll = manager.checkout(now, true).ok().unwrap();
+        assert!(poll.begin_indexing(now));
+        assert!(!poll.admits_reply(now));
+        assert!(poll.mark_ready(now));
+        assert!(poll.admits_reply(now));
+        assert!(poll.begin_indexing(now));
+        assert!(!poll.admits_reply(now));
+        assert!(poll.release(now, false));
+        let late = now + Duration::from_secs(44);
+        let mut poll = manager.checkout(late, true).ok().unwrap();
+        assert!(poll.begin_indexing(late));
+        assert!(!poll.mark_ready(now + Duration::from_secs(45)));
+        drop(poll);
         assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 

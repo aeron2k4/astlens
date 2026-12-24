@@ -112,6 +112,7 @@ impl From<LspError> for AdapterError {
             LspError::Timeout => Self::Timeout,
             LspError::Unsupported => Self::Unsupported,
             LspError::InvalidConfig => Self::InvalidConfig,
+            LspError::Busy => Self::Busy,
             LspError::Protocol(_) | LspError::MessageTooLarge => Self::InvalidResponse,
             _ => Self::Transport,
         }

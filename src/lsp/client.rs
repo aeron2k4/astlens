@@ -15,6 +15,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -89,6 +90,8 @@ pub enum LspError {
     Timeout,
     #[error("language server session closed")]
     Closed,
+    #[error("another language server process is still active")]
+    Busy,
     #[error("language server capability unavailable")]
     Unsupported,
     // Never expose untrusted server error messages, data, or source.
@@ -354,11 +357,23 @@ impl Transport {
 }
 
 /// Own the process even if pipe/thread setup or initialization fails.
-struct OwnedChild(Option<Child>);
+static PROCESS_ACTIVE: AtomicBool = AtomicBool::new(false);
+struct ProcessPermit;
+impl ProcessPermit {
+    fn take() -> Result<Self, LspError> {
+        PROCESS_ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self).map_err(|_| LspError::Busy)
+    }
+}
+impl Drop for ProcessPermit {
+    fn drop(&mut self) { PROCESS_ACTIVE.store(false, Ordering::Release); }
+}
+
+struct OwnedChild(Option<(Child, ProcessPermit)>);
 
 impl OwnedChild {
     fn kill_and_reap(&mut self) {
-        let Some(mut child) = self.0.take() else {
+        let Some((mut child, permit)) = self.0.take() else {
             return;
         };
         // The process group was created at spawn. Signal it before reaping
@@ -375,26 +390,17 @@ impl OwnedChild {
         // Don't block a deadline-bound caller waiting indefinitely for an
         // OS process to terminate. Reap on a separate thread if necessary.
         if !matches!(child.try_wait(), Ok(Some(_))) {
-            let _ = thread::Builder::new()
-                .name("astlens-lsp-reap".into())
+            // Keep the process gate until asynchronous reaping succeeds.
+            // A failed spawn/wait must never allow a duplicate process.
+            std::mem::forget(permit);
+            let _ = thread::Builder::new().name("astlens-lsp-reap".into())
                 .spawn(move || {
-                    let _ = child.wait();
+                    if child.wait().is_ok() { PROCESS_ACTIVE.store(false, Ordering::Release); }
                 });
         }
     }
 
-    fn wait_until(&mut self, deadline: Instant) -> Result<(), LspError> {
-        loop {
-            let Some(child) = self.0.as_mut() else {
-                return Ok(());
-            };
-            if child.try_wait()?.is_some() {
-                self.0 = None;
-                return Ok(());
-            }
-            thread::sleep(remaining(deadline)?.min(Duration::from_millis(10)));
-        }
-    }
+
 }
 
 impl Drop for OwnedChild {
@@ -415,6 +421,7 @@ fn allowed_env(key: &str) -> bool {
             | "TMP"
             | "TMPDIR"
             | "CARGO_HOME"
+            | "RUSTC"
             | "CARGO_NET_OFFLINE"
             | "CARGO_BUILD_JOBS"
             | "RUSTUP_HOME"
@@ -529,8 +536,9 @@ impl Client {
         let limits = limits.validate()?;
         // Reject oversized/invalid inputs before a process is started.
         Self::validate_initialize(&initialize_params, &configuration, limits)?;
-        let mut child = OwnedChild(Some(server.spawn()?));
-        let process = child.0.as_mut().ok_or(LspError::Closed)?;
+        let permit = ProcessPermit::take()?;
+        let mut child = OwnedChild(Some((server.spawn()?, permit)));
+        let (process, _) = child.0.as_mut().ok_or(LspError::Closed)?;
         let input = process.stdout.take().ok_or(LspError::Closed)?;
         let output = process.stdin.take().ok_or(LspError::Closed)?;
         let transport = Transport::start(input, output, limits)?;
@@ -924,8 +932,8 @@ impl Client {
         json!({"jsonrpc":"2.0","id":id,"result":result})
     }
 
-    /// Gracefully shutdown/exit within one deadline. On any failure, or on
-    /// drop without an explicit shutdown, terminate the owned child.
+    /// Send shutdown/exit within one deadline, then terminate the owned
+    /// process group before reaping its leader; keep the gate until reaped.
     pub fn shutdown(&mut self, timeout: Duration) -> Result<(), LspError> {
         if self.is_closed() {
             return Ok(());
@@ -935,7 +943,8 @@ impl Client {
             self.request_inner("shutdown", Value::Null, deadline)?;
             self.send_notification("exit", Value::Null, deadline)?;
             self.transport = None;
-            self.child.wait_until(deadline)
+            self.child.kill_and_reap();
+            Ok(())
         })();
         if result.is_err() {
             self.abort();
@@ -972,6 +981,40 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn single_process_permit_releases() {
+        let permit = ProcessPermit::take().unwrap();
+        assert!(matches!(ProcessPermit::take(), Err(LspError::Busy)));
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            let mut child = Command::new("/bin/sh").args(["-c", "sleep 30 & echo $!"])
+                .process_group(0).stdout(Stdio::piped()).spawn().unwrap();
+            let mut line = String::new();
+            BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            let helper: u32 = line.trim().parse().unwrap();
+            let mut owned = OwnedChild(Some((child, permit)));
+            owned.kill_and_reap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let running = std::fs::read_to_string(format!("/proc/{helper}/stat"))
+                    .is_ok_and(|stat| stat.rsplit_once(") ").is_some_and(|(_, rest)| {
+                        !matches!(rest.as_bytes().first(), Some(b'Z' | b'X'))
+                    }));
+                if !running { break; }
+                assert!(Instant::now() < deadline, "helper survived group termination");
+                thread::sleep(Duration::from_millis(10));
+            }
+            loop {
+                if let Ok(new_permit) = ProcessPermit::take() { drop(new_permit); break; }
+                assert!(Instant::now() < deadline, "gate did not release after reap");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        { drop(permit); ProcessPermit::take().unwrap(); }
+    }
 
     fn frame(value: &Value) -> Vec<u8> {
         let body = serde_json::to_vec(value).unwrap();
