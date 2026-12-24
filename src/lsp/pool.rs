@@ -318,7 +318,8 @@ fn adapter_state(state: SessionState) -> AdapterError {
     match state {
         SessionState::Disabled => AdapterError::Disabled,
         SessionState::Starting | SessionState::Indexing => AdapterError::Warming,
-        SessionState::Busy | SessionState::Backoff => AdapterError::Busy,
+        SessionState::Busy => AdapterError::Busy,
+        SessionState::Backoff => AdapterError::Backoff,
         SessionState::Stale | SessionState::Stopped | SessionState::Ready => AdapterError::Stale,
     }
 }
@@ -582,6 +583,14 @@ impl RustLease {
         byte_offset: usize,
         deadline: Instant,
     ) -> Result<Option<DefinitionLocation>, AdapterError> {
+        self.definition_exact(path, source, byte_offset, deadline).map(|(outcome, _)| outcome.location())
+    }
+
+    pub(crate) fn generation(&self) -> u64 { self.reservation.stamp().generation }
+
+    pub(crate) fn definition_exact(
+        &mut self, path: &Path, source: &str, byte_offset: usize, deadline: Instant,
+    ) -> Result<(DefinitionOutcome, Option<i32>), AdapterError> {
         let result = self.definition_inner(path, source, byte_offset, deadline);
         self.state.observe(&result);
         self.resource_failed |= matches!(
@@ -596,13 +605,13 @@ impl RustLease {
         source: &str,
         byte_offset: usize,
         deadline: Instant,
-    ) -> Result<Option<DefinitionLocation>, AdapterError> {
+    ) -> Result<(DefinitionOutcome, Option<i32>), AdapterError> {
         if !self.fresh() {
             self.invalidate();
             return Err(AdapterError::Stale);
         }
         if !self.authority.covers_source(&self.scope, path) {
-            return Ok(None);
+            return Ok((DefinitionOutcome::OutOfScope, None));
         }
         if !self.reservation.begin_indexing(Instant::now()) {
             return Err(AdapterError::Stale);
@@ -616,18 +625,20 @@ impl RustLease {
             self.invalidate();
             return Err(AdapterError::Stale);
         }
-        let result = self
-            .reservation
-            .session_mut(Instant::now())
-            .ok_or(AdapterError::Stale)?
-            .query_definition(uri, position, deadline)?;
+        let session = self.reservation.session_mut(Instant::now()).ok_or(AdapterError::Stale)?;
+        let version = session.document_version(&uri).ok_or(AdapterError::Stale)?;
+        let result = session.query_definition(uri, position, deadline)?;
         if !self.fresh() {
             self.invalidate();
             return Err(AdapterError::Stale);
         }
         self.reservation
             .with_reply(Instant::now(), || {
-                result.filter(|loc| loc.path.starts_with(&self.scope))
+                let result = match result {
+                    DefinitionOutcome::Located(loc) if !loc.path.starts_with(&self.scope) || !self.authority.covers_source(&self.scope, &loc.path) => DefinitionOutcome::OutOfScope,
+                    other => other,
+                };
+                (result, Some(version))
             })
             .ok_or(AdapterError::Stale)
     }

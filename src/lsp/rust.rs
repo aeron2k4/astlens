@@ -49,6 +49,8 @@ pub enum AdapterError {
     Disabled,
     #[error("another language-server session is active")]
     Busy,
+    #[error("language-server restart is in cooldown")]
+    Backoff,
     #[error("invalid language-server configuration")]
     InvalidConfig,
     #[error("unsupported or untrusted workspace path")]
@@ -82,6 +84,7 @@ impl AdapterError {
         match self {
             Self::Disabled => "disabled",
             Self::Busy => "busy",
+            Self::Backoff => "backoff",
             Self::InvalidConfig => "invalid_config",
             Self::InvalidWorkspace => "invalid_workspace",
             Self::Timeout => "timeout",
@@ -264,9 +267,14 @@ pub struct DefinitionLocation {
     pub range: PositionRange,
     pub encoding: PositionEncoding,
     enclosing_range: Option<PositionRange>,
+    origin_range: Option<PositionRange>,
 }
 
 impl DefinitionLocation {
+    pub(crate) fn origin_matches(&self, source: &str, byte: usize) -> bool {
+        self.origin_range.is_none_or(|range| range.byte_range(source, self.encoding).is_some_and(|range| range.contains(&byte)))
+    }
+
     pub fn byte_range(&self, source: &str) -> Option<Range<usize>> {
         if let Some(range) = self.enclosing_range {
             range.byte_range(source, self.encoding)?;
@@ -285,24 +293,39 @@ fn parse_range(value: Option<&Value>) -> Result<PositionRange, AdapterError> {
         .ok_or(AdapterError::InvalidResponse)
 }
 
-fn parse_definition(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DefinitionOutcome {
+    Located(DefinitionLocation),
+    Ambiguous,
+    Unresolved,
+    OutOfScope,
+}
+
+impl DefinitionOutcome {
+    fn location(self) -> Option<DefinitionLocation> {
+        match self { Self::Located(location) => Some(location), _ => None }
+    }
+}
+
+fn parse_definition_outcome(
     root: &Path,
     value: &Value,
     encoding: PositionEncoding,
-) -> Result<Option<DefinitionLocation>, AdapterError> {
+) -> Result<DefinitionOutcome, AdapterError> {
     let location = match value {
-        Value::Null => return Ok(None),
+        Value::Null => return Ok(DefinitionOutcome::Unresolved),
         Value::Array(items) => match items.as_slice() {
             // Even repeated or seemingly equivalent results are not a
             // uniquely resolved target. Never pick the first alternative.
             [single] => single,
-            _ => return Ok(None),
+            [] => return Ok(DefinitionOutcome::Unresolved),
+            _ => return Ok(DefinitionOutcome::Ambiguous),
         },
         Value::Object(_) => value,
         _ => return Err(AdapterError::InvalidResponse),
     };
 
-    let (uri, range, enclosing_range) = if location.get("targetUri").is_some() {
+    let (uri, range, enclosing_range, origin_range) = if location.get("targetUri").is_some() {
         if location.get("uri").is_some() || location.get("range").is_some() {
             return Err(AdapterError::InvalidResponse);
         }
@@ -312,13 +335,14 @@ fn parse_definition(
         if selection.start < outer.start || selection.end > outer.end {
             return Err(AdapterError::InvalidResponse);
         }
-        (uri, selection, Some(outer))
+        let origin = location.get("originSelectionRange").map(|value| parse_range(Some(value))).transpose()?;
+        (uri, selection, Some(outer), origin)
     } else {
-        if location.get("targetRange").is_some() || location.get("targetSelectionRange").is_some() {
+        if location.get("targetRange").is_some() || location.get("targetSelectionRange").is_some() || location.get("originSelectionRange").is_some() {
             return Err(AdapterError::InvalidResponse);
         }
         let uri = location.get("uri").and_then(Value::as_str);
-        (uri, parse_range(location.get("range"))?, None)
+        (uri, parse_range(location.get("range"))?, None, None)
     };
 
     let uri = uri
@@ -326,14 +350,20 @@ fn parse_definition(
         .ok_or(AdapterError::InvalidResponse)?;
     let Some(path) = workspace_file_uri(root, uri) else {
         // Dependency/virtual/external locations cannot become local edges.
-        return Ok(None);
+        return Ok(DefinitionOutcome::OutOfScope);
     };
-    Ok(Some(DefinitionLocation {
+    Ok(DefinitionOutcome::Located(DefinitionLocation {
         path,
         range,
         encoding,
         enclosing_range,
+        origin_range,
     }))
+}
+
+#[cfg(test)]
+fn parse_definition(root: &Path, value: &Value, encoding: PositionEncoding) -> Result<Option<DefinitionLocation>, AdapterError> {
+    parse_definition_outcome(root, value, encoding).map(DefinitionOutcome::location)
 }
 
 fn document_change(sync: SyncKind, old_end: Position, source: &str) -> Value {
@@ -698,12 +728,16 @@ impl RustSession {
         Ok((uri, position))
     }
 
+    fn document_version(&self, uri: &str) -> Option<i32> {
+        self.open.0.iter().find(|document| document.uri == uri).map(|document| document.version)
+    }
+
     fn query_definition(
         &mut self,
         uri: String,
         position: Position,
         deadline: Instant,
-    ) -> Result<Option<DefinitionLocation>, AdapterError> {
+    ) -> Result<DefinitionOutcome, AdapterError> {
         let deadline = self.deadline.min(deadline);
         self.definitions += 1;
         let result = self.client.request(
@@ -712,7 +746,7 @@ impl RustSession {
             remaining(deadline)?,
         )?;
         remaining(deadline)?;
-        parse_definition(&self.root, &result, self.encoding)
+        parse_definition_outcome(&self.root, &result, self.encoding)
     }
 
     /// Close the synchronized document and request graceful termination
