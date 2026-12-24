@@ -208,8 +208,13 @@ impl Workspace {
                 .root
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let changed = state.path != wf.initial_root;
             state.path = wf.initial_root.clone();
             state.explicit = false;
+            drop(state);
+            if changed {
+                crate::lsp::rust::clear_idle_session();
+            }
             return;
         }
         let Ok(canonical) = PathBuf::from(&raw).canonicalize() else {
@@ -223,8 +228,13 @@ impl Workspace {
             .root
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = state.path != canonical;
         state.path = canonical.clone();
         state.explicit = true;
+        drop(state);
+        if changed {
+            crate::lsp::rust::clear_idle_session();
+        }
         tracing::debug!(root = %canonical.display(), "workspace root synced from root file");
     }
 
@@ -265,8 +275,13 @@ impl Workspace {
             .root
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = state.path != canonical;
         state.path = canonical.clone();
         state.explicit = true;
+        drop(state);
+        if changed {
+            crate::lsp::rust::clear_idle_session();
+        }
         tracing::info!(root = %canonical.display(), "workspace root updated from MCP client");
         Ok(canonical)
     }
@@ -1241,13 +1256,29 @@ impl Workspace {
         max_tokens: usize,
         focus: Vec<String>,
     ) -> Result<String> {
+        self.codebase_map_mode(dir, max_tokens, focus, map::MapMode::Ast)
+    }
+
+    pub fn codebase_map_mode(
+        &self,
+        dir: Option<&str>,
+        max_tokens: usize,
+        focus: Vec<String>,
+        mode: map::MapMode,
+    ) -> Result<String> {
         let (root, base) = self.resolve_dir(dir)?;
         let opts = MapOptions {
             max_tokens: max_tokens.clamp(1, MAX_BUDGET_TOKENS),
             focus,
             max_files: self.max_files,
         };
-        Ok(map::codebase_map(&root, &base, &self.cache, &opts))
+        Ok(map::codebase_map_mode(
+            &root,
+            &base,
+            &self.cache,
+            &opts,
+            mode,
+        ))
     }
 
     pub fn search_text(
@@ -2100,6 +2131,10 @@ pub struct CodebaseMapParams {
     /// the task at hand: they and what they use come first.
     #[serde(default)]
     pub focus: Option<Vec<String>>,
+    /// AST (default) or experimental hybrid Rust definition sampling. Hybrid
+    /// requires local configured executable and exact trusted workspace root.
+    #[serde(default)]
+    pub mode: Option<map::MapMode>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2242,7 +2277,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Map of a codebase for a first look: the symbols the rest of the code uses most (ranked by references between files), with signatures and line ranges, grouped by file, within a token budget. `focus` ranks around given files, directories or identifiers.",
+        description = "Map of a codebase for a first look: the symbols the rest of the code uses most (ranked by references between files), with signatures and line ranges, grouped by file, within a token budget. `focus` ranks around given files, directories or identifiers. `mode` defaults to ast; experimental hybrid samples verified Rust definition locations through a locally configured, trusted LSP, and falls back to AST if unavailable.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2255,10 +2290,11 @@ impl AstLens {
         Parameters(p): Parameters<CodebaseMapParams>,
     ) -> Result<String, String> {
         self.run(move |ws| {
-            ws.codebase_map(
+            ws.codebase_map_mode(
                 p.dir.as_deref(),
                 p.max_tokens.unwrap_or(DEFAULT_MAP_TOKENS),
                 p.focus.unwrap_or_default(),
+                p.mode.unwrap_or_default(),
             )
         })
         .await

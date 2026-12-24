@@ -169,7 +169,9 @@ async fn serve(root: Option<PathBuf>) -> Result<()> {
         .serve(rmcp::transport::stdio())
         .await
         .inspect_err(|err| tracing::error!(%err, "failed to start MCP server"))?;
-    service.waiting().await?;
+    let result = service.waiting().await;
+    astlens::lsp::rust::clear_idle_session();
+    result?;
     tracing::info!("client disconnected, shutting down");
     // Before the cache's last flush, so the two never walk and clear the store
     // at once. A sweep that panicked is no reason to keep the process alive.

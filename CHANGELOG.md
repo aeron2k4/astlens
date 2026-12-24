@@ -3,6 +3,14 @@
 All notable changes to astlens. Versions follow [Semantic Versioning](https://semver.org/).
 Each entry ends with the commits that made it.
 
+## Unreleased
+
+### Added
+
+- Experimental Rust hybrid codebase map: sample LSP definition locations in an explicitly trusted workspace, verify source and target snapshots, and combine normalized semantic ranking with the existing AST map. Default AST output remains unchanged.
+- Bounded read-only LSP transport with readiness, capability, position/URI, request deadline and process cleanup controls. Warm analyzer reuse is restricted to matching complete root inventories and configuration, with idle reclamation; ineligible requests fall back or use a transient session.
+- Reproducible semantic map quality fixture and MCP hybrid benchmark, with visible coverage/fallback and measured cold/warm latency.
+
 ## 0.11.0 (2026-12-24)
 
 ### Added
