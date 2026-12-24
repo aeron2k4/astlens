@@ -13,6 +13,7 @@ pub(super) struct KnownDocument {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) enum IdleEdit {
     Quiet,
     Changed(PathBuf),

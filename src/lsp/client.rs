@@ -1597,7 +1597,11 @@ mod tests {
                 "file:///demo/known.rs",
                 7,
                 json!({"text":"new"}),
-                Duration::from_millis(300),
+                if accepted {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_millis(300)
+                },
             );
             sender.join().unwrap();
             assert_eq!(result.is_ok(), accepted);

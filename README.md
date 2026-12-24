@@ -360,8 +360,10 @@ and poll readiness before querying. At most eight source documents
 snapshot and all semantic evidence discarded if the generation is stale at
 final validation. No semantic edges are cached across calls.
 
-An idle analyzer may retain its process for a completed in-place edit to
-one already-open regular Rust source inode. Checkout exclusively advances
+Ordinary disk edits still retire the analyzer immediately by default. The
+strict experimental path is separately enabled with
+`ASTLENS_LSP_INCREMENTAL_EDITS=1`; an idle analyzer may then retain its process
+for a completed in-place edit to one already-open regular Rust source inode. Checkout exclusively advances
 the generation, reads and verifies confined actual bytes, sends a monotonic
 document version, and requires an exact versioned diagnostic notification
 followed by a fresh ready status. Cached readiness alone is not sufficient.
@@ -370,6 +372,12 @@ changed files, atomic replacement, topology/config/trust change, watch
 overflow, or any change during active work retires the generation. This
 strict path is conditional on the trusted server supplying both signals;
 not all rust-analyzer versions/workloads do, and it may fall back/restart.
+In the actual tested rust-analyzer 1.101.0 fixture, the exact version
+acknowledgement was missing, so the experimental path failed closed; there
+is no claimed retained-edit speedup for that peer. The default avoids
+the extra acknowledgement wait. A future version-bound barrier needs to tie
+the accepted document bytes to the applied VFS contents and a fresh semantic
+snapshot, rather than treating cached server status as an acknowledgment.
 No transactional workspace-wide semantic snapshot is claimed.
 
 Missing, busy, unsupported, timed-out or ambiguous LSP results fall back to

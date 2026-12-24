@@ -252,6 +252,17 @@ struct Service {
 }
 static SERVICE: OnceLock<Service> = OnceLock::new();
 static REAPER: OnceLock<bool> = OnceLock::new();
+
+// Until real peers provide a version-bound causal barrier reliably, an
+// ordinary disk edit keeps the conservative default (immediate restart).
+fn incremental_edits_enabled_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+fn incremental_edits_enabled() -> bool {
+    incremental_edits_enabled_value(std::env::var_os("ASTLENS_LSP_INCREMENTAL_EDITS").as_deref())
+}
+
 fn service() -> &'static Service {
     SERVICE.get_or_init(|| Service {
         epoch: AtomicU64::new(0),
@@ -279,7 +290,8 @@ fn ensure_reaper() -> bool {
                         if authority.as_ref().is_some_and(|a| {
                             a.service_epoch != service.epoch.load(Ordering::Acquire)
                                 || !a.config_current(&a.trusted.root)
-                                || (state != SessionState::Ready && !a.current(&a.trusted.root))
+                                || ((state != SessionState::Ready || !incremental_edits_enabled())
+                                    && !a.current(&a.trusted.root))
                         }) {
                             service.manager.select(None);
                             *authority = None;
@@ -384,7 +396,7 @@ impl RustLease {
         let mut synchronized_edit = false;
         if let Some(authority) = cached.as_ref().cloned() {
             let now = Instant::now();
-            if service.manager.reap(now) == SessionState::Ready {
+            if service.manager.reap(now) == SessionState::Ready && incremental_edits_enabled() {
                 // Reserve before consuming any events. No mutable access to
                 // the process, reaper or other requester can race this idle
                 // classification while the authority lock is held.
@@ -656,6 +668,19 @@ impl RustLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incremental_edits_require_explicit_opt_in() {
+        assert!(!incremental_edits_enabled_value(None));
+        for value in ["", "0", "true", "1 "] {
+            assert!(!incremental_edits_enabled_value(Some(
+                std::ffi::OsStr::new(value)
+            )));
+        }
+        assert!(incremental_edits_enabled_value(Some(std::ffi::OsStr::new(
+            "1"
+        ))));
+    }
+
     #[test]
     fn passive_warming_is_not_healthy_and_rpc_errors_are_sticky() {
         let mut state = LeaseState::Healthy;
