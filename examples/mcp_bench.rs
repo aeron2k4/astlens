@@ -5,6 +5,7 @@
 //! Optional: set BENCH_FILES, BENCH_ROUNDS, BENCH_ROOT, BENCH_QUERY.
 //! BENCH_ROOT is read-only; mutation probes run only on generated temp fixtures.
 //! BENCH_MAP_DETAIL=1 emits per-request timing, status and map-body digest.
+//! BENCH_AST_MAP_ONLY=1 runs focused AST-only latency without an active RSS sampler.
 //! BENCH_HYBRID_MAP=1 benchmarks AST/hybrid map only on a user-trusted
 //! BENCH_ROOT. Requires ASTLENS_LSP_TRUSTED_ROOT and ASTLENS_LSP_RUST_ANALYZER.
 use anyhow::{Context, Result, bail, ensure};
@@ -266,6 +267,45 @@ fn describe_map_sample(mode: &str, round: usize, text: &str, ms: f64) {
     println!("sample mode={mode} round={round} ms={ms:.2} body_sha256={digest} status={status}");
 }
 
+/// AST-only comparison without a concurrent sampler or prerequisite analyzer.
+/// Run separate processes in interleaved order and compare all warm samples,
+/// not just averages of per-process quantiles.
+fn ast_map_bench(
+    binary: &Path,
+    root: &Path,
+    cache: &Path,
+    max_files: usize,
+    rounds: usize,
+) -> Result<()> {
+    let focus: Vec<String> = std::env::var("BENCH_MAP_FOCUS").ok().into_iter().collect();
+    let tokens = env_usize("BENCH_MAP_TOKENS", 2000, 100_000)?;
+    let detail = std::env::var_os("BENCH_MAP_DETAIL").is_some_and(|v| v == "1");
+    let (mut client, startup) = Client::spawn(binary, root, cache, max_files)?;
+    let args = json!({"mode":"ast","focus":focus,"max_tokens":tokens});
+    let (first, cold) = client.tool("codebase_map", args.clone())?;
+    if detail {
+        describe_map_sample("ast", 0, &first, cold);
+    }
+    let mut samples = Vec::with_capacity(rounds);
+    let mut identical = true;
+    for round in 1..=rounds {
+        let (text, elapsed) = client.tool("codebase_map", args.clone())?;
+        identical &= first == text;
+        if detail {
+            describe_map_sample("ast", round, &text, elapsed);
+        }
+        samples.push(elapsed);
+    }
+    let p50 = quantile(&mut samples, 50);
+    let p95 = quantile(&mut samples, 95);
+    println!(
+        "ast startup_ms={startup:.2} first_ms={cold:.2} p50_ms={p50:.2} p95_ms={p95:.2} rounds={rounds} output_identical={identical} rss_after_kib={:?}",
+        client.rss_kib()
+    );
+    ensure!(identical, "AST map output changed during benchmark");
+    client.close()
+}
+
 fn hybrid_map_bench(
     binary: &Path,
     root: &Path,
@@ -442,6 +482,9 @@ fn main() -> Result<()> {
     });
     let cache = scratch.path().join("cache");
     fs::create_dir_all(&cache)?;
+    if std::env::var_os("BENCH_AST_MAP_ONLY").is_some_and(|v| v == "1") {
+        return ast_map_bench(&binary, &root, &cache, max_files, rounds);
+    }
     if std::env::var_os("BENCH_HYBRID_MAP").is_some_and(|v| v == "1") {
         ensure!(
             !fixture,
