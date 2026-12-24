@@ -7,3 +7,5 @@ pub mod client;
 
 pub mod position;
 pub mod rust;
+
+pub mod workspace;
