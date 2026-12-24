@@ -62,7 +62,9 @@ pub enum AdapterError {
     #[error("language-server workspace generation is no longer fresh")]
     Stale,
     #[error("retained language-server edit was not version-confirmed")]
-    UnconfirmedEdit,
+    EditVersionUnconfirmed,
+    #[error("retained language-server edit lacks fresh readiness")]
+    EditReadinessUnconfirmed,
     #[error("invalid source position")]
     InvalidPosition,
     #[error("source document exceeds language-server limit")]
@@ -86,7 +88,8 @@ impl AdapterError {
             Self::Warming => "warming",
             Self::Unsupported => "unsupported",
             Self::Stale => "stale",
-            Self::UnconfirmedEdit => "edit_unconfirmed",
+            Self::EditVersionUnconfirmed => "edit_version_unconfirmed",
+            Self::EditReadinessUnconfirmed => "edit_readiness_unconfirmed",
             Self::InvalidPosition => "invalid_position",
             Self::SourceLimit => "source_limit",
             Self::QueryLimit => "query_limit",
@@ -100,6 +103,8 @@ impl From<LspError> for AdapterError {
     fn from(error: LspError) -> Self {
         match error {
             LspError::Timeout => Self::Timeout,
+            LspError::EditVersionUnconfirmed => Self::EditVersionUnconfirmed,
+            LspError::EditReadinessUnconfirmed => Self::EditReadinessUnconfirmed,
             LspError::Unsupported => Self::Unsupported,
             LspError::InvalidConfig => Self::InvalidConfig,
             LspError::Busy => Self::Busy,
@@ -542,8 +547,7 @@ impl RustSession {
     fn apply_idle_edit(&mut self, edit: PendingEdit, deadline: Instant) -> Result<(), AdapterError> {
         let doc = edit.document;
         let change = document_change(self.sync, edit.old_end, &edit.source);
-        self.client.confirm_document_change(&doc.uri, doc.version, change, remaining(deadline)?)
-            .map_err(|_| AdapterError::UnconfirmedEdit)?;
+        self.client.confirm_document_change(&doc.uri, doc.version, change, remaining(deadline)?)?;
         let (current, known) = read_open_snapshot(&self.root, &doc.known.path, deadline)?;
         let digest: [u8; 32] = Sha256::digest(current.as_bytes()).into();
         if known != doc.known || digest != doc.digest { return Err(AdapterError::Stale); }

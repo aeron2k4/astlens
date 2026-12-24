@@ -360,10 +360,17 @@ and poll readiness before querying. At most eight source documents
 snapshot and all semantic evidence discarded if the generation is stale at
 final validation. No semantic edges are cached across calls.
 
-Ordinary on-disk edits currently retire the entire generation; the versioned
-document change transport does not yet allow retaining the analyzer through
-such an edit. Incremental known-document classification and re-indexing on
-the retained process remain follow-up work.
+An idle analyzer may retain its process for a completed in-place edit to
+one already-open regular Rust source inode. Checkout exclusively advances
+the generation, reads and verifies confined actual bytes, sends a monotonic
+document version, and requires an exact versioned diagnostic notification
+followed by a fresh ready status. Cached readiness alone is not sufficient.
+A missing version acknowledgement/readiness, unexpected edit, multiple
+changed files, atomic replacement, topology/config/trust change, watch
+overflow, or any change during active work retires the generation. This
+strict path is conditional on the trusted server supplying both signals;
+not all rust-analyzer versions/workloads do, and it may fall back/restart.
+No transactional workspace-wide semantic snapshot is claimed.
 
 Missing, busy, unsupported, timed-out or ambiguous LSP results fall back to
 AST candidates; default AST output and caches are unchanged. No LSP edits or

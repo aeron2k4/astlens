@@ -430,6 +430,7 @@ impl<S> Reservation<S> {
 
     /// Promote the exclusive reservation only after confirmed readiness.
     pub fn mark_ready(&mut self, now: Instant) -> bool {
+        self.fresh_idle_checkout = false;
         let mut inner = self.manager.lock();
         if self.value.is_none() || !inner.current(self.stamp, now) {
             return false;

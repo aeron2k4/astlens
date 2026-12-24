@@ -88,6 +88,10 @@ pub enum LspError {
     Protocol(&'static str),
     #[error("language server request timed out")]
     Timeout,
+    #[error("document version acknowledgement missing")]
+    EditVersionUnconfirmed,
+    #[error("fresh readiness after document acknowledgement missing")]
+    EditReadinessUnconfirmed,
     #[error("language server session closed")]
     Closed,
     #[error("another language server process is still active")]
@@ -780,7 +784,8 @@ impl Client {
     ) -> Result<(), LspError> {
         let result = (|| {
             let deadline = self.deadline(timeout)?;
-            self.wait_for_rust_analyzer_ready(remaining(deadline)?)?;
+            self.wait_for_rust_analyzer_ready(remaining(deadline)?)
+                .map_err(|e| if matches!(e, LspError::Timeout) { LspError::EditReadinessUnconfirmed } else { e })?;
             self.rust_analyzer_ready_accepted = false;
             self.rust_analyzer_status = RustAnalyzerStatus::Missing;
             self.send_notification("textDocument/didChange", json!({
@@ -789,8 +794,18 @@ impl Client {
             }), deadline)?;
             let mut acknowledged = false;
             for _ in 0..self.limits.max_messages_per_request {
-                let message = recv_before(&self.transport()?.input, deadline)??;
+                let message = match recv_before(&self.transport()?.input, deadline) {
+                    Err(LspError::Timeout) => return Err(if acknowledged {
+                        LspError::EditReadinessUnconfirmed
+                    } else { LspError::EditVersionUnconfirmed }),
+                    other => other??,
+                };
                 let map = rpc_object(&message)?;
+                if map.get("method").and_then(Value::as_str) == Some("textDocument/publishDiagnostics")
+                    && map.get("params").is_some_and(|p| p.get("uri").and_then(Value::as_str) == Some(uri)
+                        && p.get("version").and_then(Value::as_i64).is_some_and(|v| v > i64::from(version))) {
+                    return Err(LspError::Protocol("future diagnostic version"));
+                }
                 if !acknowledged && versioned_diagnostics(map, uri, version) {
                     acknowledged = true;
                     // Require a readiness event observed AFTER this exact
@@ -809,7 +824,7 @@ impl Client {
                             self.rust_analyzer_ready_accepted = true;
                             return Ok(());
                         }
-                        return Err(LspError::Timeout);
+                        return Err(LspError::EditReadinessUnconfirmed);
                     }
                     _ => {}
                 }
@@ -1531,6 +1546,13 @@ mod tests {
                 Duration::from_millis(300));
             sender.join().unwrap();
             assert_eq!(result.is_ok(), accepted);
+            if !accepted {
+                if version == Some(7) {
+                    assert!(matches!(result, Err(LspError::EditReadinessUnconfirmed)));
+                } else {
+                    assert!(matches!(result, Err(LspError::EditVersionUnconfirmed)));
+                }
+            }
             assert_eq!(client.is_closed(), !accepted);
             drop(feed);
         }
