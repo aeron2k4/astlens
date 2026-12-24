@@ -41,6 +41,7 @@ use crate::ast::pruner::estimate_tokens;
 mod evidence;
 mod ranking;
 mod renderer;
+mod selection;
 mod semantic;
 use ranking::{Candidate, RankPlan, build_rank_plan};
 use renderer::{Renderer, group_of};
@@ -282,23 +283,9 @@ pub fn codebase_map_mode(
                         || name == "rust-toolchain.toml"
                 })
         });
-    let files: Vec<PathBuf> = files
-        .into_iter()
-        .filter(|p| Lang::from_path(p).is_some())
-        .collect();
-    let sources = files.len();
-    let files = shallowest(files, &prefix, opts.max_files);
-    let truncated_note = if files.len() < sources || unlisted {
-        format!(
-            "… mapped the {} shallowest of {}{} source files; narrow with `dir` or raise \
-             ASTLENS_MAX_FILES\n",
-            files.len(),
-            sources,
-            if unlisted { "+" } else { "" }
-        )
-    } else {
-        String::new()
-    };
+    let selection = selection::select(dir, &prefix, files, unlisted, opts);
+    let files = selection.files;
+    let truncated_note = selection.truncated_note;
 
     let Some(access) = MapAccess::new(root, dir) else {
         return format!("cannot open map scope {shown_dir}\n");
@@ -347,12 +334,16 @@ pub fn codebase_map_mode(
         );
     }
     notes.push_str(&truncated_note);
+    notes.push_str(&selection.focus_note);
     if names.iter().all(|n| n.is_empty()) {
         return format!("no symbols in source files under {shown_dir}\n{notes}");
     }
 
     let slashed: Vec<String> = paths.iter().map(|p| slash_path(p)).collect();
     let focus = Focus::resolve(&opts.focus, &slashed);
+    if !truncated_note.is_empty() && !focus.idents.is_empty() {
+        notes.push_str("… symbol focus searched only the selected source files; a missing match is not proof of absence\n");
+    }
     // Never reuse a ranking from incomplete parses, which can differ across
     // attempts even for identical bytes. Failed files are omitted and retried
     // on every request; their current disposition is part of the input key.
@@ -507,21 +498,21 @@ impl Focus {
             unmatched: Vec::new(),
         };
         for raw in focus {
-            let f = raw.trim();
-            let f = f.strip_prefix("./").unwrap_or(f).trim_end_matches('/');
+            let f = selection::normalize_focus(raw);
             if f.is_empty() {
                 continue;
             }
-            let before = out.files.len();
             let under = format!("{f}/");
-            out.files.extend(
-                paths
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| *p == f || p.starts_with(&under))
-                    .map(|(i, _)| i),
-            );
-            if out.files.len() > before {
+            let mut matched = false;
+            for (i, _) in paths
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| *p == f || p.starts_with(&under))
+            {
+                matched = true;
+                out.files.insert(i);
+            }
+            if matched {
                 continue;
             }
             if mentions::is_token(f) {
@@ -3127,6 +3118,119 @@ mod tests {
         assert_eq!(targets(&graph, &files, 2), set(&["drivers/a/a.h"]));
         assert_eq!(targets(&graph, &files, 3), set(&["include/linux/l.h"]));
         assert_eq!(targets(&graph, &files, 4), set(&["drivers/a/a.h"]));
+    }
+
+    #[test]
+    fn path_focus_survives_both_file_cutoffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..20 {
+            write(
+                root,
+                &format!("a{i:02}.rs"),
+                &format!("pub fn shallow_{i}() {{}}\n"),
+            );
+        }
+        write(
+            root,
+            "z/deep/module/target.rs",
+            "pub fn intended_entrypoint() {}\n",
+        );
+        let mut options = opts(800);
+        options.max_files = 1;
+        options.focus = vec!["z/deep/module/target.rs".into()];
+        let out = map(root, &options);
+        assert!(out.contains("z/deep/module/target.rs"), "{out}");
+        assert!(out.contains("intended_entrypoint"), "{out}");
+        assert!(out.contains("reserved for focus"), "{out}");
+        assert!(!out.contains("shallow_"), "{out}");
+        assert!(!out.contains("matched no file"), "{out}");
+    }
+
+    #[test]
+    fn exact_file_focus_precedes_directory_focus_with_deterministic_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..20 {
+            write(
+                root,
+                &format!("a/{i:02}.rs"),
+                &format!("pub fn choice_{i}() {{}}\n"),
+            );
+        }
+        write(root, "z/second.rs", "pub fn second_focus() {}\n");
+        write(root, "z/first.rs", "pub fn first_focus() {}\n");
+        let mut options = opts(1000);
+        options.max_files = 1;
+        options.focus = vec!["a".into(), "z/second.rs".into(), "z/first.rs".into()];
+        let out = map(root, &options);
+        assert!(out.contains("first_focus"), "{out}");
+        assert!(!out.contains("second_focus"), "{out}");
+        assert!(!out.contains("choice_"), "{out}");
+        assert!(out.contains("focused source files omitted"), "{out}");
+        options.focus.reverse();
+        let reordered = map(root, &options);
+        assert!(reordered.contains("first_focus"), "{reordered}");
+    }
+
+    #[test]
+    fn targeted_focus_keeps_ignore_and_scope_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..20 {
+            write(root, &format!("src/a{i:02}.rs"), "pub fn allowed() {}\n");
+        }
+        write(root, ".gitignore", "src/hidden/\n");
+        write(root, "src/hidden/secret.rs", "pub fn ignored_target() {}\n");
+        write(root, "outside.rs", "pub fn outside_target() {}\n");
+        let cache = ParseCache::default();
+        let mut options = opts(1000);
+        options.max_files = 1;
+        options.focus = vec![
+            "src/hidden/secret.rs".into(),
+            "outside.rs".into(),
+            "src/../outside.rs".into(),
+        ];
+        let out = codebase_map(root, &root.join("src"), &cache, &options);
+        assert!(out.contains("allowed"), "{out}");
+        assert!(!out.contains("ignored_target"), "{out}");
+        assert!(!out.contains("outside_target"), "{out}");
+        assert!(out.contains("matched no file"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn targeted_focus_never_follows_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let external = tempfile::tempdir().unwrap();
+        write(external.path(), "secret.rs", "pub fn outside_secret() {}\n");
+        for i in 0..20 {
+            write(root, &format!("a{i:02}.rs"), "pub fn inside() {}\n");
+        }
+        std::os::unix::fs::symlink(external.path(), root.join("z")).unwrap();
+        let mut options = opts(800);
+        options.max_files = 1;
+        options.focus = vec!["z/secret.rs".into()];
+        let out = map(root, &options);
+        assert!(!out.contains("outside_secret"), "{out}");
+        assert!(out.contains("inside"), "{out}");
+    }
+
+    #[test]
+    fn focused_directory_with_unicode_and_duplicate_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..20 {
+            write(root, &format!("a{i:02}.rs"), "pub fn filler() {}\n");
+        }
+        write(root, "z/tiếng việt/file.rs", "pub fn deep_focus() {}\n");
+        let mut options = opts(900);
+        options.max_files = 1;
+        options.focus = vec!["z/tiếng việt".into(), "./z/tiếng việt/file.rs/".into()];
+        let out = map(root, &options);
+        assert!(out.contains("deep_focus"), "{out}");
+        assert!(!out.contains("matched no file"), "{out}");
     }
 
     #[test]

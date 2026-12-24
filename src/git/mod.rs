@@ -20,6 +20,95 @@ pub fn list_files(root: &Path, limit: usize) -> Vec<PathBuf> {
     ordered_walk(root, limit, |_| {}).0
 }
 
+/// Find bounded, explicitly focused paths without walking unrelated branches.
+/// Use exactly the ordinary walk's ignore/hidden/exclude rules, never resolve
+/// a focus by opening its user-supplied path directly. A target may be a
+/// directory; exact-only mode visits its ancestors but not its descendants.
+/// The boolean reports whether the targeted inventory was incomplete.
+pub(crate) fn list_focus_files(
+    root: &Path,
+    targets: &[PathBuf],
+    descendants: bool,
+    limit: usize,
+    max_entries: usize,
+    accept: impl Fn(&Path) -> bool,
+) -> (Vec<PathBuf>, bool) {
+    use std::collections::BTreeSet;
+    use std::path::Component;
+
+    if targets.is_empty() {
+        return (Vec::new(), false);
+    }
+    if limit == 0 || max_entries == 0 {
+        return (Vec::new(), true);
+    }
+    let targets: BTreeSet<PathBuf> = targets
+        .iter()
+        .filter(|p| p.components().all(|c| matches!(c, Component::Normal(_))))
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        return (Vec::new(), false);
+    }
+    let ancestors: BTreeSet<PathBuf> = targets
+        .iter()
+        .flat_map(|p| p.ancestors().skip(1).map(Path::to_path_buf))
+        .collect();
+    let filter_root = root.to_path_buf();
+    let mut builder = walker(root);
+    let filter_targets = targets.clone();
+    builder.follow_links(false).filter_entry(move |entry| {
+        let Ok(path) = entry.path().strip_prefix(&filter_root) else {
+            return false;
+        };
+        if entry.depth() == 0 {
+            return true;
+        }
+        if ancestors.contains(path) {
+            return true;
+        }
+        if filter_targets.contains(path) {
+            return descendants || entry.file_type().is_some_and(|ty| ty.is_file());
+        }
+        descendants && path.ancestors().skip(1).any(|p| filter_targets.contains(p))
+    });
+    let mut files = Vec::new();
+    let mut incomplete = false;
+    for (examined, entry) in builder
+        .sort_by_file_path(|a, b| a.cmp(b))
+        .build()
+        .enumerate()
+    {
+        if examined >= max_entries {
+            incomplete = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            incomplete = true;
+            continue;
+        };
+        incomplete |= entry.error().is_some();
+        if !entry.file_type().is_some_and(|ty| ty.is_file()) {
+            continue;
+        }
+        let Ok(path) = entry.path().strip_prefix(root) else {
+            incomplete = true;
+            continue;
+        };
+        if (targets.contains(path)
+            || descendants && path.ancestors().skip(1).any(|p| targets.contains(p)))
+            && accept(path)
+        {
+            if files.len() >= limit {
+                incomplete = true;
+                break;
+            }
+            files.push(path.to_path_buf());
+        }
+    }
+    (files, incomplete)
+}
+
 /// Walk in deterministic depth-first path order. An observer records reached
 /// directories for inventory validation. Errors must not seed an inventory.
 fn ordered_walk(
