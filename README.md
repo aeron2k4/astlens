@@ -441,8 +441,8 @@ Missing, busy, unsupported, timed-out or ambiguous LSP results fall back to
 AST candidates; default AST output and caches are unchanged. No LSP edits or
 arbitrary server commands are applied. Use only projects/toolchains you
 trust: disabling build scripts, proc macros and check-on-save is not a
-sandbox. Analyzer indexing/priming uses two workers; total memory is not a
-hard portable RAM cap.
+sandbox. Analyzer indexing/priming uses one worker in managed-low and two
+in managed-full; sampled RSS is not a hard portable RAM cap.
 
 On a trusted fixture, compare the modes using the real MCP entry point rather
 than only timing internal ranking:
@@ -458,7 +458,13 @@ latency, successful hybrid requests vs fallback, output tokens, and sampled
 parent/child RSS peaks on Linux. Reproducible ranking labels and the AST
 baseline are in `tests/fixtures/semantic_map/`. Report cold analyzer startup
 separately from warm-ready requests. RSS for descendants may be unavailable
-if the platform/sandbox does not expose process metadata.
+if the platform/sandbox does not expose process metadata. The pinned
+MCP navigation benchmark is in `scripts/bench-lsp.py`. See
+[BENCHMARKS.md](BENCHMARKS.md) for the v0.12.0 Linux measurements:
+170/170 predeclared warm definitions correct, P95 46.35–81.96 ms, paired
+AST output compatibility and sampled RSS under 39 MiB on the tested Rust
+corpora. These are bounded workload results, not universal latency or
+resource guarantees. Full-size analyzers may still use more than 1 GiB.
 
 ### Syntactic call graph
 

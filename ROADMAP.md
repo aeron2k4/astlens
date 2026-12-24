@@ -20,30 +20,38 @@ independently reviewed and published only after its acceptance gates pass.
   are candidates, not resolved semantic references. Crate and platform
   assets are published through the existing independent release workflows.
 
-## v0.12.0 — hybrid codebase map
+## v0.12.0 — AST-first Rust navigation foundations
 
-- M01: establish manually labelled ranking fixtures (aliases, duplicate
-  names, trait methods, entrypoints, deep modules, nested scopes).
-- M02: separate ranking from rendering without changing AST-only results.
-- M03: bounded LSP stdio client, capability negotiation, readiness,
-  deadlines, cancellation and child cleanup; no arbitrary server commands
-  or server-initiated edits.
-- M04: opt-in trusted Rust adapter, checked position encoding and URI
-  containment, one process at a time, bounded idle reuse only for matching
-  complete corpus/configuration; revalidate actual source bytes each request.
-- M05: sample selected call-expression definitions, resolve unique in-corpus
-  target symbols, rank a normalized evidence graph alongside the AST graph
-  and fall back explicitly when sampling is incomplete or unavailable.
-- M06: prioritize relevant module coverage and focus, show bounded verified
-  definition relationships with clear coverage and uncertainty.
-- M07: run actual MCP quality/latency/resource comparisons on pinned corpora.
-  Keep hybrid experimental until measured; AST remains the default.
+The adopted [AST-first semantic navigation roadmap](docs/lsp-roadmap.md)
+replaces the previous hybrid-first plan. This release contains N01–N05a
+and N07, while keeping optional Rust LSP features experimental.
+
+- N01: reserve explicit focus files/directories; honor ignore and scope,
+  report omissions and add bounded architecture ranking hints.
+- N02–N03: trusted Rust workspace resolver and shared managed session
+  lifecycle, explicit profiles, resource supervision, idle expiry and cooldown.
+- N04: workspace invalidation and versioned documents; reject unseen edits
+  before returning semantic evidence. Retained same-inode edits are
+  separately opt-in; not every analyzer supports the required acknowledgement.
+- N05a: experimental position-based, read-only Rust `find_definition`.
+- N07: measured exact MCP navigation and AST regression, fallback and
+  sampled process resource gates; see [BENCHMARKS.md](BENCHMARKS.md).
+
+Default AST mode remains independent of language servers. LSP management
+is Linux-only; profiles and trusted toolchain setup are explicit. The
+existing focused hybrid API remains experimental and does not claim full
+ranking quality or stable semantic navigation.
 
 ## v0.13.0 — semantic navigation and context
 
 - Use a shared, stable source identity for definition, references and call
-  graph. Add position-based find_definition and read-only change impact;
-  distinguish verified locations from candidates and unresolved dispatch.
+  graph. Stabilize the experimental exact-position find_definition; add
+  semantic references and call hierarchy by capability (N05b), and read-only
+  change impact. Distinguish verified locations from candidates and unresolved dispatch.
+- N06: verify focused hybrid ranking quality and end-to-end tool success
+  before promoting it beyond experimental scope.
+- N08: evaluate an explicitly trusted, snapshot-equivalent local editor
+  bridge; no automatic attachment or extra analyzer by default.
 - Prefer server capabilities over assumptions; add Go and TypeScript
   adapters once Rust lifecycle and correctness are proven.
 - Evaluate bounded, multi-file context bundles against the existing
