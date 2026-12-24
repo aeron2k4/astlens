@@ -30,7 +30,9 @@ use std::time::{Duration, Instant};
 mod pool;
 #[path = "profile.rs"]
 mod profile;
-pub use pool::{RustLease, clear_idle_session, shutdown_sessions};
+pub use pool::{
+    RustLease, clear_idle_session, invalidate_workspace_epoch, semantic_epoch, shutdown_sessions,
+};
 use profile::Profile;
 
 #[path = "definition.rs"]

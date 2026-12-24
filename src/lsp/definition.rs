@@ -142,7 +142,7 @@ fn relative_label(root: &Path, path: &Path) -> Option<String> {
 /// Use the same targeted ignore-aware inventory rules as AST map focus.
 /// Direct navigation does not depend on a global file-count cutoff; a
 /// server-provided ignored path cannot become an automatic file read.
-fn visible(root: &Path, path: &Path) -> bool {
+pub(super) fn visible(root: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };

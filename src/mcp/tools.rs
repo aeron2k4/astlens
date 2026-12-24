@@ -71,6 +71,9 @@ impl RootState {
     fn update(&mut self, path: PathBuf, explicit: bool) -> bool {
         let changed = self.path != path || self.explicit != explicit;
         if changed {
+            // Publish revocation before exposing the new root under its
+            // write lock. Lazy service creation must not miss this change.
+            crate::lsp::rust::invalidate_workspace_epoch();
             self.revision = self
                 .revision
                 .checked_add(1)
@@ -1290,18 +1293,27 @@ impl Workspace {
         focus: Vec<String>,
         mode: map::MapMode,
     ) -> Result<String> {
+        let state = (mode == map::MapMode::Hybrid).then(|| self.root_state());
+        let epoch = crate::lsp::rust::semantic_epoch();
         let (root, base) = self.resolve_dir(dir)?;
         let opts = MapOptions {
             max_tokens: max_tokens.clamp(1, MAX_BUDGET_TOKENS),
             focus,
             max_files: self.max_files,
         };
-        Ok(map::codebase_map_mode(
+        Ok(map::codebase_map_mode_guarded(
             &root,
             &base,
             &self.cache,
             &opts,
             mode,
+            epoch,
+            || {
+                state.as_ref().is_none_or(|state| {
+                    let now = self.root_state();
+                    now.path == state.path && now.revision == state.revision && root == state.path
+                })
+            },
         ))
     }
 

@@ -183,6 +183,13 @@ impl<S> SessionManager<S> {
         }
     }
 
+    pub fn has_generation(&self, generation: u64) -> bool {
+        self.lock()
+            .slot
+            .as_ref()
+            .is_some_and(|slot| slot.stamp.generation == generation)
+    }
+
     pub fn has_slot(&self) -> bool {
         self.lock().slot.is_some()
     }

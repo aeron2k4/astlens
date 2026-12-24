@@ -30,7 +30,7 @@ pub(super) struct SemanticResult {
     pub(super) status: String,
 }
 
-fn fallback(reason: &str) -> SemanticResult {
+pub(super) fn fallback(reason: &str) -> SemanticResult {
     SemanticResult {
         evidence: Evidence::default(),
         status: format!("mode: AST fallback ({reason}); no semantic edges verified\n"),
@@ -183,7 +183,12 @@ pub(super) struct SampleCorpus<'a> {
     pub(super) cache: &'a ParseCache,
 }
 
-pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) -> SemanticResult {
+pub(super) fn collect(
+    corpus: SampleCorpus<'_>,
+    focus: &Focus,
+    plan: &RankPlan,
+    epoch: u64,
+) -> SemanticResult {
     let SampleCorpus {
         root,
         dir,
@@ -210,10 +215,11 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
     let Some(query_deadline) = deadline.checked_sub(VALIDATE_RESERVE) else {
         return fallback("time budget unavailable");
     };
-    let mut session = match RustLease::checkout_hybrid(dir, &root.join(source), query_deadline) {
-        Ok(session) => session,
-        Err(error) => return fallback(error.code()),
-    };
+    let mut session =
+        match RustLease::checkout_hybrid(root, dir, &root.join(source), query_deadline, epoch) {
+            Ok(session) => session,
+            Err(error) => return fallback(error.code()),
+        };
     let startup = if session.synchronized_edit() {
         "retained LSP (version-confirmed edit)"
     } else if session.resumed_warming() {
@@ -365,6 +371,11 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
         && Instant::now() < deadline;
     if let Err(error) = session.finish(healthy, deadline) {
         return fallback(error.code());
+    }
+    if reason == Some("warming") {
+        // Earlier evidence must not straddle a later observed pending state.
+        // The warming peer is retained for another explicit request.
+        return fallback("warming");
     }
     let mut evidence = Evidence::default();
     for edge in records {

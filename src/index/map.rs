@@ -279,6 +279,27 @@ pub fn codebase_map_mode(
     opts: &MapOptions,
     mode: MapMode,
 ) -> String {
+    codebase_map_mode_guarded(
+        root,
+        dir,
+        cache,
+        opts,
+        mode,
+        crate::lsp::rust::semantic_epoch(),
+        || true,
+    )
+}
+
+pub(crate) fn codebase_map_mode_guarded(
+    root: &Path,
+    dir: &Path,
+    cache: &ParseCache,
+    opts: &MapOptions,
+    mode: MapMode,
+    epoch: u64,
+    current_root: impl Fn() -> bool,
+) -> String {
+    let current = || current_root() && crate::lsp::rust::semantic_epoch() == epoch;
     let prefix = dir.strip_prefix(root).unwrap_or(dir).to_path_buf();
     let shown_dir = match slash_path(&prefix) {
         p if p.is_empty() => ".".to_string(),
@@ -406,7 +427,10 @@ pub fn codebase_map_mode(
         });
 
     let semantic = (mode == MapMode::Hybrid).then(|| {
-        semantic::collect(
+        if !current() {
+            return semantic::fallback("stale");
+        }
+        let result = semantic::collect(
             semantic::SampleCorpus {
                 root,
                 dir,
@@ -417,16 +441,26 @@ pub fn codebase_map_mode(
             },
             &focus,
             &plan,
-        )
+            epoch,
+        );
+        if current() {
+            result
+        } else {
+            semantic::fallback("stale")
+        }
     });
     // AST cache entries stay purely AST. An opt-in LSP sample is transient
     // and never reused as semantic evidence after a workspace/server change.
-    let enriched = semantic.as_ref().map(|result| {
-        let mut enriched = evidence::rerank(&plan, &names, &slashed, &result.evidence);
-        evidence::diversify(&mut enriched, &result.evidence, opts.max_tokens);
-        enriched
-    });
-    let plan = enriched.as_ref().unwrap_or(&plan);
+    let enriched = semantic
+        .as_ref()
+        .filter(|result| !result.evidence.edges.is_empty())
+        .map(|result| {
+            let mut enriched = evidence::rerank(&plan, &names, &slashed, &result.evidence);
+            evidence::diversify(&mut enriched, &result.evidence, opts.max_tokens);
+            enriched
+        });
+    let ast_plan = plan;
+    let plan = enriched.as_ref().unwrap_or(&ast_plan);
     #[cfg(test)]
     rank_bench_tests::capture(plan, &slashed, &names);
     let semantic_header = semantic.as_ref().map(|result| {
@@ -454,7 +488,27 @@ pub fn codebase_map_mode(
         digests: &digests,
         access: &access,
     };
-    map.fit(&paths, &plan.candidates, opts.max_tokens)
+    let rendered = map.fit(&paths, &plan.candidates, opts.max_tokens);
+    if mode == MapMode::Hybrid && !current() {
+        // Root changed even during rendering; discard all semantic rank
+        // and edge annotations rather than returning old-root evidence.
+        let stale = semantic::fallback("stale");
+        return Renderer {
+            ranks: &ast_plan.ranks,
+            notes: &ast_plan.notes,
+            header: Some(&stale.status),
+            root,
+            cache,
+            slashed: &slashed,
+            groups: &groups,
+            has_symbols: names.iter().map(|n| !n.is_empty()).collect(),
+            shown_dir: &shown_dir,
+            digests: &digests,
+            access: &access,
+        }
+        .fit(&paths, &ast_plan.candidates, opts.max_tokens);
+    }
+    rendered
 }
 
 /// At most `keep` of the sorted `files` under `prefix`, still sorted: the
