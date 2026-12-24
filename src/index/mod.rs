@@ -111,31 +111,31 @@ where
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let workers = cores.min(batches);
     let next = AtomicUsize::new(0);
+    let run = || {
+        let mut mine = Vec::new();
+        loop {
+            let batch = next.fetch_add(1, SeqOrdering::Relaxed);
+            let start = batch * chunk;
+            if start >= len {
+                break mine;
+            }
+            mine.push((batch, f(start..len.min(start + chunk))));
+        }
+    };
+    // Let the caller do one worker's share. For a single available core this
+    // needs no thread at all; on multi-core systems it avoids an idle caller
+    // and one allocation/spawn/join per batch of work.
     let mut done: Vec<(usize, Vec<T>)> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                let (f, next) = (&f, &next);
-                s.spawn(move || {
-                    let mut mine = Vec::new();
-                    loop {
-                        let batch = next.fetch_add(1, SeqOrdering::Relaxed);
-                        let start = batch * chunk;
-                        if start >= len {
-                            break mine;
-                        }
-                        mine.push((batch, f(start..len.min(start + chunk))));
-                    }
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            // A panic becomes a tool error, not hits missing without a word.
-            .flat_map(|h| {
+        let handles: Vec<_> = (1..workers).map(|_| s.spawn(run)).collect();
+        let mut done = run();
+        // A panic becomes a tool error, not hits missing without a word.
+        for h in handles {
+            done.extend(
                 h.join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        done
     });
     done.sort_unstable_by_key(|(batch, _)| *batch);
     done.into_iter().flat_map(|(_, results)| results).collect()
@@ -192,7 +192,13 @@ fn files_under_impl(
     let mut files = list(dir, max_files.saturating_add(1));
     let truncated = files.len() > max_files;
     files.truncate(max_files);
-    let files = files.into_iter().map(|p| prefix.join(p)).collect();
+    // The common workspace-root listing is already relative to the root.
+    // Preserve its owned paths instead of allocating another copy of each.
+    let files = if prefix.as_os_str().is_empty() {
+        files
+    } else {
+        files.into_iter().map(|p| prefix.join(p)).collect()
+    };
     (files, truncated)
 }
 
@@ -357,6 +363,18 @@ pub fn search_symbols(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn parallel_ranges_preserve_chunk_boundaries_and_order() {
+        for len in [0, 1, 17, 32, 33, 1000] {
+            let expected: Vec<_> = (0..len).map(|i| (i / 32, i)).collect();
+            let actual = par_ranges(len, 32, |range| {
+                let batch = range.start / 32;
+                range.map(|i| (batch, i)).collect()
+            });
+            assert_eq!(expected, actual);
+        }
+    }
 
     fn fixture() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

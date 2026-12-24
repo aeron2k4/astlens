@@ -307,7 +307,7 @@ per platform in one directory (Go build constraints, Rust `cfg`) counts once,
 for its most common build. Private symbols (a Go lower-case name, a Python
 `_name`, a Rust item without `pub`) score below public ones used as much, so
 the map leads with what the rest of the code can call. `focus` takes files or
-identifiers and ranks around them; `dir` limits the map to a directory.
+identifiers and ranks around them; `dir` limits the map to a directory. Explicit file/directory focus is selected before the file budget, even when a deep path lies outside the ordinary inventory prefix. Ignore rules and scope still apply; omitted focused paths are reported. Multi-package maps use bounded manifest-path entrypoint/module hints when the file budget is tight, and a small ranking prior for unfocused architecture maps. These hints are heuristic: AST mode never invokes Cargo or a language server.
 
 ### Experimental hybrid codebase map (Rust)
 

@@ -14,9 +14,10 @@
 //! weighted down, and long, specific names up, so the ranking follows the
 //! names that say where they point.
 //!
-//! A tree with more source files than `max_files` is mapped from the
-//! shallowest of them, which hold the core of most projects, rather than
-//! from the first ones in path order.
+//! When a tree exceeds the file budget, explicit focus paths are reserved
+//! first, then a bounded set of manifest-backed package/module representatives
+//! when available, and finally shallow source files. Focus paths never bypass
+//! the map scope or ignore rules. Architecture hints are syntax/path heuristics.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -38,9 +39,11 @@ use crate::ast::parser::{Lang, SymbolKind, is_ident_char};
 #[cfg(test)]
 use crate::ast::pruner::estimate_tokens;
 
+mod architecture;
 mod evidence;
 mod ranking;
 mod renderer;
+mod selection;
 mod semantic;
 use ranking::{Candidate, RankPlan, build_rank_plan};
 use renderer::{Renderer, group_of};
@@ -163,18 +166,21 @@ fn rank_key(
     max_files: usize,
     inputs: &[u8; 32],
     focus: &Focus,
+    architecture: &[usize],
     notes: &str,
 ) -> Option<[u8; 32]> {
     let mut key = Sha256::new();
-    key_field(&mut key, b"astlens-map-rank-v1");
-    key_field(
-        &mut key,
-        root.canonicalize().ok()?.as_os_str().as_encoded_bytes(),
-    );
-    key_field(
-        &mut key,
-        dir.canonicalize().ok()?.as_os_str().as_encoded_bytes(),
-    );
+    key_field(&mut key, b"astlens-map-rank-v2");
+    let canonical_root = root.canonicalize().ok()?;
+    key_field(&mut key, canonical_root.as_os_str().as_encoded_bytes());
+    if root == dir {
+        key_field(&mut key, canonical_root.as_os_str().as_encoded_bytes());
+    } else {
+        key_field(
+            &mut key,
+            dir.canonicalize().ok()?.as_os_str().as_encoded_bytes(),
+        );
+    }
     key.update((max_files as u64).to_le_bytes());
     key.update(inputs);
     key.update((focus.files.len() as u64).to_le_bytes());
@@ -188,6 +194,10 @@ fn rank_key(
     key.update((focus.unmatched.len() as u64).to_le_bytes());
     for raw in &focus.unmatched {
         key_field(&mut key, raw.as_bytes());
+    }
+    key.update((architecture.len() as u64).to_le_bytes());
+    for &file in architecture {
+        key.update((file as u64).to_le_bytes());
     }
     key_field(&mut key, notes.as_bytes());
     Some(key.finalize().into())
@@ -248,6 +258,13 @@ impl<'a> MapAccess<'a> {
     fn open(&self, path: &Path) -> Option<std::fs::File> {
         self.anchor.open(path.strip_prefix(self.base).ok()?)
     }
+
+    // ParseCache::read_open_source checks regular-file metadata before it
+    // reads. Retain confinement while avoiding a duplicate fstat per file.
+    fn open_for_verified_read(&self, path: &Path) -> Option<std::fs::File> {
+        self.anchor
+            .open_for_verified_read(path.strip_prefix(self.base).ok()?)
+    }
 }
 
 /// The map of the supported files under `dir`; see the module docs.
@@ -282,23 +299,9 @@ pub fn codebase_map_mode(
                         || name == "rust-toolchain.toml"
                 })
         });
-    let files: Vec<PathBuf> = files
-        .into_iter()
-        .filter(|p| Lang::from_path(p).is_some())
-        .collect();
-    let sources = files.len();
-    let files = shallowest(files, &prefix, opts.max_files);
-    let truncated_note = if files.len() < sources || unlisted {
-        format!(
-            "… mapped the {} shallowest of {}{} source files; narrow with `dir` or raise \
-             ASTLENS_MAX_FILES\n",
-            files.len(),
-            sources,
-            if unlisted { "+" } else { "" }
-        )
-    } else {
-        String::new()
-    };
+    let selection = selection::select(dir, &prefix, files, unlisted, opts);
+    let files = selection.files;
+    let truncated_note = selection.truncated_note;
 
     let Some(access) = MapAccess::new(root, dir) else {
         return format!("cannot open map scope {shown_dir}\n");
@@ -308,7 +311,7 @@ pub fn codebase_map_mode(
         range
             .map(|i| {
                 let path = root.join(&files[i]);
-                let source = access.open(&path)?;
+                let source = access.open_for_verified_read(&path)?;
                 match cache.verified_symbol_names(&path, source) {
                     Ok((names, digest)) => {
                         if names.incomplete() {
@@ -347,17 +350,46 @@ pub fn codebase_map_mode(
         );
     }
     notes.push_str(&truncated_note);
+    notes.push_str(&selection.focus_note);
     if names.iter().all(|n| n.is_empty()) {
         return format!("no symbols in source files under {shown_dir}\n{notes}");
     }
 
     let slashed: Vec<String> = paths.iter().map(|p| slash_path(p)).collect();
     let focus = Focus::resolve(&opts.focus, &slashed);
+    if !truncated_note.is_empty() && !focus.idents.is_empty() {
+        notes.push_str("… symbol focus searched only the selected source files; a missing match is not proof of absence\n");
+    }
+    // Only the general architecture map uses an entrypoint/module prior;
+    // a caller's explicit focus already defines the personalization and
+    // must not be diluted by unrelated package roots.
+    let architecture: Vec<usize> = if focus.files.is_empty() && focus.idents.is_empty() {
+        let reps: BTreeSet<_> = selection
+            .layout
+            .representatives(&paths, 32)
+            .into_iter()
+            .collect();
+        paths
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| reps.contains(p).then_some(i))
+            .collect()
+    } else {
+        Vec::new()
+    };
     // Never reuse a ranking from incomplete parses, which can differ across
     // attempts even for identical bytes. Failed files are omitted and retried
     // on every request; their current disposition is part of the input key.
     let key = if incomplete == 0 && opts.max_tokens <= CACHED_TOKEN_LIMIT {
-        rank_key(root, dir, opts.max_files, &inputs, &focus, &notes)
+        rank_key(
+            root,
+            dir,
+            opts.max_files,
+            &inputs,
+            &focus,
+            &architecture,
+            &notes,
+        )
     } else {
         None
     };
@@ -370,6 +402,7 @@ pub fn codebase_map_mode(
                 &names,
                 &slashed,
                 &focus,
+                &architecture,
                 notes,
                 if key.is_some() {
                     CACHED_TOKEN_LIMIT
@@ -415,6 +448,8 @@ pub fn codebase_map_mode(
         enriched
     });
     let plan = enriched.as_ref().unwrap_or(&plan);
+    #[cfg(test)]
+    rank_bench_tests::capture(plan, &slashed, &names);
     let semantic_header = semantic.as_ref().map(|result| {
         let mut header = result.status.clone();
         header.push_str(&evidence::summarize(
@@ -507,21 +542,21 @@ impl Focus {
             unmatched: Vec::new(),
         };
         for raw in focus {
-            let f = raw.trim();
-            let f = f.strip_prefix("./").unwrap_or(f).trim_end_matches('/');
+            let f = selection::normalize_focus(raw);
             if f.is_empty() {
                 continue;
             }
-            let before = out.files.len();
             let under = format!("{f}/");
-            out.files.extend(
-                paths
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| *p == f || p.starts_with(&under))
-                    .map(|(i, _)| i),
-            );
-            if out.files.len() > before {
+            let mut matched = false;
+            for (i, _) in paths
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| *p == f || p.starts_with(&under))
+            {
+                matched = true;
+                out.files.insert(i);
+            }
+            if matched {
                 continue;
             }
             if mentions::is_token(f) {
@@ -3130,6 +3165,167 @@ mod tests {
     }
 
     #[test]
+    fn path_focus_survives_both_file_cutoffs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..20 {
+            write(
+                root,
+                &format!("a{i:02}.rs"),
+                &format!("pub fn shallow_{i}() {{}}\n"),
+            );
+        }
+        write(
+            root,
+            "z/deep/module/target.rs",
+            "pub fn intended_entrypoint() {}\n",
+        );
+        let mut options = opts(800);
+        options.max_files = 1;
+        options.focus = vec!["z/deep/module/target.rs".into()];
+        let out = map(root, &options);
+        assert!(out.contains("z/deep/module/target.rs"), "{out}");
+        assert!(out.contains("intended_entrypoint"), "{out}");
+        assert!(out.contains("reserved for focus"), "{out}");
+        assert!(!out.contains("shallow_"), "{out}");
+        assert!(!out.contains("matched no file"), "{out}");
+    }
+
+    #[test]
+    fn exact_file_focus_precedes_directory_focus_with_deterministic_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..20 {
+            write(
+                root,
+                &format!("a/{i:02}.rs"),
+                &format!("pub fn choice_{i}() {{}}\n"),
+            );
+        }
+        write(root, "z/second.rs", "pub fn second_focus() {}\n");
+        write(root, "z/first.rs", "pub fn first_focus() {}\n");
+        let mut options = opts(1000);
+        options.max_files = 1;
+        options.focus = vec!["a".into(), "z/second.rs".into(), "z/first.rs".into()];
+        let out = map(root, &options);
+        assert!(out.contains("first_focus"), "{out}");
+        assert!(!out.contains("second_focus"), "{out}");
+        assert!(!out.contains("choice_"), "{out}");
+        assert!(out.contains("focused source files omitted"), "{out}");
+        options.focus.reverse();
+        let reordered = map(root, &options);
+        assert!(reordered.contains("first_focus"), "{reordered}");
+    }
+
+    #[test]
+    fn targeted_focus_keeps_ignore_and_scope_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..20 {
+            write(root, &format!("src/a{i:02}.rs"), "pub fn allowed() {}\n");
+        }
+        write(root, ".gitignore", "src/hidden/\n");
+        write(root, "src/hidden/secret.rs", "pub fn ignored_target() {}\n");
+        write(root, "outside.rs", "pub fn outside_target() {}\n");
+        let cache = ParseCache::default();
+        let mut options = opts(1000);
+        options.max_files = 1;
+        options.focus = vec![
+            "src/hidden/secret.rs".into(),
+            "outside.rs".into(),
+            "src/../outside.rs".into(),
+        ];
+        let out = codebase_map(root, &root.join("src"), &cache, &options);
+        assert!(out.contains("allowed"), "{out}");
+        assert!(!out.contains("ignored_target"), "{out}");
+        assert!(!out.contains("outside_target"), "{out}");
+        assert!(out.contains("matched no file"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn targeted_focus_never_follows_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let external = tempfile::tempdir().unwrap();
+        write(external.path(), "secret.rs", "pub fn outside_secret() {}\n");
+        for i in 0..20 {
+            write(root, &format!("a{i:02}.rs"), "pub fn inside() {}\n");
+        }
+        std::os::unix::fs::symlink(external.path(), root.join("z")).unwrap();
+        let mut options = opts(800);
+        options.max_files = 1;
+        options.focus = vec!["z/secret.rs".into()];
+        let out = map(root, &options);
+        assert!(!out.contains("outside_secret"), "{out}");
+        assert!(out.contains("inside"), "{out}");
+    }
+
+    #[test]
+    fn focused_directory_with_unicode_and_duplicate_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..20 {
+            write(root, &format!("a{i:02}.rs"), "pub fn filler() {}\n");
+        }
+        write(root, "z/tiếng việt/file.rs", "pub fn deep_focus() {}\n");
+        let mut options = opts(900);
+        options.max_files = 1;
+        options.focus = vec!["z/tiếng việt".into(), "./z/tiếng việt/file.rs/".into()];
+        let out = map(root, &options);
+        assert!(out.contains("deep_focus"), "{out}");
+        assert!(!out.contains("matched no file"), "{out}");
+    }
+
+    #[test]
+    fn truncated_multi_package_map_keeps_entrypoint_representatives() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Cargo.toml", "[workspace]\n");
+        write(root, "a_pkg/Cargo.toml", "[package]\nname='a'\n");
+        write(root, "z/deep/pkg/Cargo.toml", "[package]\nname='z'\n");
+        for i in 0..20 {
+            write(
+                root,
+                &format!("filler{i:02}.rs"),
+                &format!("pub fn filler_{i}() {{}}"),
+            );
+        }
+        write(root, "a_pkg/src/lib.rs", "pub fn package_a_entry() {}\n");
+        write(
+            root,
+            "z/deep/pkg/src/lib.rs",
+            "pub fn package_z_entry() {}\n",
+        );
+        let mut options = opts(1800);
+        options.max_files = 8;
+        let out = map(root, &options);
+        assert!(out.contains("package_a_entry"), "{out}");
+        assert!(out.contains("package_z_entry"), "{out}");
+        assert!(out.contains("package/module representatives"), "{out}");
+    }
+
+    #[test]
+    fn manifest_membership_changes_the_rank_key_not_source_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "a/src/lib.rs", "pub fn api_a() {}\n");
+        write(root, "b/src/lib.rs", "pub fn api_b() {}\n");
+        write(root, "a/Cargo.toml", "[package]\nname='a'\n");
+        let cache = ParseCache::default();
+        let opts = opts(2000);
+        let initial = codebase_map(root, root, &cache, &opts);
+        assert_eq!(cache.map_stats(), (0, 1));
+        write(root, "b/Cargo.toml", "[package]\nname='b'\n");
+        let changed = codebase_map(root, root, &cache, &opts);
+        assert_eq!(cache.map_stats(), (0, 2));
+        assert_eq!(changed, map(root, &opts));
+        fs::remove_file(root.join("b/Cargo.toml")).unwrap();
+        assert_eq!(initial, codebase_map(root, root, &cache, &opts));
+        assert_eq!(cache.map_stats(), (1, 2));
+    }
+
+    #[test]
     fn a_large_tree_is_mapped_from_its_shallowest_files() {
         let files: Vec<PathBuf> = [
             "src/arch/a/x.c",
@@ -3395,3 +3591,7 @@ mod tests {
 #[cfg(test)]
 #[path = "map_quality_tests.rs"]
 mod quality_tests;
+
+#[cfg(test)]
+#[path = "map_rank_bench_tests.rs"]
+mod rank_bench_tests;

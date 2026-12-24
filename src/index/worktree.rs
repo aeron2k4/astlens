@@ -34,6 +34,14 @@ impl WorktreeRoot {
     }
 
     pub(crate) fn open(&self, relative: &Path) -> Option<File> {
+        let file = self.open_for_verified_read(relative)?;
+        file.metadata().ok()?.is_file().then_some(file)
+    }
+
+    /// For callers that immediately validate regular-file metadata on the
+    /// opened handle (before reading any bytes). Avoid issuing the same
+    /// metadata syscall twice. Path confinement is identical to `open`.
+    pub(crate) fn open_for_verified_read(&self, relative: &Path) -> Option<File> {
         // Git output must describe a real relative path beneath this scope.
         // In particular, an absolute path must not override Path::join.
         if relative.as_os_str().is_empty()
@@ -43,8 +51,7 @@ impl WorktreeRoot {
         {
             return None;
         }
-        let file = self.open_relative(relative)?;
-        file.metadata().ok()?.is_file().then_some(file)
+        self.open_relative(relative)
     }
 
     #[cfg(unix)]

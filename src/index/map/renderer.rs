@@ -69,7 +69,7 @@ impl Renderer<'_> {
             range
                 .map(|i| {
                     let path = self.root.join(&paths[wanted[i] as usize]);
-                    let source = self.access.open(&path)?;
+                    let source = self.access.open_for_verified_read(&path)?;
                     self.cache.get_verified(&path, source).ok().filter(|file| {
                         content_digest(file.source.as_bytes()) == self.digests[wanted[i] as usize]
                     })
@@ -97,22 +97,29 @@ impl Renderer<'_> {
             })
             .collect();
 
-        let fits = |n: usize| estimate_tokens(&self.render(&picked[..n], &files)) <= max_tokens;
-        let (mut lo, mut hi) = (0, picked.len());
-        if fits(hi) {
-            lo = hi;
+        // Reuse the last fitting rendering instead of assembling the same
+        // signatures/footer again once the search finishes.
+        let render = |n: usize| self.render(&picked[..n], &files);
+        let mut lo = 0;
+        let mut hi = picked.len();
+        let all = render(hi);
+        let mut text = if estimate_tokens(&all) <= max_tokens {
+            all
         } else {
+            let mut best = None;
             // `lo` always fits (or is 0), `hi` never does.
             while hi - lo > 1 {
                 let mid = lo + (hi - lo) / 2;
-                if fits(mid) {
+                let rendered = render(mid);
+                if estimate_tokens(&rendered) <= max_tokens {
                     lo = mid;
+                    best = Some(rendered);
                 } else {
                     hi = mid;
                 }
             }
-        }
-        let mut text = self.render(&picked[..lo], &files);
+            best.unwrap_or_else(|| render(0))
+        };
         let max_bytes = max_tokens.saturating_mul(4);
         if text.len() > max_bytes {
             let mut cut = max_bytes;

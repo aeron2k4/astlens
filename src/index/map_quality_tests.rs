@@ -93,7 +93,7 @@ fn semantic_map_ast_baseline() {
         );
     }
     let focus = Focus::resolve(&["src/app.rs".into()], &slashed);
-    let ranked = || build_rank_plan(&names, &slashed, &focus, String::new(), 2000);
+    let ranked = || build_rank_plan(&names, &slashed, &focus, &[], String::new(), 2000);
     let first = ranked();
     let order = |plan: &RankPlan| {
         plan.candidates
@@ -163,7 +163,7 @@ fn verified_definition_sampling_improves_focused_fixture() {
         (f, s)
     };
     let focus = Focus::resolve(&["src/app.rs".into()], &paths);
-    let ast = build_rank_plan(&names, &paths, &focus, String::new(), 2000);
+    let ast = build_rank_plan(&names, &paths, &focus, &[], String::new(), 2000);
     let mut evidence = Evidence::default();
     let (entry, entry_symbol) = find("src/main.rs", 6);
     let (app, app_symbol) = find("src/app.rs", 4);
