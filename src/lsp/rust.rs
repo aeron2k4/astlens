@@ -15,6 +15,7 @@ use super::position::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -31,6 +32,9 @@ const MAX_SESSION_TIME: Duration = Duration::from_secs(5);
 // Park the passive warmup instead, leaving the next map a full query budget.
 const MIN_QUERY_WINDOW: Duration = Duration::from_millis(750);
 const MAX_SOURCE_BYTES: usize = 512 * 1024;
+// Match the map sampler's file budget; at most 4 MiB of source text is
+// synchronized across the idle lease. No semantic answers are retained.
+const MAX_OPEN_DOCUMENTS: usize = 8;
 const MAX_DEFINITIONS: usize = 64;
 const MAX_URI_BYTES: usize = 16 * 1024;
 
@@ -342,17 +346,59 @@ struct OpenDocument {
     digest: [u8; 32],
 }
 
+#[derive(Default)]
+struct OpenDocuments(VecDeque<OpenDocument>);
+
+impl OpenDocuments {
+    /// Reuse only exactly identical bytes, with LRU ordering.
+    fn touch(&mut self, uri: &str, digest: [u8; 32]) -> bool {
+        let Some(index) = self
+            .0
+            .iter()
+            .position(|doc| doc.uri == uri && doc.digest == digest)
+        else {
+            return false;
+        };
+        let doc = self.0.remove(index).expect("known document index");
+        self.0.push_back(doc);
+        true
+    }
+
+    /// If the URI changed, close the old snapshot, not an unrelated file.
+    /// Otherwise evict the least-recently-used document at the fixed limit.
+    fn evict_for(&mut self, uri: &str) -> Option<OpenDocument> {
+        if let Some(index) = self.0.iter().position(|doc| doc.uri == uri) {
+            self.0.remove(index)
+        } else if self.0.len() >= MAX_OPEN_DOCUMENTS {
+            self.0.pop_front()
+        } else {
+            None
+        }
+    }
+
+    fn push(&mut self, doc: OpenDocument) {
+        debug_assert!(self.0.len() < MAX_OPEN_DOCUMENTS);
+        self.0.push_back(doc);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// One owned analyzer process. At most one session is permitted globally
-/// (active or retained by a bounded idle slot), and at most one document is
-/// synchronized at a time. RustLease starts a fresh deadline and query count
-/// per request; there is no semantic result cache.
+/// (active or retained by a bounded idle slot). Up to eight exact document
+/// snapshots may remain open while the complete corpus identity matches.
+/// RustLease starts a fresh deadline and query count per request; there is
+/// no semantic result cache.
 pub struct RustSession {
     // Drop the process owner before releasing the global concurrency permit.
     client: Client,
     _permit: SessionPermit,
     root: PathBuf,
     encoding: PositionEncoding,
-    open: Option<OpenDocument>,
+    open: OpenDocuments,
+    check_ready_on_query: bool,
     pending_since: Option<Instant>,
     deadline: Instant,
     definitions: usize,
@@ -409,7 +455,8 @@ impl RustSession {
             _permit: permit,
             root: config.root,
             encoding,
-            open: None,
+            open: OpenDocuments::default(),
+            check_ready_on_query: true,
             pending_since: None,
             deadline,
             definitions: 0,
@@ -420,13 +467,18 @@ impl RustSession {
         self.client.is_closed()
     }
 
-    fn close_document(&mut self, deadline: Instant) -> Result<(), AdapterError> {
-        if let Some(doc) = self.open.take() {
-            self.client.document(
-                DocumentNotification::DidClose,
-                json!({"textDocument": {"uri": doc.uri}}),
-                remaining(deadline)?,
-            )?;
+    fn close_document(&mut self, doc: OpenDocument, deadline: Instant) -> Result<(), AdapterError> {
+        self.client.document(
+            DocumentNotification::DidClose,
+            json!({"textDocument": {"uri": doc.uri}}),
+            remaining(deadline)?,
+        )?;
+        Ok(())
+    }
+
+    fn close_documents(&mut self, deadline: Instant) -> Result<(), AdapterError> {
+        while let Some(doc) = self.open.0.pop_front() {
+            self.close_document(doc, deadline)?;
         }
         Ok(())
     }
@@ -438,14 +490,12 @@ impl RustSession {
         deadline: Instant,
     ) -> Result<bool, AdapterError> {
         let digest: [u8; 32] = Sha256::digest(source.as_bytes()).into();
-        if self
-            .open
-            .as_ref()
-            .is_some_and(|doc| doc.uri == uri && doc.digest == digest)
-        {
+        if self.open.touch(uri, digest) {
             return Ok(false);
         }
-        self.close_document(deadline)?;
+        if let Some(doc) = self.open.evict_for(uri) {
+            self.close_document(doc, deadline)?;
+        }
         self.client.document(
             DocumentNotification::DidOpen,
             json!({"textDocument": {
@@ -453,7 +503,7 @@ impl RustSession {
             }}),
             remaining(deadline)?,
         )?;
-        self.open = Some(OpenDocument {
+        self.open.push(OpenDocument {
             uri: uri.to_owned(),
             digest,
         });
@@ -492,7 +542,10 @@ impl RustSession {
             .ok_or(AdapterError::InvalidWorkspace)?;
         workspace_file_uri(&self.root, &uri).ok_or(AdapterError::InvalidWorkspace)?;
 
-        if self.sync_document(&uri, source, deadline)? {
+        if self.sync_document(&uri, source, deadline)? || self.check_ready_on_query {
+            // Even unchanged open documents require a fresh readiness poll
+            // at the start of each lease to drain queued status changes.
+            self.check_ready_on_query = false;
             // Initialize acknowledgement is not workspace index readiness.
             // Keep the same pending timestamp until the server has actually
             // settled, even when a subsequent request changes focus.
@@ -524,7 +577,7 @@ impl RustSession {
     /// delegates forced termination to the owned transport.
     pub fn shutdown(mut self, deadline: Instant) -> Result<(), AdapterError> {
         let deadline = self.deadline.min(deadline);
-        self.close_document(deadline)?;
+        self.close_documents(deadline)?;
         self.client.shutdown(remaining(deadline)?)?;
         Ok(())
     }
@@ -533,6 +586,40 @@ impl RustSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_documents_reuse_exact_bytes_and_evict_lru() {
+        let mut open = OpenDocuments::default();
+        for i in 0..MAX_OPEN_DOCUMENTS {
+            let uri = format!("file:///file{i}.rs");
+            assert!(open.evict_for(&uri).is_none());
+            open.push(OpenDocument {
+                uri,
+                digest: [i as u8; 32],
+            });
+        }
+        assert!(open.touch("file:///file0.rs", [0; 32]));
+        assert!(!open.touch("file:///file0.rs", [99; 32]));
+        let evicted = open.evict_for("file:///new.rs").unwrap();
+        assert_eq!(evicted.uri, "file:///file1.rs");
+        open.push(OpenDocument {
+            uri: "file:///new.rs".into(),
+            digest: [17; 32],
+        });
+        assert_eq!(open.0.len(), MAX_OPEN_DOCUMENTS);
+
+        // A same-length rewrite must replace the matching URI even when it
+        // is not the oldest; never reuse the old digest or evict twice.
+        let replaced = open.evict_for("file:///file0.rs").unwrap();
+        assert_eq!(replaced.digest, [0; 32]);
+        open.push(OpenDocument {
+            uri: replaced.uri,
+            digest: [99; 32],
+        });
+        assert!(!open.touch("file:///file0.rs", [0; 32]));
+        assert!(open.touch("file:///file0.rs", [99; 32]));
+        assert_eq!(open.0.len(), MAX_OPEN_DOCUMENTS);
+    }
 
     #[test]
     fn priming_is_bounded_and_build_execution_stays_disabled() {

@@ -339,8 +339,12 @@ AST fallback (`warming`) without issuing an unready definition query. An
 eligible analyzer can continue indexing during that same bounded idle period;
 the next request must verify readiness and the key again. No repeated probes
 or extra semantic requests are sent automatically.
-No semantic edges are cached across calls. The analyzer's index is not a
-transactional snapshot of external dependencies.
+A matching idle analyzer may keep up to eight synchronized source documents
+(512 KiB each, at most 4 MiB of source text). Every reused workspace key and
+document content digest is checked, readiness is polled before a new map's
+first query, and definition answers are requested fresh. No semantic edges
+are cached across calls. The analyzer's index is not a transactional snapshot
+of external dependencies.
 Missing, busy, unsupported, timed-out or ambiguous LSP
 results fall back to AST candidates; the default output and AST cache are
 unchanged. No LSP edits or arbitrary server commands are applied. Use only on

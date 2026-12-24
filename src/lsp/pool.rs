@@ -359,9 +359,10 @@ fn idle_expiry(now: Instant, pending_since: Option<Instant>) -> Option<Instant> 
 }
 
 fn idle_document_valid(open: bool, pending: bool) -> bool {
-    // Healthy idle sessions have closed documents. Only warming can park
-    // one open snapshot, and the next query rechecks URI and source digest.
-    open == pending
+    // A warming session must retain its synchronized document. Healthy
+    // sessions may keep bounded exact snapshots: the retained corpus key
+    // is verified at every checkout, and every source digest is rechecked.
+    !pending || open
 }
 
 /// A fresh per-request query budget and deadline over either a new or
@@ -402,12 +403,13 @@ impl RustLease {
             if entry.matches(key.as_ref(), Instant::now())
                 && !entry.session.is_closed()
                 && idle_document_valid(
-                    entry.session.open.is_some(),
+                    !entry.session.open.is_empty(),
                     entry.session.pending_since.is_some(),
                 )
             {
                 entry.session.deadline = deadline;
                 entry.session.definitions = 0;
+                entry.session.check_ready_on_query = true;
                 let state = if entry.session.pending_since.is_some() {
                     LeaseState::Warming
                 } else {
@@ -475,7 +477,8 @@ impl RustLease {
         // for cleanup/revalidation after the query deadline has elapsed.
         match state {
             LeaseState::Healthy => {
-                session.close_document(deadline)?;
+                // Keep the bounded synchronized snapshots, but settle any
+                // queued state before parking a healthy process.
                 session
                     .client
                     .wait_for_rust_analyzer_ready(remaining(deadline)?)?;
@@ -485,7 +488,7 @@ impl RustLease {
                 // could restart indexing; preserve the pending document and
                 // let the next lease poll readiness. Any failed identity
                 // check below still drops the entire process.
-                if session.pending_since.is_none() || session.open.is_none() {
+                if session.pending_since.is_none() || session.open.is_empty() {
                     return Ok(());
                 }
             }
@@ -496,7 +499,7 @@ impl RustLease {
         let current = retention_key(&config, &server, corpus, deadline);
         if current.as_ref() == Some(&key)
             && !session.is_closed()
-            && idle_document_valid(session.open.is_some(), session.pending_since.is_some())
+            && idle_document_valid(!session.open.is_empty(), session.pending_since.is_some())
             && let Some(expires) = idle_expiry(Instant::now(), session.pending_since)
         {
             IDLE.put(
@@ -575,7 +578,7 @@ mod tests {
     fn pending_document_requires_pending_state_and_has_fixed_expiry() {
         assert!(idle_document_valid(true, true));
         assert!(idle_document_valid(false, false));
-        assert!(!idle_document_valid(true, false));
+        assert!(idle_document_valid(true, false));
         assert!(!idle_document_valid(false, true));
         let now = Instant::now();
         let later = now + Duration::from_secs(10);
@@ -614,6 +617,22 @@ mod tests {
         assert!(added != changed);
         fs::write(&config.program, b"server-v2").unwrap();
         assert!(changed != key(&config, &server, Some([0; 32])).unwrap());
+    }
+
+    #[test]
+    fn same_length_rewrite_with_restored_mtime_invalidates_retention() {
+        let (_temp, config, server) = configured();
+        let before = key(&config, &server, Some([0; 32])).unwrap();
+        let modified = fs::metadata(&config.program).unwrap().modified().unwrap();
+        fs::write(&config.program, b"server-v2").unwrap();
+        File::options()
+            .write(true)
+            .open(&config.program)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let after = key(&config, &server, Some([0; 32])).unwrap();
+        assert_ne!(before.digest, after.digest);
     }
 
     #[test]
