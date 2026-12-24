@@ -372,6 +372,7 @@ impl WorkspaceResolver {
         let mut args = [
             "metadata",
             "--offline",
+            "--locked",
             "--no-deps",
             "--format-version",
             "1",
