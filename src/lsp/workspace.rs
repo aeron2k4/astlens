@@ -12,16 +12,16 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::atomic::Ordering;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_INVENTORY_ENTRIES: usize = 32_768;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_META_DEPTH: usize = 64;
 
 /// The caller explicitly approves these paths and trusts the binaries and
@@ -42,7 +42,7 @@ impl MetadataToolchain {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, PartialEq, Eq)]
 struct ExecutionSnapshot {
     manifests: BTreeSet<PathBuf>,
@@ -51,7 +51,7 @@ struct ExecutionSnapshot {
     rustc_identity: [u8; 32],
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn abort_if_cancelled(cancelled: &AtomicBool) -> Result<(), ResolveError> {
     if cancelled.load(Ordering::Acquire) {
         Err(ResolveError::Cancelled)
@@ -60,7 +60,7 @@ fn abort_if_cancelled(cancelled: &AtomicBool) -> Result<(), ResolveError> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn reject_existing(path: &Path) -> Result<(), ResolveError> {
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -68,7 +68,7 @@ fn reject_existing(path: &Path) -> Result<(), ResolveError> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn executable_identity(path: &Path, cancelled: &AtomicBool) -> Result<[u8; 32], ResolveError> {
     let canonical = canonical_existing(path, false)?;
     let root = WorktreeRoot::new(canonical.parent().ok_or(ResolveError::InvalidPath)?)
@@ -407,18 +407,18 @@ impl WorkspaceResolver {
     ) -> Result<ResolvedWorkspace, ResolveError> {
         // Until a Windows Job Object or equivalent is implemented, refuse to
         // launch rather than leave an uncontrolled Cargo subprocess tree.
-        #[cfg(not(unix))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (source, &toolchain.rustc, &toolchain.cargo_home, cancelled);
             Err(ResolveError::Unsupported)
         }
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             self.resolve_with(source, toolchain, cancelled, run_metadata)
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn execution_snapshot(
         &self,
         toolchain: &MetadataToolchain,
@@ -510,7 +510,7 @@ impl WorkspaceResolver {
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn resolve_with(
         &self,
         source: &Path,
@@ -741,13 +741,13 @@ impl WorkspaceResolver {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 static METADATA_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct MetadataPermit;
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl MetadataPermit {
     fn acquire() -> Result<Self, ResolveError> {
         METADATA_ACTIVE
@@ -757,20 +757,20 @@ impl MetadataPermit {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for MetadataPermit {
     fn drop(&mut self) {
         METADATA_ACTIVE.store(false, Ordering::Release);
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct MetadataChild {
     child: Option<std::process::Child>,
     permit: Option<MetadataPermit>,
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for MetadataChild {
     fn drop(&mut self) {
         let Some(mut child) = self.child.take() else {
@@ -800,7 +800,7 @@ impl Drop for MetadataChild {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_metadata(
     plan: &MetadataPlan,
     toolchain: &MetadataToolchain,
@@ -871,13 +871,26 @@ fn run_metadata(
         // Reap only after EOF so timeout/non-cooperative descendants holding
         // the pipe can still be signalled as a group before leader PID reuse.
         if eof {
-            let status = owned
-                .child
-                .as_mut()
-                .ok_or(ResolveError::Execution)?
-                .try_wait()
-                .map_err(|_| ResolveError::Execution)?;
-            if let Some(status) = status {
+            use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+            let child = owned.child.as_mut().ok_or(ResolveError::Execution)?;
+            let pid = i32::try_from(child.id())
+                .ok()
+                .and_then(Pid::from_raw)
+                .filter(|pid| *pid != Pid::INIT)
+                .ok_or(ResolveError::Execution)?;
+            let exited = waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            )
+            .map_err(|_| ResolveError::Execution)?;
+            if exited.is_some() {
+                // Retain the exited group leader's PID until group cleanup;
+                // descendants may have closed stdout yet still be running.
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                let status = child
+                    .try_wait()
+                    .map_err(|_| ResolveError::Execution)?
+                    .ok_or(ResolveError::Execution)?;
                 owned.child = None;
                 abort_if_cancelled(cancelled)?;
                 return if status.success() {
@@ -949,7 +962,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn fake_toolchain(f: &Fixture) -> MetadataToolchain {
         let directory = f.root.parent().unwrap();
         let rustc = directory.join("rustc");
@@ -959,7 +972,7 @@ mod tests {
         MetadataToolchain::new(rustc, home).unwrap()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn checked_exchange_rejects_same_size_manifest_mutation_and_new_members() {
         let f = Fixture::new();
@@ -1004,7 +1017,7 @@ mod tests {
         assert_eq!(changed, Err(ResolveError::Changed));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn checked_exchange_refuses_uninterpreted_config_before_launch() {
         let f = Fixture::new();
@@ -1024,7 +1037,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn bounded_process_rejects_oversized_output_and_timeout() {
         use std::os::unix::fs::PermissionsExt;
@@ -1057,6 +1070,42 @@ mod tests {
         assert_eq!(
             run_metadata(&plan, &toolchain, &cancelled),
             Err(ResolveError::Cancelled)
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires explicit approved toolchain and pinned disposable workspace"]
+    fn live_bounded_workspace_resolver() {
+        let root = std::fs::canonicalize(
+            std::env::var_os("ASTLENS_METADATA_CORPUS").expect("ASTLENS_METADATA_CORPUS"),
+        )
+        .unwrap();
+        let source = root
+            .join(std::env::var_os("ASTLENS_METADATA_SOURCE").expect("ASTLENS_METADATA_SOURCE"));
+        let cargo = PathBuf::from(
+            std::env::var_os("ASTLENS_METADATA_CARGO").expect("ASTLENS_METADATA_CARGO"),
+        );
+        let rustc = PathBuf::from(
+            std::env::var_os("ASTLENS_METADATA_RUSTC").expect("ASTLENS_METADATA_RUSTC"),
+        );
+        let home = std::fs::canonicalize(
+            std::env::var_os("ASTLENS_METADATA_HOME").expect("ASTLENS_METADATA_HOME"),
+        )
+        .unwrap();
+        let resolver = WorkspaceResolver::new(root.clone(), root.clone(), cargo).unwrap();
+        let tools = MetadataToolchain::new(rustc, home).unwrap();
+        let t = Instant::now();
+        let result = resolver
+            .resolve(&source, &tools, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(result.workspace_root, root);
+        assert!(result.manifests.len() > 1);
+        println!(
+            "METADATA_BENCH manifests={} dependencies={} ms={:.2}",
+            result.manifests.len(),
+            result.dependency_manifests.len(),
+            t.elapsed().as_secs_f64() * 1000.0
         );
     }
 
@@ -1181,7 +1230,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn rejects_unrepresentable_file_uri() {
         use std::os::unix::ffi::OsStringExt;
@@ -1194,7 +1243,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn rejects_even_internal_aliases() {
         use std::os::unix::fs::symlink;
