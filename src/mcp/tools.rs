@@ -61,9 +61,22 @@ const UNSEARCHED_NOTE: &str = "… not searched: hidden files, non-UTF-8 files, 
 #[derive(Clone)]
 struct RootState {
     path: PathBuf,
+    revision: u64,
     /// False only when defaulted to `current_dir()` without CLI arg,
     /// `ASTLENS_ROOT`, or MCP `roots/list`.
     explicit: bool,
+}
+
+impl RootState {
+    fn update(&mut self, path: PathBuf, explicit: bool) -> bool {
+        let changed = self.path != path || self.explicit != explicit;
+        if changed {
+            self.revision = self.revision.checked_add(1).expect("workspace root revision exhausted");
+            self.path = path;
+            self.explicit = explicit;
+        }
+        changed
+    }
 }
 
 struct WatchedRootFile {
@@ -96,6 +109,7 @@ impl Workspace {
         Ok(Workspace {
             root: std::sync::RwLock::new(RootState {
                 path: root,
+                revision: 0,
                 explicit: true,
             }),
             allows_client_roots: false,
@@ -208,9 +222,7 @@ impl Workspace {
                 .root
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let changed = state.path != wf.initial_root;
-            state.path = wf.initial_root.clone();
-            state.explicit = false;
+            let changed = state.update(wf.initial_root.clone(), false);
             drop(state);
             if changed {
                 crate::lsp::rust::clear_idle_session();
@@ -228,9 +240,7 @@ impl Workspace {
             .root
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = state.path != canonical;
-        state.path = canonical.clone();
-        state.explicit = true;
+        let changed = state.update(canonical.clone(), true);
         drop(state);
         if changed {
             crate::lsp::rust::clear_idle_session();
@@ -275,9 +285,7 @@ impl Workspace {
             .root
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = state.path != canonical;
-        state.path = canonical.clone();
-        state.explicit = true;
+        let changed = state.update(canonical.clone(), true);
         drop(state);
         if changed {
             crate::lsp::rust::clear_idle_session();
@@ -1182,7 +1190,7 @@ impl Workspace {
         Ok(crate::lsp::rust::find_definition(
             &state.path,
             params,
-            || self.root() == state.path,
+            || { let now = self.root_state(); now.path == state.path && now.revision == state.revision },
         ))
     }
 
@@ -2664,6 +2672,19 @@ impl ServerHandler for AstLens {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn workspace_root_revision_rejects_aba() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let ws = Workspace::new(first.path()).unwrap();
+        let original = ws.root_state();
+        ws.set_client_root(second.path()).unwrap();
+        ws.set_client_root(first.path()).unwrap();
+        let current = ws.root_state();
+        assert_eq!(current.path, original.path);
+        assert_ne!(current.revision, original.revision);
+    }
 
     fn workspace() -> (tempfile::TempDir, Workspace) {
         let dir = tempfile::tempdir().unwrap();

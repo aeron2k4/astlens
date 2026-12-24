@@ -175,6 +175,33 @@ fn identifier_at(tree: &tree_sitter::Tree, byte: usize) -> Option<Range<usize>> 
         .then_some(range)
 }
 
+/// Admit only an exact declaration name or an unambiguous simple local
+/// binding. A server response that points to a call, import use or type
+/// reference is not a verified definition merely because it is an identifier.
+fn declaration_owner(tree: &tree_sitter::Tree, range: &Range<usize>) -> Option<Range<usize>> {
+    if identifier_at(tree, range.start).as_ref() != Some(range) {
+        return None;
+    }
+    let token = tree.root_node().descendant_for_byte_range(range.start, range.end)?;
+    let parent = token.parent()?;
+    let named = matches!(parent.kind(),
+        "function_item" | "function_signature_item" | "struct_item" | "enum_item"
+        | "union_item" | "trait_item" | "mod_item" | "const_item" | "static_item"
+        | "type_item" | "associated_type" | "macro_definition" | "field_declaration"
+        | "enum_variant" | "type_parameter" | "const_parameter");
+    if named && parent.child_by_field_name("name") == Some(token) {
+        return Some(parent.byte_range());
+    }
+    // Simple patterns only: a bare identifier in an arbitrary Rust pattern
+    // could denote a constant or enum variant rather than a new binding.
+    if matches!(parent.kind(), "let_declaration" | "parameter")
+        && parent.child_by_field_name("pattern") == Some(token)
+    {
+        return Some(parent.byte_range());
+    }
+    None
+}
+
 fn parse_at(
     source: &str,
     deadline: Instant,
@@ -195,6 +222,7 @@ fn endpoint(
     source: &str,
     range: Range<usize>,
     symbols: &[parser::Symbol],
+    owner: Option<Range<usize>>,
 ) -> Option<Endpoint> {
     let relative = path.strip_prefix(root).ok()?;
     let label = relative_label(root, path)?;
@@ -216,9 +244,7 @@ fn endpoint(
     let mut matching = symbols.iter().filter(|symbol| {
         symbol.kind != SymbolKind::Impl
             && symbol.name == name
-            && symbol.start_byte <= range.start
-            && range.end <= symbol.end_byte
-            && symbol.body.is_none_or(|(start, _)| range.end <= start)
+            && owner.as_ref().is_some_and(|owner| symbol.start_byte == owner.start && symbol.end_byte == owner.end)
     });
     let symbol = matching
         .next()
@@ -299,6 +325,7 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
     if !visible(root, &path) {
         return result.failure("out_of_scope");
     }
+    if remaining(query_deadline).is_err() { return result.failure("timeout"); }
     let source = match Snapshot::read(root, &path, query_deadline) {
         Ok(source) => source,
         Err(error) => return result.failure(error.code()),
@@ -318,7 +345,7 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
     let Some(token) = identifier_at(&tree, byte) else {
         return result.failure("invalid_position");
     };
-    result.source = endpoint(root, &path, &source.source, token, &[]);
+    result.source = endpoint(root, &path, &source.source, token, &[], None);
     if result.source.is_none() || !current_root() {
         return result.failure("stale");
     }
@@ -329,6 +356,12 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
     };
     result.generation = Some(lease.generation());
     result.reused = Some(lease.reused());
+    // Source eligibility may change before cold watcher creation; never
+    // submit a query based on the earlier, unchecked inventory snapshot.
+    if !current_root() || !visible(root, &path) || remaining(query_deadline).is_err() {
+        let _ = lease.finish(false, deadline);
+        return result.failure("stale");
+    }
     let outcome = lease.definition_exact(&path, &source.source, byte, query_deadline);
     let (status, target, healthy) = match outcome {
         Ok((outcome, version)) => {
@@ -341,14 +374,14 @@ fn lookup(root: &Path, p: &DefinitionParams, current_root: impl Fn() -> bool) ->
                 DefinitionOutcome::Unresolved => ("unresolved", None),
                 DefinitionOutcome::OutOfScope => ("out_of_scope", None),
             };
-            (status, endpoint, status != "stale")
+            (status, endpoint, !matches!(status, "stale" | "invalid_response" | "timeout"))
         }
         Err(error) => (error.code(), None, error == AdapterError::Warming),
     };
-    let source_fresh = source.matches(root, &path, deadline) && current_root();
+    let source_fresh = visible(root, &path) && source.matches(root, &path, deadline) && current_root();
     let target_fresh = target
         .as_ref()
-        .is_none_or(|(path, snapshot, _)| snapshot.matches(root, path, deadline));
+        .is_none_or(|(path, snapshot, _)| visible(root, path) && snapshot.matches(root, path, deadline));
     let fresh = source_fresh && target_fresh;
     let finished = lease.finish(healthy && fresh, deadline);
     if !fresh || !current_root() {
@@ -398,12 +431,12 @@ fn validate_target(
         Ok(tree) => tree,
         Err(error) => return (error.code(), None),
     };
-    if identifier_at(&tree, range.start).as_ref() != Some(&range) {
-        // A broad Location, generated token or nonidentifier is not an exact
-        // source-level definition range. Do not guess a nearby symbol.
+    let Some(owner) = declaration_owner(&tree, &range) else {
+        // Broad/generated locations or obvious reference tokens are not
+        // a verified declaration range. Do not guess a nearby symbol.
         return ("unresolved", None);
-    }
-    let Some(endpoint) = endpoint(root, &loc.path, &snapshot.source, range, &symbols) else {
+    };
+    let Some(endpoint) = endpoint(root, &loc.path, &snapshot.source, range, &symbols, Some(owner)) else {
         return ("invalid_response", None);
     };
     ("resolved", Some((loc.path, snapshot, endpoint)))
@@ -431,6 +464,21 @@ mod tests {
         }
         assert_eq!(identifier_at(&tree, start + "café".len()), None);
         assert_eq!(identifier_at(&tree, text.find('🦀').unwrap()), None);
+    }
+
+    #[test]
+    fn only_exact_declaration_tokens_are_targets() {
+        let text = "fn foo(foo: Foo) { let value = foo; bar(value); }";
+        let (tree, _) = parse_at(text, Instant::now()+Duration::from_secs(1)).unwrap();
+        assert!(declaration_owner(&tree, &(3..6)).is_some());
+        let param = text.find("foo:").unwrap();
+        assert!(declaration_owner(&tree, &(param..param+3)).is_some());
+        let type_use = text.find("Foo").unwrap();
+        assert!(declaration_owner(&tree, &(type_use..type_use+3)).is_none());
+        let call = text.find("bar").unwrap();
+        assert!(declaration_owner(&tree, &(call..call+3)).is_none());
+        let binding = text.find("value").unwrap();
+        assert!(declaration_owner(&tree, &(binding..binding+5)).is_some());
     }
 
     #[test]
