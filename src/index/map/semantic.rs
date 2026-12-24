@@ -206,7 +206,9 @@ pub(super) fn collect(corpus: SampleCorpus<'_>, focus: &Focus, plan: &RankPlan) 
         Ok(session) => session,
         Err(error) => return fallback(error.code()),
     };
-    let startup = if session.resumed_warming() {
+    let startup = if session.synchronized_edit() {
+        "retained LSP (version-confirmed edit)"
+    } else if session.resumed_warming() {
         "resumed LSP indexing"
     } else if session.reused() {
         "warm LSP"

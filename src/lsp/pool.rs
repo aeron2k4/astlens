@@ -5,7 +5,7 @@ use crate::index::{stamp::FileStamp, worktree::WorktreeRoot};
 use crate::lsp::session::{
     Reservation, SessionIdentity, SessionLimits, SessionManager, SessionState,
 };
-use crate::lsp::watch::WorkspaceWatch;
+use crate::lsp::watch::{IdleEdit, WorkspaceWatch};
 use crate::lsp::workspace::{MetadataToolchain, ResolvedWorkspace, WorkspaceResolver};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
@@ -208,11 +208,16 @@ impl Authority {
             watch: Mutex::new(watch),
         })
     }
-    fn current(&self, scope: &Path) -> bool {
+    fn config_current(&self, scope: &Path) -> bool {
         TrustedConfig::from_env(scope).ok().as_ref() == Some(&self.trusted)
             && Toolchain::from_env().ok().as_ref() == Some(&self.tools)
             && config_absent_above(&self.trusted.root)
-            && self.watch.lock().is_ok_and(|mut watch| watch.quiet())
+    }
+    fn current(&self, scope: &Path) -> bool {
+        self.config_current(scope) && self.watch.lock().is_ok_and(|mut watch| watch.quiet())
+    }
+    fn idle_edit(&self, known: &[KnownDocument]) -> IdleEdit {
+        self.watch.lock().map_or(IdleEdit::Invalid, |mut watch| watch.idle_edit(known))
     }
     fn covers_source(&self, scope: &Path, source: &Path) -> bool {
         let Ok(resolver) = WorkspaceResolver::new(
@@ -265,16 +270,19 @@ fn ensure_reaper() -> bool {
                     let service = service();
                     // Preserve lock order authority -> lifecycle.
                     if let Ok(mut authority) = service.authority.try_lock() {
+                        let state = service.manager.reap(Instant::now());
+                        // A Ready owned idle process has no in-flight reply.
+                        // Preserve its queued events for exclusive checkout
+                        // classification. Other states remain fail-closed.
                         if authority.as_ref().is_some_and(|a| {
                             a.service_epoch != service.epoch.load(Ordering::Acquire)
-                                || !a.current(&a.trusted.root)
+                                || !a.config_current(&a.trusted.root)
+                                || (state != SessionState::Ready && !a.current(&a.trusted.root))
                         }) {
                             service.manager.select(None);
                             *authority = None;
                         }
-                        if service.manager.reap(Instant::now()) == SessionState::Disabled {
-                            *authority = None;
-                        }
+                        if state == SessionState::Disabled { *authority = None; }
                     }
                 }
             })
@@ -336,6 +344,7 @@ pub struct RustLease {
     scope: PathBuf,
     reused: bool,
     resumed_warming: bool,
+    synchronized_edit: bool,
     state: LeaseState,
     resource_failed: bool,
 }
@@ -361,11 +370,78 @@ impl RustLease {
             a.service_epoch != epoch
                 || a.trusted != trusted
                 || a.tools != tools
-                || !a.current(scope)
+                || !a.config_current(scope)
                 || !a.covers_source(scope, source)
         }) {
             service.manager.select(None);
             *cached = None;
+        }
+        let mut prepared = None;
+        let mut synchronized_edit = false;
+        if let Some(authority) = cached.as_ref().cloned() {
+            let now = Instant::now();
+            if service.manager.reap(now) == SessionState::Ready {
+                // Reserve before consuming any events. No mutable access to
+                // the process, reaper or other requester can race this idle
+                // classification while the authority lock is held.
+                let mut candidate = service.manager.checkout(now, false).map_err(adapter_state)?;
+                let known = candidate.session(Instant::now()).ok_or(AdapterError::Stale)?.known_documents();
+                match authority.idle_edit(&known) {
+                    IdleEdit::Quiet => {
+                        if !candidate.is_current(Instant::now()) || !authority.current(scope) {
+                            service.manager.invalidate_if(candidate.stamp());
+                            return Err(AdapterError::Stale);
+                        }
+                        prepared = Some(candidate);
+                    }
+                    IdleEdit::Changed(path) => {
+                        let result = (|| {
+                            if !candidate.rebind_idle_for_sync(Instant::now()) {
+                                return Err(AdapterError::Stale);
+                            }
+                            let edit = candidate.session_mut(Instant::now()).ok_or(AdapterError::Stale)?
+                                .capture_idle_edit(&path, deadline)?;
+                            // Verify all queued changes after the confined
+                            // read and before touching the analyzer.
+                            if !generation_fresh(&service.manager, &candidate, ||
+                                authority.service_epoch == service.epoch.load(Ordering::Acquire)
+                                && authority.current(scope)) {
+                                return Err(AdapterError::Stale);
+                            }
+                            candidate.session_mut(Instant::now()).ok_or(AdapterError::Stale)?
+                                .apply_idle_edit(edit, deadline)?;
+                            if !generation_fresh(&service.manager, &candidate, ||
+                                authority.service_epoch == service.epoch.load(Ordering::Acquire)
+                                && authority.current(scope))
+                                || !candidate.mark_ready(Instant::now()) {
+                                return Err(AdapterError::Stale);
+                            }
+                            Ok(())
+                        })();
+                        // The consumed event cannot be forgotten. Every
+                        // failure retires this process and drops authority;
+                        // the next call must establish a fresh generation.
+                        if let Err(error) = result {
+                            service.manager.invalidate_if(candidate.stamp());
+                            drop(candidate);
+                            service.manager.select(None);
+                            *cached = None;
+                            return Err(error);
+                        }
+                        synchronized_edit = true;
+                        prepared = Some(candidate);
+                    }
+                    IdleEdit::Invalid => {
+                        service.manager.invalidate_if(candidate.stamp());
+                        drop(candidate);
+                        service.manager.select(None);
+                        *cached = None;
+                    }
+                }
+            } else if !authority.current(scope) {
+                service.manager.select(None);
+                *cached = None;
+            }
         }
         if cached.is_none() {
             if service.manager.has_slot() {
@@ -391,9 +467,9 @@ impl RustLease {
         }
         let now = Instant::now();
         let mut state = service.manager.reap(now);
-        let reused = matches!(state, SessionState::Ready | SessionState::Indexing);
-        let resumed_warming = state == SessionState::Indexing;
-        if matches!(state, SessionState::Stopped | SessionState::Stale) {
+        let reused = prepared.is_some() || matches!(state, SessionState::Ready | SessionState::Indexing);
+        let resumed_warming = prepared.is_none() && state == SessionState::Indexing;
+        if prepared.is_none() && matches!(state, SessionState::Stopped | SessionState::Stale) {
             let mut start = service.manager.start(now).map_err(adapter_state)?;
             let (config, server) = authority.server()?;
             let session = match RustSession::start_with(config, server, deadline) {
@@ -416,17 +492,15 @@ impl RustLease {
             }
             state = SessionState::Indexing;
         }
-        let mut reservation = service
-            .manager
-            .checkout(
-                Instant::now(),
-                match state {
-                    SessionState::Indexing => true,
-                    SessionState::Ready => false,
-                    other => return Err(adapter_state(other)),
-                },
-            )
-            .map_err(adapter_state)?;
+        let mut reservation = if let Some(prepared) = prepared {
+            prepared
+        } else {
+            service.manager.checkout(Instant::now(), match state {
+                SessionState::Indexing => true,
+                SessionState::Ready => false,
+                other => return Err(adapter_state(other)),
+            }).map_err(adapter_state)?
+        };
         let session = reservation
             .session_mut(Instant::now())
             .ok_or(AdapterError::Stale)?;
@@ -442,6 +516,7 @@ impl RustLease {
             scope: scope.to_owned(),
             reused,
             resumed_warming,
+            synchronized_edit,
             state: LeaseState::Warming,
             resource_failed: false,
         })
@@ -449,6 +524,8 @@ impl RustLease {
     pub fn reused(&self) -> bool {
         self.reused
     }
+    pub fn synchronized_edit(&self) -> bool { self.synchronized_edit }
+
     pub fn resumed_warming(&self) -> bool {
         self.resumed_warming
     }
