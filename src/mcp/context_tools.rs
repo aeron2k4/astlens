@@ -59,11 +59,13 @@ impl ContextOutput {
             .saturating_sub(CONTEXT_TAIL_BYTES + self.text.len())
     }
 
-    fn note(&mut self, note: String) {
+    fn note(&mut self, note: String) -> bool {
         if note.len() <= self.remaining() {
             self.text.push_str(&note);
+            true
         } else {
             self.omitted += 1;
+            false
         }
     }
 
@@ -172,7 +174,15 @@ impl Workspace {
         let mut out = ContextOutput::new(params.max_tokens);
         let mut snapshots: HashMap<PathBuf, Arc<CachedFile>> = HashMap::new();
 
+        let deadline = Instant::now() + Duration::from_secs(5);
         for (i, item) in params.items.iter().enumerate() {
+            if Instant::now() >= deadline {
+                out.note(format!(
+                    "… {} items omitted by time limit; narrow the batch\n",
+                    params.items.len() - i
+                ));
+                break;
+            }
             if out.remaining() == 0 {
                 out.omitted += params.items.len() - i;
                 break;
@@ -223,10 +233,12 @@ impl Workspace {
             if let Some(line) = item.line {
                 matches.retain(|sym| sym.start_line == line);
             }
-            if file.parsed.incomplete || file.parsed.has_errors {
-                out.note(format!(
+            if (file.parsed.incomplete || file.parsed.has_errors)
+                && !out.note(format!(
                     "… {display}: partial/error-recovered AST; matches may be incomplete\n"
-                ));
+                ))
+            {
+                continue;
             }
             if matches.is_empty() {
                 out.note(format!(
@@ -235,9 +247,9 @@ impl Workspace {
                 ));
                 continue;
             }
-            if matches.len() > 1 {
-                out.note(format!("… {display}: {name:?} has {} candidates (ambiguous); use a qualified name and declaration line\n", matches.len()));
-            }
+            if matches.len() > 1
+                && !out.note(format!("… {display}: {name:?} has {} candidates (ambiguous); use a qualified name and declaration line\n", matches.len()))
+            { continue; }
             for sym in matches.iter().take(MAX_SYMBOL_MATCHES) {
                 out.body(&path, &display, &file, sym);
             }
@@ -382,11 +394,11 @@ impl ContextOutput {
             }
             let _ = writeln!(section, "{}\t{text}", i + 1);
         }
-        if self
-            .seen
-            .insert((path.to_owned(), usize::MAX - first, usize::MAX - end))
-        {
-            self.note(section);
+        let span = (path.to_owned(), usize::MAX - first, usize::MAX - end);
+        if !self.seen.contains(&span) {
+            if self.note(section) {
+                self.seen.insert(span);
+            }
         } else {
             self.note(format!(
                 "… nearby lines already included: {display}:{line}\n"
@@ -486,7 +498,7 @@ impl Workspace {
             let mut partial = files.len() > remaining_files;
             files.truncate(remaining_files);
             for path in files {
-                if Instant::now() >= deadline {
+                if Instant::now() >= deadline - Duration::from_secs(1) {
                     partial = true;
                     break;
                 }
@@ -515,14 +527,21 @@ impl Workspace {
                         };
                         search.partial |= names.incomplete();
                         // Only retain the best limit hits, not all names in the file.
-                        let mut candidates = names
-                            .matches(query, search.kind)
-                            .map(|(offset, score, line)| (score, line, offset))
-                            .collect::<Vec<_>>();
-                        candidates.sort_unstable();
-                        search.matches += candidates.len().saturating_sub(limit);
-                        search.exact += candidates.iter().skip(limit).filter(|c| c.0 == 0).count();
-                        for (score, line, offset) in candidates.into_iter().take(limit) {
+                        let mut candidates = Vec::new();
+                        let (mut total, mut exact) = (0, 0);
+                        for (offset, score, line) in names.matches(query, search.kind) {
+                            total += 1;
+                            exact += usize::from(score == 0);
+                            let key = (score, line, offset);
+                            let at = candidates.partition_point(|c| *c <= key);
+                            if at < limit {
+                                candidates.insert(at, key);
+                                candidates.truncate(limit);
+                            }
+                        }
+                        search.matches += total - candidates.len();
+                        search.exact += exact - candidates.iter().filter(|c| c.0 == 0).count();
+                        for (score, line, offset) in candidates {
                             search.record(
                                 Candidate {
                                     path: path.clone(),
@@ -530,6 +549,11 @@ impl Workspace {
                                     score,
                                     line,
                                     offset,
+                                    identity: Some((
+                                        names.name(offset).unwrap_or_default().to_owned(),
+                                        names.parent(offset).map(str::to_owned),
+                                        names.kind_and_line(offset).expect("matching symbol").0,
+                                    )),
                                 },
                                 limit,
                             );
@@ -555,9 +579,13 @@ impl Workspace {
                         let hits: Vec<_> =
                             pattern.find_iter(raw).take(65).map(|m| m.start()).collect();
                         search.partial |= hits.len() > 64;
-                        let mut last_line = 0;
+                        let (mut last_line, mut counted_line, mut last_offset) = (0, 1, 0);
                         for offset in hits.into_iter().take(64) {
-                            let line = line_number(raw, offset);
+                            counted_line +=
+                                memchr::memchr_iter(b'\n', &raw.as_bytes()[last_offset..offset])
+                                    .count();
+                            last_offset = offset;
+                            let line = counted_line;
                             if line == last_line {
                                 continue;
                             }
@@ -589,7 +617,7 @@ impl Workspace {
                 search.matches = search.exact;
             }
             self.ensure_context_root(&state)?;
-            out.note(format!(
+            if !out.note(format!(
                 "// query {:?}: {}{} candidate(s){}\n",
                 query.query,
                 if search.partial { "at least " } else { "" },
@@ -599,10 +627,12 @@ impl Workspace {
                 } else {
                     ""
                 }
-            ));
-            if search.partial || search.skipped > 0 {
-                out.note(format!("… incomplete search (file/time/match/AST bounds; {} unreadable/oversized files); narrow scope before relying on absence\n", search.skipped));
+            )) {
+                continue;
             }
+            if (search.partial || search.skipped > 0)
+                && !out.note(format!("… incomplete search (file/time/match/AST bounds; {} unreadable/oversized files); narrow scope before relying on absence\n", search.skipped))
+            { continue; }
             if search.matches > search.best.len() {
                 out.note(format!(
                     "… {} additional candidates omitted by limit\n",
@@ -610,6 +640,10 @@ impl Workspace {
                 ));
             }
             for candidate in search.best {
+                if Instant::now() >= deadline {
+                    out.note("… candidate body omitted by time limit; narrow scope\n".to_owned());
+                    continue;
+                }
                 if out.remaining() == 0 {
                     out.omitted += 1;
                     continue;
@@ -646,8 +680,10 @@ impl Workspace {
                             .min_by_key(|s| s.end_byte - s.start_byte),
                     };
                     if let Some(sym) = selected {
-                        if file.parsed.incomplete || file.parsed.has_errors {
-                            out.note(format!("… {display}: partial/error-recovered AST\n"));
+                        if (file.parsed.incomplete || file.parsed.has_errors)
+                            && !out.note(format!("… {display}: partial/error-recovered AST\n"))
+                        {
+                            continue;
                         }
                         let included = out.body(&candidate.path, &display, file, sym);
                         if params.include_references && included {
