@@ -32,6 +32,7 @@ pub(super) fn build_rank_plan(
     names: &[Arc<SymbolNames>],
     slashed: &[String],
     focus: &Focus,
+    architecture: &[usize],
     mut notes: String,
     max_tokens: usize,
 ) -> RankPlan {
@@ -51,9 +52,35 @@ pub(super) fn build_rank_plan(
             );
         }
     }
-    let personal = personalization(names.len(), &focus_files);
+    let mut personal = personalization(names.len(), &focus_files);
+    // A small, normalized prior ensures package roots and entrypoint modules
+    // have some ranking mass even when no other file references their names.
+    // It is separate from the syntax graph and does not create call edges.
+    if focus_files.is_empty() && !architecture.is_empty() {
+        const ARCH_SHARE: f64 = 0.10;
+        for p in &mut personal {
+            *p *= 1.0 - ARCH_SHARE;
+        }
+        let each = ARCH_SHARE / architecture.len() as f64;
+        for &f in architecture {
+            personal[f] += each;
+        }
+    }
     let ranks = graph.rank(&personal);
     let mut candidates = graph.score_symbols(names, &ranks, &tests, &focus_files);
+    if focus_files.is_empty() {
+        for c in &mut candidates {
+            let f = c.file as usize;
+            let s = c.symbol as usize;
+            if architecture.binary_search(&f).is_ok()
+                && names[f].parent(s).is_none()
+                && (names[f].reach(s) == crate::index::names::Reach::Public
+                    || names[f].name(s) == Some("main"))
+            {
+                c.score += 0.02 * ranks[f];
+            }
+        }
+    }
     let order = |a: &Candidate, b: &Candidate| candidate_order(slashed, a, b);
     let most = (max_tokens / MIN_LINE_TOKENS + 1).min(candidates.len());
     if candidates.len() > most && most > 0 {
@@ -82,4 +109,44 @@ pub(super) fn candidate_order(
         .then_with(|| slashed[a.file as usize].cmp(&slashed[b.file as usize]))
         .then(a.line.cmp(&b.line))
         .then(a.symbol.cmp(&b.symbol))
+}
+
+#[cfg(test)]
+mod architecture_tests {
+    use super::*;
+    use crate::ast::parser::{Lang, parse_source};
+
+    #[test]
+    fn architectural_prior_is_normalized_and_does_not_override_focus() {
+        let paths = vec!["a/src/lib.rs".to_string(), "b/src/main.rs".to_string()];
+        let names: Vec<_> = ["pub fn api() {}", "fn main() {}"]
+            .into_iter()
+            .map(|source| {
+                Arc::new(SymbolNames::new(
+                    &parse_source(Lang::Rust, source).unwrap(),
+                    source,
+                ))
+            })
+            .collect();
+        let unfocused = Focus::resolve(&[], &paths);
+        let base = build_rank_plan(&names, &paths, &unfocused, &[], String::new(), 1000);
+        let biased = build_rank_plan(&names, &paths, &unfocused, &[1], String::new(), 1000);
+        assert!(biased.ranks[1] > base.ranks[1]);
+        assert!((biased.ranks.iter().sum::<f64>() - 1.0).abs() < 1e-8);
+        let focus = Focus::resolve(&["a/src/lib.rs".into()], &paths);
+        let base = build_rank_plan(&names, &paths, &focus, &[], String::new(), 1000);
+        let biased = build_rank_plan(&names, &paths, &focus, &[1], String::new(), 1000);
+        assert_eq!(base.ranks, biased.ranks);
+        assert_eq!(
+            base.candidates
+                .iter()
+                .map(|c| (c.file, c.symbol, c.score))
+                .collect::<Vec<_>>(),
+            biased
+                .candidates
+                .iter()
+                .map(|c| (c.file, c.symbol, c.score))
+                .collect::<Vec<_>>()
+        );
+    }
 }

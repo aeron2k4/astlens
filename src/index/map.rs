@@ -38,6 +38,7 @@ use crate::ast::parser::{Lang, SymbolKind, is_ident_char};
 #[cfg(test)]
 use crate::ast::pruner::estimate_tokens;
 
+mod architecture;
 mod evidence;
 mod ranking;
 mod renderer;
@@ -164,10 +165,11 @@ fn rank_key(
     max_files: usize,
     inputs: &[u8; 32],
     focus: &Focus,
+    architecture: &[usize],
     notes: &str,
 ) -> Option<[u8; 32]> {
     let mut key = Sha256::new();
-    key_field(&mut key, b"astlens-map-rank-v1");
+    key_field(&mut key, b"astlens-map-rank-v2");
     key_field(
         &mut key,
         root.canonicalize().ok()?.as_os_str().as_encoded_bytes(),
@@ -189,6 +191,10 @@ fn rank_key(
     key.update((focus.unmatched.len() as u64).to_le_bytes());
     for raw in &focus.unmatched {
         key_field(&mut key, raw.as_bytes());
+    }
+    key.update((architecture.len() as u64).to_le_bytes());
+    for &file in architecture {
+        key.update((file as u64).to_le_bytes());
     }
     key_field(&mut key, notes.as_bytes());
     Some(key.finalize().into())
@@ -344,11 +350,36 @@ pub fn codebase_map_mode(
     if !truncated_note.is_empty() && !focus.idents.is_empty() {
         notes.push_str("… symbol focus searched only the selected source files; a missing match is not proof of absence\n");
     }
+    // Only the general architecture map uses an entrypoint/module prior;
+    // a caller's explicit focus already defines the personalization and
+    // must not be diluted by unrelated package roots.
+    let architecture: Vec<usize> = if focus.files.is_empty() && focus.idents.is_empty() {
+        let reps: BTreeSet<_> = selection
+            .layout
+            .representatives(&paths, 32)
+            .into_iter()
+            .collect();
+        paths
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| reps.contains(p).then_some(i))
+            .collect()
+    } else {
+        Vec::new()
+    };
     // Never reuse a ranking from incomplete parses, which can differ across
     // attempts even for identical bytes. Failed files are omitted and retried
     // on every request; their current disposition is part of the input key.
     let key = if incomplete == 0 && opts.max_tokens <= CACHED_TOKEN_LIMIT {
-        rank_key(root, dir, opts.max_files, &inputs, &focus, &notes)
+        rank_key(
+            root,
+            dir,
+            opts.max_files,
+            &inputs,
+            &focus,
+            &architecture,
+            &notes,
+        )
     } else {
         None
     };
@@ -361,6 +392,7 @@ pub fn codebase_map_mode(
                 &names,
                 &slashed,
                 &focus,
+                &architecture,
                 notes,
                 if key.is_some() {
                     CACHED_TOKEN_LIMIT
@@ -3231,6 +3263,54 @@ mod tests {
         let out = map(root, &options);
         assert!(out.contains("deep_focus"), "{out}");
         assert!(!out.contains("matched no file"), "{out}");
+    }
+
+    #[test]
+    fn truncated_multi_package_map_keeps_entrypoint_representatives() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Cargo.toml", "[workspace]\n");
+        write(root, "a_pkg/Cargo.toml", "[package]\nname='a'\n");
+        write(root, "z/deep/pkg/Cargo.toml", "[package]\nname='z'\n");
+        for i in 0..20 {
+            write(
+                root,
+                &format!("filler{i:02}.rs"),
+                &format!("pub fn filler_{i}() {{}}"),
+            );
+        }
+        write(root, "a_pkg/src/lib.rs", "pub fn package_a_entry() {}\n");
+        write(
+            root,
+            "z/deep/pkg/src/lib.rs",
+            "pub fn package_z_entry() {}\n",
+        );
+        let mut options = opts(1800);
+        options.max_files = 8;
+        let out = map(root, &options);
+        assert!(out.contains("package_a_entry"), "{out}");
+        assert!(out.contains("package_z_entry"), "{out}");
+        assert!(out.contains("package/module representatives"), "{out}");
+    }
+
+    #[test]
+    fn manifest_membership_changes_the_rank_key_not_source_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "a/src/lib.rs", "pub fn api_a() {}\n");
+        write(root, "b/src/lib.rs", "pub fn api_b() {}\n");
+        write(root, "a/Cargo.toml", "[package]\nname='a'\n");
+        let cache = ParseCache::default();
+        let opts = opts(2000);
+        let initial = codebase_map(root, root, &cache, &opts);
+        assert_eq!(cache.map_stats(), (0, 1));
+        write(root, "b/Cargo.toml", "[package]\nname='b'\n");
+        let changed = codebase_map(root, root, &cache, &opts);
+        assert_eq!(cache.map_stats(), (0, 2));
+        assert_eq!(changed, map(root, &opts));
+        fs::remove_file(root.join("b/Cargo.toml")).unwrap();
+        assert_eq!(initial, codebase_map(root, root, &cache, &opts));
+        assert_eq!(cache.map_stats(), (1, 2));
     }
 
     #[test]

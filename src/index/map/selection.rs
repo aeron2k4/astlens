@@ -1,7 +1,7 @@
 //! Select the bounded map corpus before parsing or ranking. File/directory
 //! focus must be represented even if it lies beyond the ordinary walk prefix.
 
-use super::{MapOptions, shallowest};
+use super::{MapOptions, architecture::Layout, shallowest};
 use crate::ast::parser::Lang;
 use crate::git;
 use crate::index::slash_path;
@@ -52,6 +52,7 @@ pub(super) struct Selection {
     /// Empty only when the entire ordinary inventory was represented.
     pub(super) truncated_note: String,
     pub(super) focus_note: String,
+    pub(super) layout: Layout,
 }
 
 pub(super) fn select(
@@ -61,6 +62,7 @@ pub(super) fn select(
     unlisted: bool,
     opts: &MapOptions,
 ) -> Selection {
+    let layout = Layout::from_inventory(&listed);
     let mut files: Vec<PathBuf> = listed
         .into_iter()
         .filter(|p| Lang::from_path(p).is_some())
@@ -114,6 +116,23 @@ pub(super) fn select(
     }
     let sources = files.len();
     let mut prioritized = 0usize;
+    let mut architecture_count = 0usize;
+    let fill = |mut rest: Vec<PathBuf>, remaining: usize, architecture_count: &mut usize| {
+        if rest.len() <= remaining {
+            return rest;
+        }
+        let representatives = layout.representatives(&rest, remaining / 4);
+        *architecture_count = representatives.len();
+        if representatives.is_empty() {
+            return shallowest(rest, prefix, remaining);
+        }
+        let reserved: BTreeSet<_> = representatives.iter().cloned().collect();
+        rest.retain(|p| !reserved.contains(p));
+        let mut result = representatives;
+        result.extend(shallowest(rest, prefix, remaining - *architecture_count));
+        result.sort_unstable();
+        result
+    };
     let files = if files.len() > keep && !targets.is_empty() {
         let mut exact = Vec::new();
         let mut directory = Vec::new();
@@ -138,11 +157,11 @@ pub(super) fn select(
                 requested - prioritized
             );
         }
-        selected.extend(shallowest(rest, prefix, keep - prioritized));
+        selected.extend(fill(rest, keep - prioritized, &mut architecture_count));
         selected.sort_unstable();
         selected
     } else {
-        shallowest(files, prefix, keep)
+        fill(files, keep, &mut architecture_count)
     };
 
     if incomplete_focus {
@@ -153,13 +172,22 @@ pub(super) fn select(
     }
 
     let truncated_note = if files.len() < sources || unlisted {
-        if prioritized > 0 {
+        if prioritized > 0 || architecture_count > 0 {
+            let mut reserved = Vec::new();
+            if prioritized > 0 {
+                reserved.push(format!("{prioritized} reserved for focus"));
+            }
+            if architecture_count > 0 {
+                reserved.push(format!(
+                    "{architecture_count} package/module representatives"
+                ));
+            }
             format!(
-                "… mapped {} of {}{} source files ({} reserved for focus); narrow with `dir` or raise ASTLENS_MAX_FILES\n",
+                "… mapped {} of {}{} source files ({}); narrow with dir or raise ASTLENS_MAX_FILES\n",
                 files.len(),
                 sources,
                 if unlisted { "+" } else { "" },
-                prioritized,
+                reserved.join(", "),
             )
         } else {
             format!(
@@ -176,5 +204,6 @@ pub(super) fn select(
         files,
         truncated_note,
         focus_note,
+        layout,
     }
 }
