@@ -254,7 +254,11 @@ impl Workspace {
 }
 
 use crate::ast::parser::Lang;
-use crate::index::{cache::content_digest, names::Query, stamp::FileStamp};
+use crate::index::{
+    cache::content_digest,
+    names::{Query, SymbolNames},
+    stamp::FileStamp,
+};
 use std::io::Read;
 use std::time::{Duration, Instant};
 
@@ -304,6 +308,7 @@ struct Candidate {
     score: u8,
     line: usize,
     offset: usize, // symbol index or text byte location
+    identity: Option<(String, Option<String>, SymbolKind)>,
 }
 
 struct Search {
@@ -564,6 +569,7 @@ impl Workspace {
                                     score: u8::from(!supported),
                                     line,
                                     offset,
+                                    identity: None,
                                 },
                                 limit,
                             );
@@ -616,11 +622,18 @@ impl Workspace {
                     .filter(|f| content_digest(f.source.as_bytes()) == candidate.digest)
                 {
                     let selected = match search.matcher {
-                        Matcher::Symbol(_) => file
-                            .parsed
-                            .symbols
-                            .get(candidate.offset)
-                            .filter(|s| s.start_line == candidate.line),
+                        Matcher::Symbol(ref query) => {
+                            let names = SymbolNames::new(&file.parsed, &file.source);
+                            let index = candidate.offset;
+                            let identity = candidate.identity.as_ref();
+                            let matched = identity.is_some_and(|(name, parent, kind)| {
+                                names.name(index) == Some(name.as_str())
+                                    && names.parent(index) == parent.as_deref()
+                                    && names.kind_and_line(index) == Some((*kind, candidate.line))
+                                    && query.score(name, parent.as_deref()) == Some(candidate.score)
+                            });
+                            file.parsed.symbols.get(index).filter(|_| matched)
+                        }
                         Matcher::Text(_) => file
                             .parsed
                             .symbols
