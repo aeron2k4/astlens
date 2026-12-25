@@ -284,17 +284,20 @@ does.
 Choose the smallest operation that returns enough exact source to act on,
 not an inventory of everything:
 
-- When exact paths and symbols are already known, use `read_symbols` to batch
-  definitions across files, or `read_symbol` for one definition.
+- When a known small file contains several relevant definitions, use
+  `read_file_pruned` once with a token budget (full text if it fits). For
+  known path/name pairs, batch `read_symbols`, or `read_symbol` for one.
 - For precise names, use `get_context` mode `symbol`; for an exact error
-  message or literal, use `text`; for a pattern, use `regex`. Search and read
-  together rather than chaining `search_text` and `read_lines`.
-- For unfamiliar, vague symptoms without precise clues, use `get_context`
-  mode `task`. Pass the symptom and distinctive technical keywords; this is
-  not a required preflight for ordinary repairs.
+  message or literal, use `text`; for a pattern, use `regex`. Use
+  `text`/`regex` first for config/docs and other non-AST data: group distinctive
+  key/value variants rather than passing a vague symptom.
+- Use `get_context` mode `task` for vague **code** symptoms without precise
+  clues. Pass distinctive technical keywords. If results identify the file
+  but omit needed type/method bodies, switch to one small-file read or an
+  exact symbol batch rather than repeatedly guessing names.
 - After 2–3 retrieval calls, reassess. If the exact edit site and necessary
   context are clear, edit and test. Otherwise identify the specific missing
-  fact and batch a focused follow-up. This is a checkpoint, not a call cap;
+  fact and switch to focused retrieval. This is a checkpoint, not a call cap;
   changes spanning many modules may need more investigation.
 
 Task mode ranks AST definitions using
@@ -331,6 +334,23 @@ tests in one request (adjust paths and test names to the repository):
 }
 ```
 
+For configuration or documentation, use literal/regex variants in one call
+rather than task mode. For example, a timeout key may appear in several forms:
+
+```json
+{
+  "queries": [
+    {"query": "(?i)connect[._-]?timeout|CONNECT_TIMEOUT", "mode": "regex"},
+    {"query": "connect timeout", "mode": "text"}
+  ],
+  "max_tokens": 2000,
+  "limit": 3
+}
+```
+
+When discovery points to a small file with several definitions or missing
+type/method context, one `read_file_pruned` with a suitable budget is often
+cheaper than another search. Inspect any elision/overflow notices before edits.
 When the relevant files and names are already known, use `read_symbols`
 instead of separate reads in each file:
 
