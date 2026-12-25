@@ -1,6 +1,6 @@
 [package]
 name = "astlens"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 # tree-sitter 0.27 needs Rust 1.90.
 rust-version = "1.90"
@@ -10,7 +10,7 @@ repository = "https://github.com/aeron2k4/astlens"
 homepage = "https://aeron2k4.github.io/astlens/"
 readme = "README.md"
 # The landing page is not part of the crate.
-exclude = ["docs/"]
+exclude = ["docs/", "scripts/bench-agent*.py", "tests/fixtures/agent_bench*/"]
 keywords = ["mcp", "tree-sitter", "code-navigation", "llm", "ast"]
 categories = ["command-line-utilities", "development-tools"]
 
