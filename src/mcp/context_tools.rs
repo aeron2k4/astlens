@@ -3,7 +3,6 @@
 use super::*;
 use crate::index::cache::CachedFile;
 use crate::index::worktree::WorktreeRoot;
-use std::collections::HashSet;
 #[path = "context_task.rs"]
 mod task;
 use task::{
@@ -12,6 +11,13 @@ use task::{
 const TASK_POOL: usize = 96;
 const TASK_FILE_POOL: usize = 16;
 const MAX_CANDIDATE_IDENTITY_BYTES: usize = 1024;
+// Text context searches group matches within verified AST spans, but never
+// parse an unbounded corpus solely to group results.
+const MAX_TEXT_GROUP_FILES: usize = 128;
+const MAX_TEXT_GROUP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TEXT_GROUP_LINES: usize = 16;
+const MAX_TEXT_HIT_LINES: usize = 4;
+const MAX_TEXT_SYMBOL_VISITS: usize = 200_000;
 
 const MIN_CONTEXT_TOKENS: usize = 256;
 const MAX_CONTEXT_TOKENS: usize = 16_000;
@@ -46,7 +52,14 @@ struct ContextOutput {
     text: String,
     max_bytes: usize,
     omitted: usize,
-    seen: HashSet<(PathBuf, usize, usize)>,
+    seen: Vec<CoveredSpan>,
+}
+
+struct CoveredSpan {
+    path: PathBuf,
+    digest: [u8; 32],
+    start: usize,
+    end: usize,
 }
 
 impl ContextOutput {
@@ -58,7 +71,7 @@ impl ContextOutput {
                 .clamp(MIN_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS)
                 * 4,
             omitted: 0,
-            seen: HashSet::new(),
+            seen: Vec::new(),
         }
     }
 
@@ -77,6 +90,23 @@ impl ContextOutput {
         }
     }
 
+    // Reuse exact bytes already returned, not merely equal path/line
+    // numbers: another query may have observed a newer file generation.
+    fn covered(&self, path: &Path, digest: &[u8; 32], start: usize, end: usize) -> bool {
+        self.seen.iter().any(|span| {
+            span.path == path && &span.digest == digest && span.start <= start && end <= span.end
+        })
+    }
+
+    fn mark(&mut self, path: &Path, digest: [u8; 32], start: usize, end: usize) {
+        self.seen.push(CoveredSpan {
+            path: path.to_owned(),
+            digest,
+            start,
+            end,
+        });
+    }
+
     fn body(&mut self, path: &Path, display: &str, file: &CachedFile, sym: &Symbol) -> bool {
         self.body_with_limit(path, display, file, sym, None)
     }
@@ -91,7 +121,7 @@ impl ContextOutput {
     ) -> bool {
         let source = &file.source;
         let start = symbol_start(&file.parsed, source, sym);
-        let span = (path.to_owned(), start, sym.end_byte);
+        let digest = content_digest(source.as_bytes());
         let locator = format!(
             "{display}:{}-{} [{}] {}",
             sym.start_line,
@@ -99,7 +129,20 @@ impl ContextOutput {
             sym.kind.as_str(),
             sym.qualified_name(),
         );
-        if self.seen.contains(&span) {
+        // Explicit symbol reads preserve each requested definition's exact
+        // body even if it is nested in another requested definition. Only
+        // discovered text/task context may reuse a containing span.
+        let included = if task_limit.is_some() {
+            self.covered(path, &digest, start, sym.end_byte)
+        } else {
+            self.seen.iter().any(|span| {
+                span.path == path
+                    && span.digest == digest
+                    && span.start == start
+                    && span.end == sym.end_byte
+            })
+        };
+        if included {
             self.note(format!("… already included: {locator}\n"));
             return true;
         }
@@ -128,12 +171,12 @@ impl ContextOutput {
         });
         if !fits {
             if task_limit.is_none() {
-                self.note(format!("… body omitted by budget: {locator}\n"));
+                self.note(format!("… body omitted by budget: {locator}; batch this exact definition only if needed\n"));
             }
             return false;
         }
         self.text.push_str(&section);
-        self.seen.insert(span);
+        self.mark(path, digest, start, sym.end_byte);
         true
     }
 
@@ -354,6 +397,138 @@ struct Candidate {
     offset: usize, // symbol index or text byte location
     identity: Option<Arc<CandidateIdentity>>,
     task: Option<(TaskHit, (usize, usize))>,
+    text: Option<TextEvidence>,
+}
+
+#[derive(Clone, Debug)]
+struct TextEvidence {
+    // None for plain text or where no suitable AST definition was found.
+    symbol_span: Option<(usize, usize)>,
+    first: usize,
+    last: usize,
+    lines: Vec<usize>,
+    total_lines: usize,
+    last_match_line: usize,
+    is_test: bool,
+}
+
+impl TextEvidence {
+    fn add_line(&mut self, line: usize) {
+        if line == self.last_match_line {
+            return;
+        }
+        self.last_match_line = line;
+        self.total_lines += 1;
+        if self.lines.len() < MAX_TEXT_HIT_LINES {
+            self.lines.push(line);
+        }
+        if self.symbol_span.is_none() {
+            self.last = self.last.max(line.saturating_add(3));
+        }
+    }
+
+    fn locators(&self) -> String {
+        let mut lines = self.lines.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+        if self.total_lines > self.lines.len() {
+            let _ = write!(lines, ", +{} more", self.total_lines - self.lines.len());
+        }
+        lines
+    }
+}
+
+// Smallest enclosing callable or type/declaration, rather than a whole
+// impl/module. Verify this span on the exact source generation before reading.
+fn text_symbol(parsed: &ParsedFile, offset: usize) -> Option<&Symbol> {
+    parsed
+        .symbols
+        .iter()
+        .filter(|s| {
+            (s.kind.is_callable()
+                || matches!(
+                    s.kind,
+                    SymbolKind::Constant
+                        | SymbolKind::Type
+                        | SymbolKind::Struct
+                        | SymbolKind::Enum
+                        | SymbolKind::Variable
+                ))
+                && s.name.len().saturating_add(s.parent.as_ref().map_or(0, String::len))
+                    <= MAX_CANDIDATE_IDENTITY_BYTES
+                && s.start_byte <= offset
+                && offset < s.end_byte
+        })
+        .min_by_key(|s| (!s.kind.is_callable(), s.end_byte - s.start_byte))
+}
+
+fn group_text_hits(
+    raw: &str,
+    path: &Path,
+    display_path: &Path,
+    digest: [u8; 32],
+    offsets: impl IntoIterator<Item = usize>,
+    parsed: Option<&ParsedFile>,
+    visits: &mut usize,
+) -> (Vec<Candidate>, bool) {
+    let mut groups: Vec<Candidate> = Vec::new();
+    let mut partial = false;
+    let (mut counted_line, mut last_offset) = (1, 0);
+    let test_file = task::test_path(display_path);
+    for offset in offsets {
+        counted_line += memchr::memchr_iter(b'\n', &raw.as_bytes()[last_offset..offset]).count();
+        last_offset = offset;
+        let line = counted_line;
+        let selected = parsed.and_then(|parsed| {
+            let cost = parsed.symbols.len();
+            if cost > MAX_TEXT_SYMBOL_VISITS.saturating_sub(*visits) {
+                partial = true;
+                return None;
+            }
+            *visits += cost;
+            text_symbol(parsed, offset)
+        });
+        let symbol_span = selected.map(|s| (s.start_byte, s.end_byte));
+        let group = groups.iter_mut().find(|c| {
+            let evidence = c.text.as_ref().expect("text group");
+            match symbol_span {
+                Some(span) => evidence.symbol_span == Some(span),
+                None => evidence.symbol_span.is_none()
+                    && line.saturating_sub(3) <= evidence.last.saturating_add(1)
+                    && line.saturating_add(3).saturating_sub(evidence.first) < MAX_TEXT_GROUP_LINES,
+            }
+        });
+        if let Some(group) = group {
+            group.text.as_mut().expect("text group").add_line(line);
+            continue;
+        }
+        let is_test = test_file || selected.is_some_and(task::test_symbol);
+        let (first, last) = selected.map_or_else(
+            || (line.saturating_sub(3).max(1), line.saturating_add(3)),
+            |s| (s.start_line, s.end_line),
+        );
+        // Prefer the first distinct region in each file, then additional
+        // regions. Parser-supported source wins ties, not every hit in a
+        // single alphabetically early file.
+        let score = (groups.len() as u32) * 4 + u32::from(selected.is_none()) * 2;
+        groups.push(Candidate {
+            path: path.to_owned(),
+            digest,
+            score,
+            line,
+            offset,
+            identity: None,
+            task: None,
+            text: Some(TextEvidence {
+                symbol_span,
+                first,
+                last,
+                lines: vec![line],
+                total_lines: 1,
+                last_match_line: line,
+                is_test,
+            }),
+        });
+    }
+    (groups, partial)
 }
 
 fn candidate_identity(
@@ -429,6 +604,24 @@ impl Search {
         }
     }
 
+    fn finalize_text(&mut self, limit: usize) {
+        if !matches!(self.matcher, Matcher::Text(_)) || limit < 2 {
+            return;
+        }
+        // A literal/error often has both an implementation occurrence and
+        // a regression test. Reserve a slot for a matching test-like region
+        // without widening the exact match or repeating another region.
+        if !self.best.iter().any(|c| c.text.as_ref().is_some_and(|t| t.is_test))
+            && let Some(test) = self.best_test.take()
+            && !self.best.is_empty()
+        {
+            if self.best.len() >= limit {
+                self.best.pop();
+            }
+            self.best.push(test);
+        }
+    }
+
     fn finalize_task(&mut self, limit: usize) {
         let Matcher::Task(query) = &self.matcher else {
             return;
@@ -469,8 +662,8 @@ impl Search {
             })
             .cloned();
         self.best.truncate(limit);
-        if limit >= 3
-            && self.best.len() >= 3
+        if limit >= 2
+            && self.best.len() >= 2
             && !self
                 .best
                 .iter()
@@ -493,6 +686,14 @@ impl Search {
         if let Some((hit, _)) = candidate.task
             && hit.is_test
             && hit.mask.count_ones() >= 2
+            && self.best_test.as_ref().is_none_or(|best| {
+                (candidate.score, &candidate.path, candidate.line)
+                    < (best.score, &best.path, best.line)
+            })
+        {
+            self.best_test = Some(candidate.clone());
+        }
+        if candidate.text.as_ref().is_some_and(|t| t.is_test)
             && self.best_test.as_ref().is_none_or(|best| {
                 (candidate.score, &candidate.path, candidate.line)
                     < (best.score, &best.path, best.line)
@@ -563,9 +764,10 @@ impl ContextOutput {
         display: &str,
         file: &CachedFile,
         sym: &Symbol,
-        query: &TaskQuery,
-        hit: TaskHit,
+        query_hit: (&TaskQuery, TaskHit),
+        shared_cap: usize,
     ) -> bool {
+        let (query, hit) = query_hit;
         let label = format!(
             "… task candidate ({}) matched: {}\n",
             if hit.is_test { "test-like" } else { "non-test" },
@@ -573,7 +775,7 @@ impl ContextOutput {
         );
         // Leave a compact header and body budget for other candidates. Never
         // silently print a partial definition as a full one.
-        let cap = self.remaining().min(TASK_ITEM_BYTES);
+        let cap = self.remaining().min(TASK_ITEM_BYTES).min(shared_cap);
         let label_len = label.len();
         if label_len >= cap {
             self.omitted += 1;
@@ -586,17 +788,78 @@ impl ContextOutput {
         if self.body_with_limit(path, display, file, sym, Some(cap)) {
             return true;
         }
+        self.symbol_excerpt(path, display, file, sym, hit.line, cap)
+    }
+
+    fn text_evidence(&mut self, display: &str, evidence: &TextEvidence) {
+        self.note(format!(
+            "… {}{display}: matched line(s) {}\n",
+            if evidence.is_test { "test-like " } else { "" },
+            evidence.locators()
+        ));
+    }
+
+    fn text_body(
+        &mut self,
+        path: &Path,
+        display: &str,
+        file: &CachedFile,
+        sym: &Symbol,
+        line: usize,
+        cap: usize,
+    ) -> bool {
+        if self.body_with_limit(path, display, file, sym, Some(cap)) {
+            return true;
+        }
+        // Keep the actual matched source under a shared context budget even
+        // when the full definition is too large. Never label this as a body.
+        self.symbol_excerpt(path, display, file, sym, line, cap)
+    }
+
+    fn symbol_excerpt(
+        &mut self,
+        path: &Path,
+        display: &str,
+        file: &CachedFile,
+        sym: &Symbol,
+        focus: usize,
+        cap: usize,
+    ) -> bool {
+        let cap = cap.min(self.remaining());
         let Some(body) = file.source.get(sym.start_byte..sym.end_byte) else {
             return false;
         };
         // Only inspect the exact definition span. In particular, do not
         // include unrelated code on the same physical line.
-        let focus = hit.line.clamp(sym.start_line, sym.end_line);
+        let focus = focus.clamp(sym.start_line, sym.end_line);
         let signature = if sym.signature.len() <= 240 {
             sym.signature.as_str()
         } else {
             "[signature omitted: oversized]"
         };
+        let digest = content_digest(file.source.as_bytes());
+        // Compute line offsets once; subsequent radius attempts inspect at
+        // most 29 lines rather than traversing the definition repeatedly.
+        let (min_line, max_line) = (
+            focus.saturating_sub(14).max(sym.start_line),
+            focus.saturating_add(14).min(sym.end_line),
+        );
+        let mut cursor = sym.start_byte;
+        let mut selected = Vec::new();
+        for (i, raw_line) in body.split_inclusive('\n').enumerate() {
+            let line_num = sym.start_line + i;
+            let start = cursor;
+            cursor += raw_line.len();
+            if line_num < min_line {
+                continue;
+            }
+            if line_num > max_line {
+                break;
+            }
+            let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            selected.push((line_num, start, cursor, line));
+        }
         for radius in (0usize..=14).rev() {
             let first = focus.saturating_sub(radius).max(sym.start_line);
             let last = focus.saturating_add(radius).min(sym.end_line);
@@ -608,45 +871,35 @@ impl ContextOutput {
                 sym.qualified_name()
             );
             let mut span = None;
-            let mut cursor = sym.start_byte;
             let mut fits = section.len() <= cap;
-            for (i, raw_line) in body.split_inclusive('\n').enumerate() {
-                let line_num = sym.start_line + i;
-                let start = cursor;
-                cursor += raw_line.len();
-                if line_num < first {
+            for &(line_num, start, end, line) in &selected {
+                if line_num < first || line_num > last {
                     continue;
                 }
-                if line_num > last {
-                    break;
-                }
-                let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
-                let line = line.strip_suffix('\r').unwrap_or(line);
                 if section.len().saturating_add(line.len()).saturating_add(24) > cap {
                     fits = false;
                     break;
                 }
                 let _ = writeln!(section, "{line_num}\t{line}");
-                let (initial, _) = span.unwrap_or((start, cursor));
-                span = Some((initial, cursor));
+                let (initial, _) = span.unwrap_or((start, end));
+                span = Some((initial, end));
             }
             if fits && let Some((start, end)) = span {
-                let span = (path.to_owned(), start, end);
-                if self.seen.contains(&span) {
+                if self.covered(path, &digest, start, end) {
                     self.note(format!(
                         "… excerpt already included: {display}:{first}-{last}\n"
                     ));
                     return true;
                 }
                 if self.note(section) {
-                    self.seen.insert(span);
+                    self.mark(path, digest, start, end);
                     return true;
                 }
                 return false;
             }
         }
         self.note(format!(
-            "… exact task excerpt omitted by budget: {display}:{}-{} [{}] {}\n",
+            "… exact context excerpt omitted by budget: {display}:{}-{} [{}] {}; read_symbol or read_lines only if needed\n",
             sym.start_line,
             sym.end_line,
             sym.kind.as_str(),
@@ -655,35 +908,55 @@ impl ContextOutput {
         false
     }
 
-    fn nearby(&mut self, path: &Path, display: &str, source: &str, line: usize) {
-        let first = line.saturating_sub(3).max(1);
-        let last = line.saturating_add(3);
-        let mut section = format!("// {display}:{line} [text hit; nearby lines]\n");
-        let mut end = first;
-        for (i, text) in source
-            .lines()
-            .enumerate()
-            .skip(first - 1)
-            .take(last - first + 1)
-        {
-            end = i + 1;
-            if text.len().saturating_add(section.len()) > self.remaining() {
+    fn nearby_range(
+        &mut self,
+        path: &Path,
+        display: &str,
+        source: &str,
+        line: usize,
+        first: usize,
+        last: usize,
+    ) {
+        let mut section = format!("// {display}:{line} [text hit; nearby lines {first}-{last}]\n");
+        let digest = content_digest(source.as_bytes());
+        let mut cursor = 0;
+        let mut spans = Vec::new();
+        let mut found_lines = false;
+        for (i, raw_line) in source.split_inclusive('\n').enumerate() {
+            let start = cursor;
+            cursor += raw_line.len();
+            let number = i + 1;
+            if number < first {
+                continue;
+            }
+            if number > last {
+                break;
+            }
+            found_lines = true;
+            // Nearby windows can partially overlap across sibling queries.
+            // Print only previously unseen exact lines, with line numbers.
+            if self.covered(path, &digest, start, cursor) {
+                continue;
+            }
+            let text = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+            let text = text.strip_suffix('\r').unwrap_or(text);
+            if text.len().saturating_add(section.len()).saturating_add(24) > self.remaining() {
                 self.note(format!(
                     "… nearby lines omitted by budget: {display}:{line}\n"
                 ));
                 return;
             }
-            let _ = writeln!(section, "{}\t{text}", i + 1);
+            let _ = writeln!(section, "{number}\t{text}");
+            spans.push((start, cursor));
         }
-        let span = (path.to_owned(), usize::MAX - first, usize::MAX - end);
-        if !self.seen.contains(&span) {
-            if self.note(section) {
-                self.seen.insert(span);
+        if !found_lines {
+            self.note(format!("… text hit at EOF/empty file: {display}:{line}\n"));
+        } else if spans.is_empty() {
+            self.note(format!("… nearby lines already included: {display}:{line}\n"));
+        } else if self.note(section) {
+            for (start, end) in spans {
+                self.mark(path, digest, start, end);
             }
-        } else {
-            self.note(format!(
-                "… nearby lines already included: {display}:{line}\n"
-            ));
         }
     }
 
@@ -806,6 +1079,9 @@ impl Workspace {
         let limit = params.limit.unwrap_or(3).clamp(1, 5);
         let mut remaining_files = self.max_files.min(20_000);
         let mut task_bytes = MAX_TASK_SCAN_BYTES;
+        let mut text_group_bytes = MAX_TEXT_GROUP_BYTES;
+        let mut text_group_files = MAX_TEXT_GROUP_FILES;
+        let mut text_symbol_visits = 0;
 
         for (scope, indexes) in groups {
             self.ensure_context_root(&state)?;
@@ -899,6 +1175,7 @@ impl Workspace {
                                     line,
                                     offset,
                                     task: None,
+                                    text: None,
                                     identity: Some(identity),
                                 },
                                 limit,
@@ -1072,6 +1349,7 @@ impl Workspace {
                                                             hit,
                                                             (sym.start_byte, sym.end_byte),
                                                         )),
+                                                        text: None,
                                                     },
                                                     limit,
                                                 );
@@ -1095,43 +1373,55 @@ impl Workspace {
                     .any(|&i| matches!(searches[i].matcher, Matcher::Text(_)))
                 {
                     let raw = open(&path).and_then(context_text);
+                    let mut snapshot: Option<Arc<CachedFile>> = None;
+                    let mut tried_snapshot = false;
+                    let digest = raw.as_ref().ok().map(|s| content_digest(s.as_bytes()));
                     for &i in &indexes {
                         let search = &mut searches[i];
                         let Matcher::Text(pattern) = &search.matcher else {
                             continue;
                         };
-                        let Ok(raw) = &raw else {
+                        let (Ok(raw), Some(digest)) = (&raw, digest) else {
                             search.skipped += 1;
                             continue;
                         };
-                        // Bound per-file match enumeration, including zero-width regexes.
-                        let digest = content_digest(raw.as_bytes());
+                        // Group exact hit locations by verified definition or
+                        // nearby line range before filling the top-k pool.
                         let hits: Vec<_> =
                             pattern.find_iter(raw).take(65).map(|m| m.start()).collect();
                         search.partial |= hits.len() > 64;
-                        let (mut last_line, mut counted_line, mut last_offset) = (0, 1, 0);
-                        for offset in hits.into_iter().take(64) {
-                            counted_line +=
-                                memchr::memchr_iter(b'\n', &raw.as_bytes()[last_offset..offset])
-                                    .count();
-                            last_offset = offset;
-                            let line = counted_line;
-                            if line == last_line {
-                                continue;
+                        if hits.is_empty() {
+                            continue;
+                        }
+                        let deadline_ok = Instant::now() < deadline - Duration::from_secs(1);
+                        if supported && !tried_snapshot {
+                            tried_snapshot = true;
+                            if deadline_ok && text_group_files > 0 && raw.len() <= text_group_bytes {
+                                text_group_files -= 1;
+                                text_group_bytes -= raw.len();
+                                snapshot = open(&path)
+                                    .and_then(|h| Ok(self.cache.get_verified(&path, h)?))
+                                    .ok()
+                                    .filter(|f| content_digest(f.source.as_bytes()) == digest);
                             }
-                            last_line = line;
-                            search.record(
-                                Candidate {
-                                    path: path.clone(),
-                                    digest,
-                                    score: u32::from(!supported),
-                                    line,
-                                    offset,
-                                    identity: None,
-                                    task: None,
-                                },
-                                limit,
-                            );
+                        }
+                        if supported {
+                            search.partial |= snapshot.as_ref().is_none_or(|f| {
+                                f.parsed.incomplete || f.parsed.has_errors
+                            });
+                        }
+                        let (candidates, partial) = group_text_hits(
+                            raw,
+                            &path,
+                            path.strip_prefix(&state.path).unwrap_or(&path),
+                            digest,
+                            hits.into_iter().take(64),
+                            snapshot.as_ref().map(|f| &f.parsed),
+                            &mut text_symbol_visits,
+                        );
+                        search.partial |= partial;
+                        for candidate in candidates {
+                            search.record(candidate, limit);
                         }
                     }
                 }
@@ -1156,6 +1446,7 @@ impl Workspace {
                 search.matches = search.exact;
             }
             search.finalize_task(limit);
+            search.finalize_text(limit);
             self.ensure_context_root(&state)?;
             if !out.note(format!(
                 "// query {:?}: {}{} candidate(s){}\n",
@@ -1164,6 +1455,8 @@ impl Workspace {
                 search.matches,
                 if matches!(search.matcher, Matcher::Task(_)) {
                     " (lexically ranked; not semantic or root-cause resolution)"
+                } else if matches!(search.matcher, Matcher::Text(_)) {
+                    " (grouped exact text hits; not semantic resolution)"
                 } else if search.matches > 1 {
                     " (ambiguous; not resolved)"
                 } else {
@@ -1175,13 +1468,17 @@ impl Workspace {
             if (search.partial || search.skipped > 0)
                 && !out.note(format!("… incomplete search (file/time/match/AST bounds; {} unreadable/oversized files); narrow scope before relying on absence\n", search.skipped))
             { continue; }
+            if search.matches == 0 && !search.partial && search.skipped == 0 {
+                out.note("… no candidates; only refine scope or clue if required for the task\n".to_owned());
+            }
             if search.matches > search.best.len() {
                 out.note(format!(
                     "… {} additional candidates omitted by limit\n",
                     search.matches - search.best.len()
                 ));
             }
-            for candidate in search.best {
+            let count = search.best.len();
+            for (ordinal, candidate) in search.best.into_iter().enumerate() {
                 if Instant::now() >= deadline {
                     out.note("… candidate body omitted by time limit; narrow scope\n".to_owned());
                     continue;
@@ -1191,7 +1488,13 @@ impl Workspace {
                     continue;
                 }
                 let display = self.display_in(&state.path, &candidate.path);
-                let snapshot = Lang::from_path(&candidate.path)
+                // Nearby text candidates already have a bounded exact
+                // window. Don't parse unsupported/budget-limited files just
+                // to reread that window.
+                let symbol_read = candidate.text.as_ref().is_none_or(|t| t.symbol_span.is_some());
+                let snapshot = symbol_read
+                    .then(|| Lang::from_path(&candidate.path))
+                    .flatten()
                     .and_then(|_| self.context_snapshot(&state, &candidate.path).ok());
                 if let Some(file) = snapshot
                     .as_ref()
@@ -1203,39 +1506,42 @@ impl Workspace {
                         }
                         Matcher::Task(_) => verify_task_candidate(file, &candidate),
                         Matcher::Invalid(_) => None,
-                        Matcher::Text(_) => file
-                            .parsed
-                            .symbols
-                            .iter()
-                            .filter(|s| {
-                                s.kind.is_callable()
-                                    && s.start_byte <= candidate.offset
-                                    && candidate.offset < s.end_byte
-                            })
-                            .min_by_key(|s| s.end_byte - s.start_byte),
+                        Matcher::Text(_) => {
+                            let span = candidate.text.as_ref().and_then(|t| t.symbol_span);
+                            text_symbol(&file.parsed, candidate.offset)
+                                .filter(|s| span == Some((s.start_byte, s.end_byte)))
+                        }
                     };
                     if let Some(sym) = selected {
+                        if let Some(evidence) = &candidate.text {
+                            out.text_evidence(&display, evidence);
+                        }
                         if (file.parsed.incomplete || file.parsed.has_errors)
                             && !out.note(format!("… {display}: partial/error-recovered AST\n"))
                         {
                             continue;
                         }
+                        let slots = count - ordinal + params.queries.len() - i - 1;
+                        let cap = out.remaining() / slots.max(1);
                         let included = if let Matcher::Task(ref query) = search.matcher {
                             let Some((hit, _)) = candidate.task else {
                                 continue;
                             };
-                            out.task_body(&candidate.path, &display, file, sym, query, hit)
+                            out.task_body(&candidate.path, &display, file, sym, (query, hit), cap)
+                        } else if matches!(search.matcher, Matcher::Text(_)) {
+                            // Give other exact matching regions (and later
+                            // queries) a chance to return source too.
+                            out.text_body(&candidate.path, &display, file, sym, candidate.line, cap)
                         } else {
                             out.body(&candidate.path, &display, file, sym)
                         };
                         if params.include_references && included {
                             out.references(file, sym, &display);
                         }
-                        if included
-                            || matches!(search.matcher, Matcher::Symbol(_) | Matcher::Task(_))
-                        {
-                            continue;
-                        }
+                        // A resolved exact symbol already had an explicit
+                        // full-body/partial/omitted status; don't repeat it
+                        // as a nearby line window when it exceeded budget.
+                        continue;
                     }
                 }
                 if matches!(search.matcher, Matcher::Text(_)) {
@@ -1245,7 +1551,26 @@ impl Workspace {
                     if let Ok(raw) = raw
                         && content_digest(raw.as_bytes()) == candidate.digest
                     {
-                        out.nearby(&candidate.path, &display, &raw, candidate.line);
+                        let evidence = candidate.text.as_ref().expect("text candidate");
+                        out.text_evidence(&display, evidence);
+                        let (first, last) = if evidence.symbol_span.is_some() {
+                            // Same text digest but missing AST context: return
+                            // only a short verified window, not a whole symbol.
+                            (
+                                candidate.line.saturating_sub(3).max(1),
+                                candidate.line.saturating_add(3),
+                            )
+                        } else {
+                            (evidence.first, evidence.last)
+                        };
+                        out.nearby_range(
+                            &candidate.path,
+                            &display,
+                            &raw,
+                            candidate.line,
+                            first,
+                            last,
+                        );
                         continue;
                     }
                 }
@@ -1453,6 +1778,7 @@ mod tests {
             offset: 0,
             identity: candidate_identity("first", None, SymbolKind::Function),
             task: None,
+            text: None,
         };
         assert!(verify_symbol_candidate(&file, &candidate, &query).is_some());
         candidate.offset = 1;
@@ -1467,7 +1793,7 @@ mod tests {
         let mut out = ContextOutput::new(Some(256));
         let path = Path::new("test.rs");
         let raw = "x".repeat(860);
-        out.nearby(path, "test.rs", &raw, 1);
+        out.nearby_range(path, "test.rs", &raw, 1, 1, 4);
         assert!(out.seen.is_empty());
         assert!(!out.finish().contains(&raw));
     }
@@ -1623,6 +1949,7 @@ mod tests {
             offset: 0,
             identity: candidate_identity(&sym.name, sym.parent.as_deref(), sym.kind),
             task: Some((hit, (sym.start_byte, sym.end_byte))),
+            text: None,
         };
         assert!(verify_task_candidate(&file, &candidate).is_some());
         candidate.task = Some((hit, (sym.start_byte + 1, sym.end_byte)));
@@ -1634,7 +1961,7 @@ mod tests {
         let mut out = ContextOutput::new(Some(256));
         let almost_full = "x".repeat(out.remaining() - 1);
         assert!(out.note(almost_full));
-        assert!(!out.task_body(&path, "a.rs", &file, sym, &query, hit));
+        assert!(!out.task_body(&path, "a.rs", &file, sym, (&query, hit), 1024));
         assert!(out.finish().contains("omitted by budget"));
     }
     #[test]

@@ -407,7 +407,7 @@ impl TaskHit {
     }
 }
 
-fn test_path(path: &Path) -> bool {
+pub(super) fn test_path(path: &Path) -> bool {
     path.components().any(|part| {
         let part = part.as_os_str().to_string_lossy().to_lowercase();
         matches!(
@@ -420,7 +420,7 @@ fn test_path(path: &Path) -> bool {
     })
 }
 
-fn test_symbol(sym: &Symbol) -> bool {
+pub(super) fn test_symbol(sym: &Symbol) -> bool {
     sym.name.starts_with("test_")
         || sym.name.ends_with("_test")
         || sym.parent.as_ref().is_some_and(|p| {
