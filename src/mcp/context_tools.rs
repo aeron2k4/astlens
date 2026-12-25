@@ -428,7 +428,12 @@ impl TextEvidence {
     }
 
     fn locators(&self) -> String {
-        let mut lines = self.lines.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+        let mut lines = self
+            .lines
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
         if self.total_lines > self.lines.len() {
             let _ = write!(lines, ", +{} more", self.total_lines - self.lines.len());
         }
@@ -452,7 +457,9 @@ fn text_symbol(parsed: &ParsedFile, offset: usize) -> Option<&Symbol> {
                         | SymbolKind::Enum
                         | SymbolKind::Variable
                 ))
-                && s.name.len().saturating_add(s.parent.as_ref().map_or(0, String::len))
+                && s.name
+                    .len()
+                    .saturating_add(s.parent.as_ref().map_or(0, String::len))
                     <= MAX_CANDIDATE_IDENTITY_BYTES
                 && s.start_byte <= offset
                 && offset < s.end_byte
@@ -491,9 +498,12 @@ fn group_text_hits(
             let evidence = c.text.as_ref().expect("text group");
             match symbol_span {
                 Some(span) => evidence.symbol_span == Some(span),
-                None => evidence.symbol_span.is_none()
-                    && line.saturating_sub(3) <= evidence.last.saturating_add(1)
-                    && line.saturating_add(3).saturating_sub(evidence.first) < MAX_TEXT_GROUP_LINES,
+                None => {
+                    evidence.symbol_span.is_none()
+                        && line.saturating_sub(3) <= evidence.last.saturating_add(1)
+                        && line.saturating_add(3).saturating_sub(evidence.first)
+                            < MAX_TEXT_GROUP_LINES
+                }
             }
         });
         if let Some(group) = group {
@@ -611,7 +621,10 @@ impl Search {
         // A literal/error often has both an implementation occurrence and
         // a regression test. Reserve a slot for a matching test-like region
         // without widening the exact match or repeating another region.
-        if !self.best.iter().any(|c| c.text.as_ref().is_some_and(|t| t.is_test))
+        if !self
+            .best
+            .iter()
+            .any(|c| c.text.as_ref().is_some_and(|t| t.is_test))
             && let Some(test) = self.best_test.take()
             && !self.best.is_empty()
         {
@@ -952,7 +965,9 @@ impl ContextOutput {
         if !found_lines {
             self.note(format!("… text hit at EOF/empty file: {display}:{line}\n"));
         } else if spans.is_empty() {
-            self.note(format!("… nearby lines already included: {display}:{line}\n"));
+            self.note(format!(
+                "… nearby lines already included: {display}:{line}\n"
+            ));
         } else if self.note(section) {
             for (start, end) in spans {
                 self.mark(path, digest, start, end);
@@ -1396,7 +1411,8 @@ impl Workspace {
                         let deadline_ok = Instant::now() < deadline - Duration::from_secs(1);
                         if supported && !tried_snapshot {
                             tried_snapshot = true;
-                            if deadline_ok && text_group_files > 0 && raw.len() <= text_group_bytes {
+                            if deadline_ok && text_group_files > 0 && raw.len() <= text_group_bytes
+                            {
                                 text_group_files -= 1;
                                 text_group_bytes -= raw.len();
                                 snapshot = open(&path)
@@ -1406,9 +1422,9 @@ impl Workspace {
                             }
                         }
                         if supported {
-                            search.partial |= snapshot.as_ref().is_none_or(|f| {
-                                f.parsed.incomplete || f.parsed.has_errors
-                            });
+                            search.partial |= snapshot
+                                .as_ref()
+                                .is_none_or(|f| f.parsed.incomplete || f.parsed.has_errors);
                         }
                         let (candidates, partial) = group_text_hits(
                             raw,
@@ -1469,7 +1485,10 @@ impl Workspace {
                 && !out.note(format!("… incomplete search (file/time/match/AST bounds; {} unreadable/oversized files); narrow scope before relying on absence\n", search.skipped))
             { continue; }
             if search.matches == 0 && !search.partial && search.skipped == 0 {
-                out.note("… no candidates; only refine scope or clue if required for the task\n".to_owned());
+                out.note(
+                    "… no candidates; only refine scope or clue if required for the task\n"
+                        .to_owned(),
+                );
             }
             if search.matches > search.best.len() {
                 out.note(format!(
@@ -1491,7 +1510,10 @@ impl Workspace {
                 // Nearby text candidates already have a bounded exact
                 // window. Don't parse unsupported/budget-limited files just
                 // to reread that window.
-                let symbol_read = candidate.text.as_ref().is_none_or(|t| t.symbol_span.is_some());
+                let symbol_read = candidate
+                    .text
+                    .as_ref()
+                    .is_none_or(|t| t.symbol_span.is_some());
                 let snapshot = symbol_read
                     .then(|| Lang::from_path(&candidate.path))
                     .flatten()
@@ -1740,26 +1762,37 @@ mod tests {
         fs::write(
             dir.join("b.rs"),
             "fn send_status() { let _ = \"request timed out\"; }",
-        ).unwrap();
+        )
+        .unwrap();
         fs::create_dir(dir.join("tests")).unwrap();
         fs::write(
             dir.join("tests/request.rs"),
             "fn test_timeout() { assert_eq!(message(), \"request timed out\"); }",
-        ).unwrap();
+        )
+        .unwrap();
         let ws = Workspace::new(dir).unwrap();
         let args = serde_json::json!({"queries":[{"mode":"text","query":"request timed out"}],"limit":3,"max_tokens":1200});
         let out = search(&ws, args.clone());
         assert_eq!(out.matches("fn reject_request()").count(), 1, "{out}");
         assert!(out.contains("matched line(s) 2, 3, 4"), "{out}");
-        assert!(out.contains("fn send_status()") && out.contains("fn test_timeout()"), "{out}");
+        assert!(
+            out.contains("fn send_status()") && out.contains("fn test_timeout()"),
+            "{out}"
+        );
         assert!(out.contains("test-like tests/request.rs"), "{out}");
-        assert!(out.contains("4 candidate(s)") && out.contains("1 additional candidates omitted"), "{out}");
+        assert!(
+            out.contains("4 candidate(s)") && out.contains("1 additional candidates omitted"),
+            "{out}"
+        );
         assert_eq!(out, search(&ws, args));
         let short = search(
             &ws,
             serde_json::json!({"queries":[{"mode":"regex","query":"request timed o.t"}],"limit":2}),
         );
-        assert!(short.contains("fn reject_request()") && short.contains("fn test_timeout()"), "{short}");
+        assert!(
+            short.contains("fn reject_request()") && short.contains("fn test_timeout()"),
+            "{short}"
+        );
     }
 
     #[test]
@@ -1768,7 +1801,8 @@ mod tests {
         fs::write(
             root.path().join("same.rs"),
             "fn alpha() { marker(); } fn beta() { marker(); }",
-        ).unwrap();
+        )
+        .unwrap();
         let ws = Workspace::new(root.path()).unwrap();
         let out = search(
             &ws,
@@ -1785,7 +1819,8 @@ mod tests {
         fs::write(
             root.path().join("config.txt"),
             "one\ntwo\nthree\nfirst-marker\nfive\nsix\nsecond-marker\neight\nnine\nten\neleven\n",
-        ).unwrap();
+        )
+        .unwrap();
         let ws = Workspace::new(root.path()).unwrap();
         let out = search(
             &ws,
@@ -1797,7 +1832,10 @@ mod tests {
         assert_eq!(out.matches("4\tfirst-marker").count(), 1, "{out}");
         assert_eq!(out.matches("7\tsecond-marker").count(), 1, "{out}");
         assert!(out.contains("8\teight") && out.contains("10\tten"), "{out}");
-        assert!(out.contains("matched line(s) 4") && out.contains("matched line(s) 7"), "{out}");
+        assert!(
+            out.contains("matched line(s) 4") && out.contains("matched line(s) 7"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1807,17 +1845,23 @@ mod tests {
         fs::write(
             root.path().join("a.rs"),
             format!("fn massive() {{\n{before}    let _ = \"needle café\";\n{before}}}"),
-        ).unwrap();
+        )
+        .unwrap();
         fs::write(
             root.path().join("b.rs"),
             "fn helper() { let _ = \"needle café\"; }",
-        ).unwrap();
+        )
+        .unwrap();
         let ws = Workspace::new(root.path()).unwrap();
         let out = search(
             &ws,
             serde_json::json!({"queries":[{"mode":"text","query":"needle café"}],"limit":2,"max_tokens":500}),
         );
-        assert!(out.contains("PARTIAL EXCERPT ONLY") && out.contains("102\t    let _ = \"needle café\";"), "{out}");
+        assert!(
+            out.contains("PARTIAL EXCERPT ONLY")
+                && out.contains("102\t    let _ = \"needle café\";"),
+            "{out}"
+        );
         assert!(out.contains("fn helper()"), "{out}");
         assert!(out.len() <= 2000, "{out}");
     }
