@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "description": "Held-out synthetic task-first benchmark. Each run starts from a fresh copy of workspace/; only present prompt to agent, never oracle/.",
+  "tasks": [
+    {
+      "id": "invalid-quota",
+      "prompt": "Fix a reported request quota regression. When a caller explicitly requests a quota outside 1..=64, the operation currently succeeds using the default instead of reporting 'explicit quota must be in 1..=64'. Reject invalid explicit quotas; preserve valid boundaries, absence of an override, and invalid-default precedence. Preserve the existing public API and test the change.",
+      "oracle_file": "quota.rs",
+      "acceptance": ["invalid_explicit_overrides_are_rejected", "valid_boundaries_and_invalid_default_keep_semantics"]
+    },
+    {
+      "id": "retry-state-report",
+      "prompt": "Fix failed-job retry behavior and the queue report. A retry is legal only for a failed job; each successful retry must increment the job's attempt number and clear its stale failure reason. Add a public retried count to the existing queue summary: the number of distinct jobs that have retried at least once, regardless of current status. Repeated retries of one job must not double-count it. Keep other transitions and counters unchanged; test the behavior.",
+      "oracle_file": "retry.rs",
+      "acceptance": ["retry_updates_job_and_report_without_double_counting", "report_counts_distinct_retried_jobs"]
+    },
+    {
+      "id": "default-settings",
+      "prompt": "Apply an operations policy change: the default history retention is now 7 days and the default worker timeout is now 25 seconds. Synchronize the service's configuration source and the operations documentation. Preserve explicit overrides and independent legacy archive settings. Test effective defaults and overrides.",
+      "oracle_file": "settings.rs",
+      "acceptance": ["effective_defaults_and_independent_overrides", "operations_documentation_matches_configuration"]
+    }
+  ]
+}
