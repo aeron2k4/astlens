@@ -2370,7 +2370,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Discover source with queries [{query,dir?,kind?,mode?}]. Mode symbol (default) for names, text/regex for exact clues including config keys/docs (group variants), task for vague code symptoms. Scope dir; max_tokens 2000–4000, limit 2–3. If a candidate identifies a small file, read_file_pruned once for full context or batch exact symbols; avoid speculative repeated searches. Reuse source, edit when sufficient. 1–8 queries, limit default 3/max 5; per-query errors, unauthorized scopes fail closed. Candidates and optional include_references are not semantic bindings.",
+        description = "Discover source with queries [{query,dir?,kind?,mode?}]. Mode symbol (default) for names, text/regex for exact clues including config keys/docs (group variants), task for vague code symptoms. Scope dir; max_tokens 2000–4000, limit 2–3. If a candidate identifies a small file, read_file_pruned once for full context or batch exact symbols; avoid speculative repeated searches. Reuse source, edit when sufficient. 1–8 queries, limit default 3/max 5; per-query errors, unauthorized scopes fail closed. Unique exact symbol queries include bounded same-file related definitions (include_related=false disables; true extends other modes). Related candidates and optional include_references are syntax-only, not semantic bindings.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
