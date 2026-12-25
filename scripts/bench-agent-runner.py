@@ -86,6 +86,11 @@ def spans(tool, args, output):
         nums = [int(n) for n in re.findall(r"(?m)^(\d+)\t", output)]
         if nums:
             return [{"path": args["path"], "start": min(nums), "end": max(nums)}]
+    if tool in {"read_symbol", "read_symbols", "get_context"}:
+        found = []
+        for path, lo, hi in re.findall(r"(?m)^// ([^:\n]+):(\d+)-(\d+) \[", output):
+            found.append({"path":path,"start":int(lo),"end":int(hi)})
+        return found or None
     if tool == "search_text":
         found = []
         for path, line in re.findall(r"(?m)^([^:\n]+):(\d+): ", output):
