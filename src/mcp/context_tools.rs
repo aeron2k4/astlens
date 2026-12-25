@@ -1730,6 +1730,134 @@ mod tests {
     }
 
     #[test]
+    fn context_literal_groups_repeated_hits_and_keeps_implementation_and_test() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        fs::write(
+            dir.join("a.rs"),
+            "fn reject_request() {\n    let _ = \"request timed out\";\n    let _ = \"request timed out\";\n    let _ = \"request timed out\";\n}\nfn report_error() { let _ = \"request timed out\"; }",
+        ).unwrap();
+        fs::write(
+            dir.join("b.rs"),
+            "fn send_status() { let _ = \"request timed out\"; }",
+        ).unwrap();
+        fs::create_dir(dir.join("tests")).unwrap();
+        fs::write(
+            dir.join("tests/request.rs"),
+            "fn test_timeout() { assert_eq!(message(), \"request timed out\"); }",
+        ).unwrap();
+        let ws = Workspace::new(dir).unwrap();
+        let args = serde_json::json!({"queries":[{"mode":"text","query":"request timed out"}],"limit":3,"max_tokens":1200});
+        let out = search(&ws, args.clone());
+        assert_eq!(out.matches("fn reject_request()").count(), 1, "{out}");
+        assert!(out.contains("matched line(s) 2, 3, 4"), "{out}");
+        assert!(out.contains("fn send_status()") && out.contains("fn test_timeout()"), "{out}");
+        assert!(out.contains("test-like tests/request.rs"), "{out}");
+        assert!(out.contains("4 candidate(s)") && out.contains("1 additional candidates omitted"), "{out}");
+        assert_eq!(out, search(&ws, args));
+        let short = search(
+            &ws,
+            serde_json::json!({"queries":[{"mode":"regex","query":"request timed o.t"}],"limit":2}),
+        );
+        assert!(short.contains("fn reject_request()") && short.contains("fn test_timeout()"), "{short}");
+    }
+
+    #[test]
+    fn context_text_candidates_on_same_physical_line_remain_distinct() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("same.rs"),
+            "fn alpha() { marker(); } fn beta() { marker(); }",
+        ).unwrap();
+        let ws = Workspace::new(root.path()).unwrap();
+        let out = search(
+            &ws,
+            serde_json::json!({"queries":[{"mode":"text","query":"marker","dir":"same.rs"}],"limit":2}),
+        );
+        assert!(out.contains("2 candidate(s)"), "{out}");
+        assert_eq!(out.matches("fn alpha()").count(), 1, "{out}");
+        assert_eq!(out.matches("fn beta()").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn context_overlapping_plain_windows_do_not_repeat_numbered_lines() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("config.txt"),
+            "one\ntwo\nthree\nfirst-marker\nfive\nsix\nsecond-marker\neight\nnine\nten\neleven\n",
+        ).unwrap();
+        let ws = Workspace::new(root.path()).unwrap();
+        let out = search(
+            &ws,
+            serde_json::json!({"queries":[
+                {"mode":"text","query":"first-marker"},
+                {"mode":"text","query":"second-marker"}
+            ]}),
+        );
+        assert_eq!(out.matches("4\tfirst-marker").count(), 1, "{out}");
+        assert_eq!(out.matches("7\tsecond-marker").count(), 1, "{out}");
+        assert!(out.contains("8\teight") && out.contains("10\tten"), "{out}");
+        assert!(out.contains("matched line(s) 4") && out.contains("matched line(s) 7"), "{out}");
+    }
+
+    #[test]
+    fn context_text_large_definition_keeps_exact_match_excerpt_and_other_file() {
+        let root = tempfile::tempdir().unwrap();
+        let before = "    let filler = 1234567890;\n".repeat(100);
+        fs::write(
+            root.path().join("a.rs"),
+            format!("fn massive() {{\n{before}    let _ = \"needle café\";\n{before}}}"),
+        ).unwrap();
+        fs::write(
+            root.path().join("b.rs"),
+            "fn helper() { let _ = \"needle café\"; }",
+        ).unwrap();
+        let ws = Workspace::new(root.path()).unwrap();
+        let out = search(
+            &ws,
+            serde_json::json!({"queries":[{"mode":"text","query":"needle café"}],"limit":2,"max_tokens":500}),
+        );
+        assert!(out.contains("PARTIAL EXCERPT ONLY") && out.contains("102\t    let _ = \"needle café\";"), "{out}");
+        assert!(out.contains("fn helper()"), "{out}");
+        assert!(out.len() <= 2000, "{out}");
+    }
+
+    #[test]
+    fn context_coverage_is_containment_and_digest_aware() {
+        let mut out = ContextOutput::new(Some(1000));
+        let path = Path::new("context.rs");
+        let first = content_digest(b"old generation");
+        let second = content_digest(b"new generation");
+        out.mark(path, first, 10, 80);
+        assert!(out.covered(path, &first, 12, 60));
+        assert!(!out.covered(path, &first, 9, 80));
+        assert!(!out.covered(path, &first, 10, 81));
+        assert!(!out.covered(path, &second, 10, 80));
+        assert!(!out.covered(Path::new("different.rs"), &first, 12, 60));
+    }
+
+    #[test]
+    fn context_text_symbol_grouping_work_cap_falls_back_to_lines() {
+        let (root, ws) = fixture();
+        let path = root.path().join("a.rs");
+        let file = ws.context_snapshot(&ws.root_state(), &path).unwrap();
+        let mut visits = MAX_TEXT_SYMBOL_VISITS;
+        let (groups, partial) = group_text_hits(
+            &file.source,
+            &path,
+            Path::new("a.rs"),
+            content_digest(file.source.as_bytes()),
+            [file.source.find("café").unwrap()],
+            Some(&file.parsed),
+            &mut visits,
+        );
+        assert!(partial);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(visits, MAX_TEXT_SYMBOL_VISITS);
+        assert!(groups[0].text.as_ref().unwrap().symbol_span.is_none());
+    }
+
+    #[test]
     fn context_root_revision_and_truncation_are_explicit() {
         let (root, mut ws) = fixture();
         ws.max_files = 1;
