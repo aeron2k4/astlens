@@ -2370,7 +2370,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Locate and read relevant source in one call. Choose mode symbol for precise names (default), text for exact error strings/literals, regex for patterns, task for vague symptoms without precise clues. Group implementation and test clues with queries [{query,dir?,kind?,mode?}], narrow dir, max_tokens 2000–4000, limit 2–3. Reuse exact bodies/excerpts; edit when sufficient, or batch only missing definitions with read_symbols. 1–8 queries, default 3 candidates each (max 5). Invalid dir/kind/pattern statuses are per query; unauthorized scopes fail closed. Candidates are not semantic bindings; optional include_references adds syntax-only locators.",
+        description = "Discover source with queries [{query,dir?,kind?,mode?}]. Mode symbol (default) for names, text/regex for exact clues including config keys/docs (group variants), task for vague code symptoms. Scope dir; max_tokens 2000–4000, limit 2–3. If a candidate identifies a small file, read_file_pruned once for full context or batch exact symbols; avoid speculative repeated searches. Reuse source, edit when sufficient. 1–8 queries, limit default 3/max 5; per-query errors, unauthorized scopes fail closed. Candidates and optional include_references are not semantic bindings.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2502,7 +2502,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Read a file within a soft token estimate (roughly 4 bytes/token), eliding bodies then falling back to an outline or truncation. Requested keep bodies stay intact and may exceed the budget; overflow is reported.",
+        description = "Read a known file: full text if it fits a soft estimate (roughly 4 bytes/token), else elide bodies, outline or truncate. Prefer one read for a small file needing several definitions or broader context after an excerpt. Requested keep bodies may exceed budget; overflow is reported.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2706,10 +2706,9 @@ impl ServerHandler for AstLens {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Task-first code navigation. For coding tasks, retrieve enough exact source to edit, not an inventory of everything. Known path/name pairs: batch read_symbols (read_symbol for one). Precise name, error string or pattern: get_context symbol/text/regex searches and reads together. Vague symptom without precise clues: get_context task. Group related implementation and test clues; narrow dir, start with max_tokens 2000–4000 and limit 2–3. \
-                 After 2–3 retrieval calls, reassess: if evidence is sufficient, make the change and test it; otherwise identify the specific missing fact and batch a focused follow-up. This is a checkpoint, not a cap. Reuse exact returned bodies/excerpts; reread only changed source or a specific missing span. Avoid search_text/read_lines loops: use these for raw matches or known missing ranges only. \
-                 Use codebase_map only for unfamiliar architecture, get_file_outline/search_symbols for inventory, read_file_pruned for a large file. find_definition offers experimental exact-position Rust definitions with configured trust; find_references reports symbol uses. \
-                 Replace a whole definition with replace_symbol (expected_source rejects stale edits), add one with insert_symbol, or use replace_text/replace_lines with exact existing source. Never guess from partial or ambiguous results. changed_symbols summarizes git diffs. Read tools also open permitted absolute dependency paths (package caches, toolchain sources, system headers).",
+                "Task-first code navigation. Retrieve enough exact source to edit. Known small file needing several definitions or broader context: read_file_pruned once (full text if it fits). Known path/name pairs: batch read_symbols, read_symbol for one. Unknown location: get_context symbol for names, text/regex for exact clues including config/docs (group distinctive key/value variants), task only for vague code symptoms. Group implementation and test clues; narrow dir, start with max_tokens 2000–4000 and limit 2–3. \
+                 After 2–3 retrieval calls, reassess: if evidence is sufficient, make the change and test it; otherwise identify the missing fact and switch to focused retrieval. This is a checkpoint, not a cap. When results identify the file but omit a type/method, read the small file once or batch exact definitions instead of guessing more names. Reuse source; avoid search_text/read_lines loops and overlapping reads. Search_text for raw matches, read_lines for known missing ranges, codebase_map only for unfamiliar architecture. \
+                 Use exact source with replace_symbol (expected_source), replace_text, replace_lines or insert_symbol. Never guess from partial/ambiguous results. Read tools allow permitted absolute dependency paths.",
             )
     }
 }

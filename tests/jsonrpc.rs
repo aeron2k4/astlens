@@ -128,6 +128,8 @@ async fn mcp_session_over_jsonrpc() {
     for phrase in [
         "Task-first code navigation",
         "After 2–3 retrieval calls, reassess",
+        "including config/docs",
+        "read the small file once or batch exact definitions",
         "if evidence is sufficient, make the change and test it",
         "checkpoint, not a cap",
         "Avoid search_text/read_lines loops",
@@ -143,6 +145,8 @@ async fn mcp_session_over_jsonrpc() {
     for (name, phrase) in [
         ("get_context", "edit when sufficient"),
         ("read_symbols", "retrieve only missing evidence"),
+        ("read_file_pruned", "Prefer one read for a small file"),
+        ("get_context", "including config keys/docs"),
         ("search_text", "Fallback for raw"),
         ("read_lines", "Fallback for a known line range"),
         ("codebase_map", "not a prerequisite for targeted edits"),
