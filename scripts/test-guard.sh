@@ -465,14 +465,14 @@ for runner in "bash $GUARD" "$BIN guard"; do
       printf 'FAIL batch read tool names (%s/%s): %s\n' "$runner" "$opencode" "$reason"; fail=1
     fi
     case "$reason" in
-      *"read_symbols for known symbols across files;"*"get_context symbol/text/regex"*"optional task mode"*"max_tokens 2000–4000"*) ;;
+      *"read_symbols for known symbols across files;"*"get_context symbol/text/regex"*"optional task mode"*"max_tokens 2000–4000"*"after 2–3 retrieval calls reassess"*"edit and test when sufficient"*"not a cap"*) ;;
       *) printf 'FAIL batch read hint (%s/%s): %s\n' "$runner" "$opencode" "$reason"; fail=1 ;;
     esac
     reason=$(jq -n --arg c "$WS" \
       '{tool_name: "Grep", cwd: $c, tool_input: {pattern: "main", glob: "*.rs"}}' |
       ASTLENS_OPENCODE=$opencode $runner | jq -r '.hookSpecificOutput.permissionDecisionReason // empty')
     case "$reason" in
-      *"${prefix}get_context"*) ;;
+      *"${prefix}get_context"*"search_text for raw matches only"*"Avoid search/read loops"*) ;;
       *) printf 'FAIL context search hint (%s/%s): %s\n' "$runner" "$opencode" "$reason"; fail=1 ;;
     esac
   done
@@ -490,7 +490,7 @@ agy_verdict() {
 out=$(agy_verdict read_file "{\"Path\": \"$WS/src/main.rs\"}")
 [ "$(jq -r '.decision' <<<"$out")" = "deny" ] || { printf 'FAIL agy whole read: %s\n' "$out"; fail=1; }
 case "$(jq -r '.reason' <<<"$out")" in
-  *call_mcp_tool*read_symbols*get_context*"optional task mode"*"max_tokens 2000–4000"*) ;;
+  *call_mcp_tool*read_symbols*get_context*"optional task mode"*"max_tokens 2000–4000"*"after 2–3 retrieval calls reassess"*"edit and test when sufficient"*"not a cap"*) ;;
   *) printf 'FAIL agy reason: %s\n' "$out"; fail=1 ;;
 esac
 

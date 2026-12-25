@@ -39,13 +39,14 @@ const AGY_AGENTS_MD: &str = "\
 
 When exploring, reading, or editing source code inside the workspace, prefer the `astlens` MCP server tools (`call_mcp_tool` with `ServerName: \"astlens\"`, reading `<appDataDir>/mcp/astlens/<tool>.json` once when needed) over `read_file` and `grep`/`rg`:
 
-- `read_symbols`: batch known path/name pairs across files; `read_symbol` for a single definition. Reuse returned code rather than requesting another outline or body. Narrow missing, ambiguous or budget-limited results; do not guess.
-- `get_context`: search and read together for precise symbol names or literal/regex clues in symbol/text/regex mode. Optional mode `task` helps with unfamiliar symptoms lacking precise clues; not required for simple repairs. Narrow with `dir`, start with `max_tokens` 2000–4000 and `limit` 2–3. Reuse exact bodies or clearly labeled excerpts for edits; batch needed definitions with `read_symbols`.
-- `codebase_map` only for unfamiliar architecture, with `focus` around the task. Use `get_file_outline` or `search_symbols` when only an inventory is needed; `read_lines` when a precise line range is known.
+- Known path/name pairs: batch `read_symbols` across files; `read_symbol` for one definition.
+- Unknown location: `get_context` searches and reads together. Mode `symbol` for names, `text` for exact error strings/literals, `regex` for patterns, `task` for vague symptoms without precise clues. Group implementation and test clues; narrow `dir`, start with `max_tokens` 2000–4000 and `limit` 2–3.
+- For coding tasks, after 2–3 retrieval calls reassess: edit and test when evidence is sufficient; otherwise batch the specific missing evidence. This is a checkpoint, not a cap. Reuse exact bodies/excerpts; reread only changed source or a missing span. Do not guess from partial or ambiguous results.
+- `codebase_map` only for unfamiliar architecture, with `focus` around the task. `get_file_outline`/`search_symbols` for inventory; `search_text` for raw matches; `read_lines` for known missing ranges. Avoid search/read loops.
 - `replace_symbol` / `insert_symbol`: rewrite, delete, or add a whole symbol without another full-file read. Pass `expected_source` from the returned exact source to `replace_symbol` to reject stale edits.
 - `replace_text` / `replace_lines`: exact snippet or line-range edits with tree-sitter syntax validation; do not edit code with python/perl/sed scripts.
 - `read_file_pruned`: read a large file within a token budget (`keep` preserves named symbols).
-- `find_references`: AST token references skipping comments and strings; `search_text` instead of `grep`/`rg` (`.gitignore`-aware, reports enclosing symbol).
+- `find_references`: AST token references skipping comments and strings.
 - `changed_symbols` and `git_status`: symbol-level git diff and working tree status.
 - Read tools accept permitted absolute dependency paths (`~/.cargo/registry/src`, `~/.rustup/toolchains`, `/usr/include`); edits stay inside the workspace.
 
@@ -63,7 +64,7 @@ fn agy_plugin_json() -> Result<String> {
         "repository": env!("CARGO_PKG_REPOSITORY"),
         "suggestedPrompts": [
             "Use codebase_map to summarize the core modules of this repository",
-            "Batch known definitions with read_symbols; get_context for precise clues, optional task mode for unfamiliar symptoms",
+            "Use get_context for the error or symptom, batch missing definitions, then edit and test",
             "Inspect modified definitions with changed_symbols before reviewing the diff"
         ]
     });
@@ -108,13 +109,14 @@ const MEMORY_END: &str = "<!-- astlens:end -->";
 const MEMORY_TEXT: &str = "\
 # Code navigation
 When exploring or reading source code, prefer the astlens MCP tools over Read/Grep:
-- `read_symbols` for known path/name pairs across files; `read_symbol` for a single definition. Reuse returned code; narrow missing, ambiguous or budget-limited results rather than guessing or reading everything again.
-- `get_context` to search and read together for precise symbol names or literal/regex clues in symbol/text/regex mode. Optional mode `task` helps with unfamiliar symptoms lacking precise clues; not required for simple repairs. Narrow with `dir`, start with `max_tokens` 2000–4000 and `limit` 2–3. Reuse exact bodies or labeled excerpts; optional references are syntax-only.
-- `codebase_map` only for unfamiliar architecture, with `focus` around the task. Use `get_file_outline` or `search_symbols` for inventory only, `read_lines` for a known line range.
+- Known path/name pairs: batch `read_symbols` across files; `read_symbol` for one definition.
+- Unknown location: `get_context` searches and reads together. Mode `symbol` for names, `text` for exact error strings/literals, `regex` for patterns, `task` for vague symptoms without precise clues. Group implementation and test clues; narrow `dir`, start with `max_tokens` 2000–4000 and `limit` 2–3.
+- For coding tasks, after 2–3 retrieval calls reassess: edit and test when evidence is sufficient; otherwise batch the specific missing evidence. This is a checkpoint, not a cap. Reuse exact bodies/excerpts; reread only changed source or a missing span. Do not guess from partial or ambiguous results.
+- `codebase_map` only for unfamiliar architecture, with `focus` around the task. `get_file_outline`/`search_symbols` for inventory; `search_text` for raw matches; `read_lines` for known missing ranges. Avoid search/read loops.
 - `replace_symbol` to rewrite or delete a whole function/class, `insert_symbol` to add one; no redundant Read needed. Pass `expected_source` from the returned exact source to reject stale replacements.
 - `replace_text` for any other change (an import, a few lines, several spots in one file): exact old text, which must occur once, and its replacement; reuse already-returned exact text. `replace_lines` to replace a line range, passing the lines as they are now. Do not edit code with a python/perl/sed script.
 - `read_file_pruned` when a whole file is needed but may be large.
-- `find_references` to see where a symbol is used; `search_text` instead of Grep.
+- `find_references` to see where a symbol is used.
 - `changed_symbols` to see which symbols a diff touches before reading it.
 - Read tools can open dependency sources by permitted absolute path (e.g. ~/.cargo/registry/src, ~/.rustup/toolchains, /usr/include); edits stay inside the workspace.
 Use Read/Grep for non-code files or when astlens fails.
@@ -124,13 +126,14 @@ Load the tools with ToolSearch (\"select:mcp__astlens__...\") if they are deferr
 const OPENCODE_MEMORY_TEXT: &str = "\
 # Code navigation
 When exploring or reading source code, prefer the astlens MCP tools over read/grep:
-- `astlens_read_symbols` for known path/name pairs across files; `astlens_read_symbol` for a single definition. Reuse returned code; narrow missing, ambiguous or budget-limited results rather than guessing or reading everything again.
-- `astlens_get_context` to search and read together for precise symbol names or literal/regex clues in symbol/text/regex mode. Optional mode `task` helps with unfamiliar symptoms lacking precise clues; not required for simple repairs. Narrow with `dir`, start with `max_tokens` 2000–4000 and `limit` 2–3. Reuse exact bodies or labeled excerpts; optional references are syntax-only.
-- `astlens_codebase_map` only for unfamiliar architecture, with `focus` around the task. Use `astlens_get_file_outline` or `astlens_search_symbols` for inventory only, `astlens_read_lines` for a known line range.
+- Known path/name pairs: batch `astlens_read_symbols` across files; `astlens_read_symbol` for one definition.
+- Unknown location: `astlens_get_context` searches and reads together. Mode `symbol` for names, `text` for exact error strings/literals, `regex` for patterns, `task` for vague symptoms without precise clues. Group implementation and test clues; narrow `dir`, start with `max_tokens` 2000–4000 and `limit` 2–3.
+- For coding tasks, after 2–3 retrieval calls reassess: edit and test when evidence is sufficient; otherwise batch the specific missing evidence. This is a checkpoint, not a cap. Reuse exact bodies/excerpts; reread only changed source or a missing span. Do not guess from partial or ambiguous results.
+- `astlens_codebase_map` only for unfamiliar architecture, with `focus` around the task. `astlens_get_file_outline`/`astlens_search_symbols` for inventory; `astlens_search_text` for raw matches; `astlens_read_lines` for known missing ranges. Avoid search/read loops.
 - `astlens_replace_symbol` to rewrite or delete a whole function/class, `astlens_insert_symbol` to add one; no redundant read needed. Pass `expected_source` from the returned exact source to reject stale replacements.
 - `astlens_replace_text` for any other change (an import, a few lines, several spots in one file): exact old text, which must occur once, and its replacement; reuse already-returned exact text. `astlens_replace_lines` to replace a line range, passing the lines as they are now. Do not edit code with a python/perl/sed script.
 - `astlens_read_file_pruned` when a whole file is needed but may be large.
-- `astlens_find_references` to see where a symbol is used; `astlens_search_text` instead of grep.
+- `astlens_find_references` to see where a symbol is used.
 - `astlens_changed_symbols` to see which symbols a diff touches before reading it.
 - Read tools can open dependency sources by permitted absolute path (e.g. ~/.cargo/registry/src, ~/.rustup/toolchains, /usr/include); edits stay inside the workspace.
 Use read/grep for non-code files or when astlens fails.
@@ -1286,6 +1289,10 @@ mod tests {
         assert!(memory.starts_with("mine\n"));
         assert!(memory.contains("`get_context`"));
         assert!(memory.contains("`read_symbols`"));
+        assert!(memory.contains("after 2–3 retrieval calls"));
+        assert!(memory.contains("edit and test when evidence is sufficient"));
+        assert!(memory.contains("checkpoint, not a cap"));
+        assert!(memory.contains("`search_text` for raw matches"));
         assert!(!memory.contains("`astlens_get_context`"));
         assert!(paths.claude_hook.exists());
 
@@ -1353,6 +1360,10 @@ mod tests {
         assert!(memory.contains("astlens_read_symbol"));
         assert!(memory.contains("`astlens_get_context`"));
         assert!(memory.contains("`astlens_read_symbols`"));
+        assert!(memory.contains("after 2–3 retrieval calls"));
+        assert!(memory.contains("edit and test when evidence is sufficient"));
+        assert!(memory.contains("checkpoint, not a cap"));
+        assert!(memory.contains("`astlens_search_text` for raw matches"));
         assert!(!memory.contains("`get_context`"));
 
         remove_opencode_enforcement(&paths).unwrap();
@@ -1548,6 +1559,10 @@ mod tests {
         assert!(memory.contains("read_symbol"));
         assert!(memory.contains("`get_context`"));
         assert!(memory.contains("`read_symbols`"));
+        assert!(memory.contains("after 2–3 retrieval calls"));
+        assert!(memory.contains("edit and test when evidence is sufficient"));
+        assert!(memory.contains("checkpoint, not a cap"));
+        assert!(memory.contains("`search_text` for raw matches"));
         assert!(!memory.contains("`astlens_get_context`"));
     }
 
