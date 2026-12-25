@@ -2018,7 +2018,7 @@ fn decoy() { let _ = "Summary"; }
     #[test]
     fn context_text_symbol_grouping_work_cap_falls_back_to_lines() {
         let (root, ws) = fixture();
-        let path = root.path().join("a.rs");
+        let path = root.path().join("a.rs").canonicalize().unwrap();
         let file = ws.context_snapshot(&ws.root_state(), &path).unwrap();
         let mut visits = MAX_TEXT_SYMBOL_VISITS;
         let (groups, partial) = group_text_hits(
