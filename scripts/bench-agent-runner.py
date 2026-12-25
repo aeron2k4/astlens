@@ -10,9 +10,7 @@ import os
 import pathlib
 import re
 import select
-import shlex
-import socket
-import socketserver
+import uuid
 import subprocess
 import sys
 import time
@@ -171,16 +169,23 @@ class Bench:
 
 def serve(a):
     state=Bench(pathlib.Path(a.root).resolve(),a.binary,pathlib.Path(a.trace),json.loads(pathlib.Path(a.meta).read_text()))
-    class Handler(socketserver.StreamRequestHandler):
-        def handle(self):
-            try:
-                result=state.request(json.loads(self.rfile.readline()))
-            except Exception as e:
-                result={"ok":False,"output":str(e)}
-            self.wfile.write((json.dumps(result,ensure_ascii=False)+"\n").encode())
+    mailbox=pathlib.Path(a.mailbox)
+    mailbox.mkdir(mode=0o700,exist_ok=False)
     try:
-        with socketserver.UnixStreamServer(a.socket,Handler) as server:
-            server.serve_forever(poll_interval=.1)
+        while True:
+            for request in sorted(mailbox.glob("*.request")):
+                try:
+                    result=state.request(json.loads(request.read_text()))
+                except Exception as e:
+                    result={"ok":False,"output":str(e)}
+                response=request.with_suffix(".response")
+                temp=response.with_suffix(".tmp")
+                temp.write_text(json.dumps(result,ensure_ascii=False))
+                temp.rename(response)
+                request.unlink()
+            if state.finished:
+                break
+            time.sleep(.025)
     finally:
         state.mcp.close()
         state.trace.close()
@@ -192,21 +197,31 @@ def client(a):
         req={"op":"mcp","tool":a.name,"args":json.loads(a.payload)}
     else:
         req={"op":"shell","kind":a.name,"command":a.payload}
-    with socket.socket(socket.AF_UNIX) as sock:
-        sock.connect(a.socket)
-        sock.sendall((json.dumps(req)+"\n").encode())
-        response=json.loads(sock.makefile("rb").readline())
-    print(response["output"])
-    return 0 if response["ok"] else 1
+    mailbox=pathlib.Path(a.mailbox)
+    name=uuid.uuid4().hex
+    temp=mailbox/(name+".tmp")
+    request=mailbox/(name+".request")
+    response=mailbox/(name+".response")
+    temp.write_text(json.dumps(req))
+    temp.rename(request)
+    deadline=time.monotonic()+150
+    while time.monotonic()<deadline:
+        if response.exists():
+            result=json.loads(response.read_text())
+            response.unlink()
+            print(result["output"])
+            return 0 if result["ok"] else 1
+        time.sleep(.025)
+    raise TimeoutError("benchmark coordinator did not respond")
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     sub=p.add_subparsers(dest="mode",required=True)
     s=sub.add_parser("serve")
-    for x in ("root","binary","trace","meta","socket"):
+    for x in ("root","binary","trace","meta","mailbox"):
         s.add_argument("--"+x,required=True)
     c=sub.add_parser("call")
-    c.add_argument("socket")
+    c.add_argument("mailbox")
     c.add_argument("operation",choices=("start","done","tools","mcp","shell"))
     c.add_argument("name",nargs="?")
     c.add_argument("payload",nargs="?")
