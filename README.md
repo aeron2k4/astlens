@@ -302,6 +302,7 @@ lexical term rarity within the scanned scope, compound identifier anchors,
 path/name affinity and co-occurrence in signatures and bodies. Invalid directory,
 kind or regex errors are reported individually; valid sibling queries continue,
 while unauthorized scopes or root changes fail closed. This is heuristic, not semantic binding or root-cause proof.
+Literal/regex hits inside the same verified definition are grouped, with bounded match-line evidence. Distinct files and matching test-like regions can share the result budget rather than crowding each other out. Plain-text windows are merged where they overlap.
 Candidates are bounded and large definitions return **explicitly labeled
 partial excerpts** with exact numbered source, signature and full declaration
 range. Reuse an exact excerpt for `replace_text` or batch any missing exact
