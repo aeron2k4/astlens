@@ -3,6 +3,8 @@
 use super::*;
 use crate::index::cache::CachedFile;
 use crate::index::worktree::WorktreeRoot;
+#[path = "context_related.rs"]
+mod related;
 #[path = "context_task.rs"]
 mod task;
 use task::{
@@ -377,6 +379,12 @@ pub struct GetContextParams {
     /// Include bounded syntax-only identifier evidence in selected files.
     #[serde(default)]
     pub include_references: bool,
+    /// Include a bounded same-file neighbourhood of selected definitions.
+    /// Defaults on for a unique exact (including case-insensitive exact)
+    /// symbol match. Set false for primary matches only, or true to extend
+    /// text/regex/task context too. No cross-file search or semantic resolution.
+    #[serde(default)]
+    pub include_related: Option<bool>,
 }
 
 enum Matcher {
@@ -1448,6 +1456,8 @@ impl Workspace {
         }
 
         let mut out = ContextOutput::new(params.max_tokens);
+        let mut related_groups = Vec::new();
+        let mut related_limited = false;
         for (i, (query, mut search)) in params.queries.iter().zip(searches).enumerate() {
             self.ensure_context_root(&state)?;
             if let Matcher::Invalid(reason) = search.matcher {
@@ -1463,6 +1473,11 @@ impl Workspace {
             }
             search.finalize_task(limit);
             search.finalize_text(limit);
+            let include_related = params.include_related.unwrap_or_else(|| {
+                matches!(search.matcher, Matcher::Symbol(_))
+                    && search.matches == 1
+                    && search.best.first().is_some_and(|c| c.score <= 1)
+            });
             self.ensure_context_root(&state)?;
             if !out.note(format!(
                 "// query {:?}: {}{} candidate(s){}\n",
@@ -1560,6 +1575,25 @@ impl Workspace {
                         if params.include_references && included {
                             out.references(file, sym, &display);
                         }
+                        // Collect only the top selected seed in each query,
+                        // while its exact snapshot is available. Render
+                        // related bodies after all primary evidence so that
+                        // optional context cannot displace requested matches.
+                        if included && include_related && ordinal == 0 {
+                            if related_groups.len() < related::MAX_RELATED_SEEDS
+                                && Instant::now() < deadline
+                            {
+                                related_groups.push(related::RelatedGroup::collect(
+                                    &candidate.path,
+                                    candidate.digest,
+                                    file,
+                                    sym,
+                                    deadline,
+                                ));
+                            } else {
+                                related_limited = true;
+                            }
+                        }
                         // A resolved exact symbol already had an explicit
                         // full-body/partial/omitted status; don't repeat it
                         // as a nearby line window when it exceeded budget.
@@ -1601,6 +1635,10 @@ impl Workspace {
                     candidate.line
                 ));
             }
+        }
+        self.append_related(&mut out, &state, related_groups, deadline)?;
+        if related_limited {
+            out.note("… related seed/time limit reached; primary search is separate\n".to_owned());
         }
         self.ensure_context_root(&state)?;
         Ok(out.finish())
@@ -1724,6 +1762,103 @@ mod tests {
             serde_json::json!({"queries":[{"query":"exact","dir":"b.rs"}]}),
         );
         assert!(out.contains("0 candidate(s)"), "{out}");
+    }
+
+    #[test]
+    fn context_related_retry_and_summary_deliver_local_declarations_and_consumers() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("queue.rs"),
+            r#"
+enum State { Failed, Queued }
+struct Job { state: State, attempt: usize }
+struct Queue { jobs: Vec<Job> }
+struct Other;
+impl Other { fn transition(&self) { } }
+fn transition() {}
+impl Queue {
+    fn retry(&mut self) { self.transition(State::Queued); }
+    fn transition(&mut self, state: State) { self.jobs[0].state = state; }
+    fn get(&self) -> Option<&Job> { self.jobs.first() }
+}
+fn decoy() { let _ = "retry State summary"; }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("report.rs"),
+            r#"
+struct Summary { failed: usize }
+fn summarize(queue: &Queue) -> Summary { Summary { failed: queue.jobs.len() } }
+fn decoy() { let _ = "Summary"; }
+"#,
+        )
+        .unwrap();
+        fs::write(root.path().join("external.rs"), "fn unrelated() { }").unwrap();
+        let ws = Workspace::new(root.path()).unwrap();
+        let args = serde_json::json!({"queries":[
+            {"query":"retry"},
+            {"query":"summary"},
+            {"query":"JobStatus"}
+        ],"limit":3,"max_tokens":1600});
+        let out = search(&ws, args.clone());
+        for needle in [
+            "fn retry(&mut self)",
+            "struct Queue",
+            "struct Job",
+            "enum State",
+            "fn transition(&mut self",
+            "struct Summary",
+            "fn summarize(queue:",
+            "get:",
+            "syntax only, not resolved",
+        ] {
+            assert!(out.contains(needle), "missing {needle}: {out}");
+        }
+        for decoy in [
+            "fn decoy()",
+            "fn unrelated()",
+            "fn transition() {}",
+            "Other::transition",
+        ] {
+            assert!(!out.contains(decoy), "unrelated {decoy}: {out}");
+        }
+        assert_eq!(out.matches("struct Summary").count(), 1, "{out}");
+        assert!(out.len() <= 6400, "{out}");
+        let mut exact_only = args;
+        exact_only["include_related"] = serde_json::json!(false);
+        let lean = search(&ws, exact_only);
+        assert!(
+            lean.contains("fn retry(") && lean.contains("struct Summary"),
+            "{lean}"
+        );
+        assert!(
+            !lean.contains("struct Job") && !lean.contains("fn summarize("),
+            "{lean}"
+        );
+    }
+
+    #[test]
+    fn context_related_scope_and_tight_budget_keep_primary_and_no_duplicate() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("a.rs"),
+            "fn target() { helper(); }\nfn helper() { }",
+        )
+        .unwrap();
+        fs::write(root.path().join("b.rs"), "fn helper() { secret(); }").unwrap();
+        let ws = Workspace::new(root.path()).unwrap();
+        let out = search(
+            &ws,
+            serde_json::json!({"queries":[
+            {"query":"target","dir":"a.rs"},
+            {"query":"helper","dir":"a.rs"}
+        ],"max_tokens":256}),
+        );
+        assert!(out.contains("fn target()"), "{out}");
+        assert_eq!(out.matches("fn helper()").count(), 1, "{out}");
+        assert!(!out.contains("secret()"), "{out}");
+        assert!(out.len() <= 1024, "{out}");
     }
 
     #[test]
