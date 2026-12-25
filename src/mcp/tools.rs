@@ -2277,7 +2277,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "List the symbols (functions, classes, structs, ...) defined in a file with their signatures and line ranges. Much cheaper than reading the file.",
+        description = "Inventory only: list symbols defined in a file with signatures and line ranges. For code needed for an edit, prefer read_symbols or get_context rather than outline followed by reads.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2293,7 +2293,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Search symbol definitions by name across the workspace. Returns path:lines, kind, qualified name and signature.",
+        description = "Inventory only: search definitions by name across the workspace. Returns path:lines, kind, qualified name and signature. If you need bodies, get_context mode symbol searches and reads together.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2317,7 +2317,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Map of a codebase for a first look: the symbols the rest of the code uses most (ranked by references between files), with signatures and line ranges, grouped by file, within a token budget. `focus` ranks around given files, directories or identifiers. `mode` defaults to ast; experimental hybrid requires an explicit Rust file or directory focus and only samples a ready, locally configured trusted LSP; it starts at most one bounded background warmup and returns AST immediately if unavailable.",
+        description = "Map of unfamiliar architecture, not a prerequisite for targeted edits: symbols ranked by references between files, with signatures and line ranges, grouped by file, within a token budget. `focus` ranks around given files, directories or identifiers. `mode` defaults to ast; experimental hybrid requires an explicit Rust file or directory focus and only samples a ready, locally configured trusted LSP; it starts at most one bounded background warmup and returns AST immediately if unavailable.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2341,7 +2341,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Return the exact source of one or more symbols (functions, classes, ...) in a file, with line numbers (1 MiB source limit). Pass `name` for one symbol or `names` for up to 20 in one call.",
+        description = "Return complete numbered source for one or more symbols in a file (1 MiB source limit). Pass name or names (up to 20). Batch known symbols across files with read_symbols. Reuse returned source for edits.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2370,7 +2370,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Search and read source together for precise symbol names (default mode symbol), literals (text), or regex patterns. Optional mode task ranks lexical candidates for unfamiliar symptoms without precise clues; it is not required for ordinary repairs. Pass queries [{query,dir?,kind?,mode?}], preferably a narrow dir, max_tokens 2000–4000, limit 2–3. Reuse exact bodies or labeled excerpts; batch needed known definitions with read_symbols. Limits: 1–8 queries, 3 candidates each (limit max 5). Invalid dir/kind/pattern statuses are per query; unauthorized scopes fail closed. Results are candidates, not semantic bindings. Optional include_references adds syntax-only locators in selected files.",
+        description = "Locate and read relevant source in one call. Choose mode symbol for precise names (default), text for exact error strings/literals, regex for patterns, task for vague symptoms without precise clues. Group implementation and test clues with queries [{query,dir?,kind?,mode?}], narrow dir, max_tokens 2000–4000, limit 2–3. Reuse exact bodies/excerpts; edit when sufficient, or batch only missing definitions with read_symbols. 1–8 queries, default 3 candidates each (max 5). Invalid dir/kind/pattern statuses are per query; unauthorized scopes fail closed. Candidates are not semantic bindings; optional include_references adds syntax-only locators.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2386,7 +2386,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Read exact numbered source for a batch of up to 20 symbols across files in one call. Pass items [{path,name,line?}] and a shared max_tokens budget (default 4000). Returns missing/ambiguous/budget statuses and complete bodies that fit. Prefer for known multi-file definitions; start with max_tokens 2000–4000 and increase only if needed.",
+        description = "Read exact numbered source for a batch of up to 20 symbols across files in one call. Pass items [{path,name,line?}] and a shared max_tokens budget (default 4000). Returns missing/ambiguous/budget statuses and complete bodies that fit. Prefer for known multi-file definitions. Start with max_tokens 2000–4000; reuse bodies and retrieve only missing evidence.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2460,7 +2460,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Return lines start..end of a file, numbered, at most 400 lines and 1 MiB per call: for code that is not one definition, such as the line of a compiler error or a search hit. Prefer read_symbol for a whole function or class.",
+        description = "Fallback for a known line range outside a symbol, compiler-error location, or missing exact snippet. Numbered lines start..end, at most 400 lines and 1 MiB. For definitions prefer read_symbols; for search plus source use get_context. Avoid overlapping reads unless source changed.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2593,7 +2593,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Search file contents for a literal string or regex, respecting .gitignore and skipping hidden files unless `dir` names a hidden directory. Returns path:line, the line and the enclosing symbol; `context` adds the lines around each match. Use instead of grep.",
+        description = "Fallback for raw literal/regex matches when get_context is unsuitable, or when only match locations are needed. Respects .gitignore, skips hidden files unless dir names one. Returns path:line and enclosing symbol; context adds surrounding lines. Prefer get_context text/regex if you need source to edit.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2706,14 +2706,10 @@ impl ServerHandler for AstLens {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "AST-aware code navigation. Use read_symbols for known definitions across multiple files in one call, or read_symbol for one definition. For precise symbol names or text clues, use get_context symbol/text/regex to locate and read together. Optional mode task can help with an unfamiliar symptom when precise clues are missing; do not use it automatically for ordinary repairs. Narrow dir, start with max_tokens 2000–4000 and limit 2–3. Reuse returned exact bodies or labeled excerpts; use replace_text for exact snippets and batch any needed missing definitions. Avoid redundant codebase_map, outlines and rereads. Use codebase_map for an unfamiliar architecture, get_file_outline or search_symbols for inventory only, read_lines for a known line range, and read_file_pruned for a large file within a budget. Use find_definition for experimental exact-position Rust definitions with configured trust, find_references to see where a symbol is used and \
-                 search_text instead of grep. To rewrite a whole function or class, use \
-                 replace_symbol (pass expected_source from a prior read to reject stale replacements), and insert_symbol to add one, instead of reading and editing \
-                 the file. For other changes (an import, a few lines, several spots in a file) \
-                 use replace_text with the exact text to replace, or replace_lines with the \
-                 lines as they are now. changed_symbols summarises a git diff by symbol. The \
-                 tools that read also open dependency sources by absolute path (package caches \
-                 such as ~/.cargo/registry/src, toolchain sources, system headers).",
+                "Task-first code navigation. For coding tasks, retrieve enough exact source to edit, not an inventory of everything. Known path/name pairs: batch read_symbols (read_symbol for one). Precise name, error string or pattern: get_context symbol/text/regex searches and reads together. Vague symptom without precise clues: get_context task. Group related implementation and test clues; narrow dir, start with max_tokens 2000–4000 and limit 2–3. \
+                 After 2–3 retrieval calls, reassess: if evidence is sufficient, make the change and test it; otherwise identify the specific missing fact and batch a focused follow-up. This is a checkpoint, not a cap. Reuse exact returned bodies/excerpts; reread only changed source or a specific missing span. Avoid search_text/read_lines loops: use these for raw matches or known missing ranges only. \
+                 Use codebase_map only for unfamiliar architecture, get_file_outline/search_symbols for inventory, read_file_pruned for a large file. find_definition offers experimental exact-position Rust definitions with configured trust; find_references reports symbol uses. \
+                 Replace a whole definition with replace_symbol (expected_source rejects stale edits), add one with insert_symbol, or use replace_text/replace_lines with exact existing source. Never guess from partial or ambiguous results. changed_symbols summarizes git diffs. Read tools also open permitted absolute dependency paths (package caches, toolchain sources, system headers).",
             )
     }
 }
