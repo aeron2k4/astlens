@@ -47,6 +47,31 @@ For each task in `tasks.json`:
    a small sample as statistically significant or a direct MCP-only
    benchmark as an agent-level improvement.
 
+## Instrumented runner
+
+Use a fresh Git checkout of a fixture for each run. Configure separate Cargo
+target directories even when the fixtures share a crate name; reusing one can
+run stale tests from a different arm. A global lock serializes fixture shell
+commands, so one Cargo build/test runs at a time. For example, from a coordinator
+shell (the metadata file contains the schema fields below):
+
+```sh
+CARGO_TARGET_DIR=/tmp/bench-run/target CARGO_BUILD_JOBS=2 \
+  python3 scripts/bench-agent-runner.py serve \
+  --root /tmp/bench-run/repo --binary /path/to/pinned/astlens \
+  --trace /tmp/bench-run/trace.jsonl --meta /tmp/bench-run/meta.json \
+  --mailbox /tmp/bench-run/mailbox
+```
+
+From another shell, issue `call /tmp/bench-run/mailbox start` immediately before
+assigning the agent, then let the agent call `tools`, `mcp TOOL JSON_ARGS` and
+`shell KIND COMMAND` with the same runner. The `done` request stops timing;
+the coordinator appends `run_end` after its independent oracle. The sibling
+`.responses.jsonl` contains actual returned text for fixture-only inspection.
+Treat the fixture as the only allowed scope. This harness assumes cooperative
+agents and a disposable local fixture, not a security boundary for untrusted
+code.
+
 ## Trace format (JSONL schema 1)
 
 Trace recorder must own the timer and collect observations rather than asking
