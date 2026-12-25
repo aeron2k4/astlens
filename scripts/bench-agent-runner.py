@@ -81,20 +81,41 @@ class MCP:
                 self.p.wait()
 
 def spans(tool, args, output):
+    def ranges(path, nums):
+        if not isinstance(path, str) or not path or path.startswith("/") or ".." in pathlib.PurePosixPath(path).parts:
+            return []
+        nums=sorted(set(nums))
+        result=[]
+        for n in nums:
+            if result and n==result[-1]["end"]+1:
+                result[-1]["end"]=n
+            else:
+                result.append({"path":path,"start":n,"end":n})
+        return result
     if tool == "read_lines" and args.get("path"):
-        # Only count actual returned numbered lines; a truncated/error output is not a full read.
         nums = [int(n) for n in re.findall(r"(?m)^(\d+)\t", output)]
-        if nums:
-            return [{"path": args["path"], "start": min(nums), "end": max(nums)}]
+        return ranges(args["path"], nums) or None
     if tool in {"read_symbol", "read_symbols", "get_context"}:
-        found = []
-        for path, lo, hi in re.findall(r"(?m)^// ([^:\n]+):(\d+)-(\d+) \[", output):
-            found.append({"path":path,"start":int(lo),"end":int(hi)})
+        found=[]
+        current_path=None
+        nums=[]
+        for line in output.splitlines():
+            header=re.match(r"^// ([^:]+):\d+-\d+ \[",line)
+            if header:
+                found.extend(ranges(current_path,nums)); nums=[]
+                current_path=header.group(1)
+            elif line.startswith("// query"):
+                found.extend(ranges(current_path,nums)); nums=[]; current_path=None
+            else:
+                match=re.match(r"^(\d+)\t",line)
+                if match and current_path:
+                    nums.append(int(match.group(1)))
+        found.extend(ranges(current_path,nums))
         return found or None
     if tool == "search_text":
-        found = []
-        for path, line in re.findall(r"(?m)^([^:\n]+):(\d+): ", output):
-            found.append({"path":path,"start":int(line),"end":int(line)})
+        found=[]
+        for path,line in re.findall(r"(?m)^([^:\n]+):(\d+): ",output):
+            found.extend(ranges(path,[int(line)]))
         return found or None
     return None
 
@@ -103,6 +124,7 @@ class Bench:
         self.root = root
         self.trace = trace.open("x")
         self.meta = meta
+        self.responses = trace.with_suffix(".responses.jsonl").open("x")
         self.mcp = MCP(binary, root)
         self.started = None
         self.seq = 0
@@ -166,7 +188,9 @@ class Bench:
             output=f"{type(e).__name__}: {e}"
         after=snapshot(self.root)
         read_spans=spans(name,args,output) if op=="mcp" and ok else None
-        self.event("tool_result",id=ident,ok=ok,output_bytes=len(output.encode()),
+        self.responses.write(json.dumps({"id":ident,"output":output},ensure_ascii=False)+"\n")
+        self.responses.flush()
+        self.event("tool_result",id=ident,ok=ok,output_sha256=sha(output.encode()),output_bytes=len(output.encode()),
                    changes=changes(before,after),read_spans=read_spans)
         return {"ok":ok,"output":output}
     def event_time(self):
@@ -194,6 +218,7 @@ def serve(a):
     finally:
         state.mcp.close()
         state.trace.close()
+        state.responses.close()
 
 def client(a):
     if a.operation in ("start","done","tools"):
