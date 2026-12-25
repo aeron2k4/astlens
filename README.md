@@ -279,17 +279,23 @@ means `readOnlyHint: true`. `write` means `readOnlyHint: false`, and
 throughout. `update` is a command, not a tool, and is the only thing that
 does.
 
-### Fewer round trips for coding agents
+### Task-first workflow for coding agents
 
-Choose the smallest operation that returns enough code to act on:
+Choose the smallest operation that returns enough exact source to act on,
+not an inventory of everything:
 
 - When exact paths and symbols are already known, use `read_symbols` to batch
   definitions across files, or `read_symbol` for one definition.
-- For precise names or literal/regex clues, use `get_context` in
-  `symbol`, `text`, or `regex` mode to discover and read together.
-- Optional `get_context` mode `task` helps with unfamiliar, vague symptoms
-  where precise clues are missing. Pass the symptom and distinctive technical
-  keywords; it is not required for ordinary repairs.
+- For precise names, use `get_context` mode `symbol`; for an exact error
+  message or literal, use `text`; for a pattern, use `regex`. Search and read
+  together rather than chaining `search_text` and `read_lines`.
+- For unfamiliar, vague symptoms without precise clues, use `get_context`
+  mode `task`. Pass the symptom and distinctive technical keywords; this is
+  not a required preflight for ordinary repairs.
+- After 2–3 retrieval calls, reassess. If the exact edit site and necessary
+  context are clear, edit and test. Otherwise identify the specific missing
+  fact and batch a focused follow-up. This is a checkpoint, not a call cap;
+  changes spanning many modules may need more investigation.
 
 Task mode ranks AST definitions using
 lexical term rarity within the scanned scope, compound identifier anchors,
@@ -301,7 +307,7 @@ partial excerpts** with exact numbered source, signature and full declaration
 range. Reuse an exact excerpt for `replace_text` or batch any missing exact
 definitions with `read_symbols`; do not reread returned bodies.
 
-Group related precise queries into one request scoped with `dir`.
+Group related implementation and test clues into one request scoped with `dir`.
 Start with `max_tokens` 2000–4000 and `limit` 2–3; increase only when the
 missing evidence matters (the default budget is 4000). Task candidates use at most
 about 700 tokens each. The default query mode is `symbol`; choose `text` for a
@@ -309,13 +315,15 @@ literal or `regex` for a regular expression.
 Task lookup is bounded by file count, scan bytes and a cooperative deadline;
 narrow the scope when search coverage is incomplete.
 
-For example, a precise `get_context` request:
+For example, discover a config parser, an exact error message and relevant
+tests in one request (adjust paths and test names to the repository):
 
 ```json
 {
   "queries": [
     {"query": "parse_config", "mode": "symbol", "dir": "src"},
-    {"query": "invalid configuration", "mode": "text", "dir": "src"}
+    {"query": "invalid configuration", "mode": "text", "dir": "src"},
+    {"query": "parse_config", "mode": "text", "dir": "tests"}
   ],
   "max_tokens": 2000,
   "limit": 2
@@ -341,13 +349,15 @@ Search candidates and optional syntax references are not proof of semantic
 binding. Narrow an ambiguous query or request an exact path/name/line; do
 not assume omitted results mean no matches. Neither tool invokes LSP.
 
-Use `codebase_map` for a first look only when the architecture is unfamiliar
-(with `focus` where available). If you need just an inventory, use
-`search_symbols` or `get_file_outline`; if you want a specific known line range,
-use `read_lines`. Reuse the returned exact source for edits rather than
-asking for another outline or reading the same body again. Keep the existing
-scope and exact-text/stale-write checks; use ordinary tools when needed for
-non-code or unsupported files.
+Use `codebase_map` only when the architecture is unfamiliar (with `focus`).
+Use `search_symbols` or `get_file_outline` for inventory, `search_text` for
+raw matches, and `read_lines` for known missing ranges or snippets outside a
+symbol. These are fallbacks, not steps required before editing. Reuse exact
+source for edits; reread only changed source or specific missing evidence.
+Use `replace_symbol` with a complete body and `expected_source`, or
+`replace_text` with a unique exact snippet from the returned source. Test
+the change. Keep scope and stale-write checks; use ordinary tools when
+needed for non-code or unsupported files.
 
 `replace_symbol` accepts optional `expected_source`: the exact source from
 `read_symbol` (or a complete exact definition returned by a batched/context
