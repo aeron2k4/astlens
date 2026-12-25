@@ -451,15 +451,31 @@ workdir_cmd deny "cat main.rs" "$WS/src"
 workdir_cmd allow "cat main.rs" /tmp
 workdir_cmd allow "cat /etc/x.rs" /
 
-# OpenCode gets its own tool names in the denial reason.
+# Both wrappers recommend the batched tools with the client's own names.
 for runner in "bash $GUARD" "$BIN guard"; do
-  reason=$(jq -n --arg c "$WS" \
-    '{tool_name: "Read", cwd: $c, tool_input: {file_path: "src/main.rs"}}' |
-    ASTLENS_OPENCODE=1 $runner | jq -r '.hookSpecificOutput.permissionDecisionReason // empty')
-  case "$reason" in
-    *astlens_read_symbol*) ;;
-    *) printf 'FAIL OpenCode hint (%s): %s\n' "$runner" "$reason"; fail=1 ;;
-  esac
+  for opencode in 0 1; do
+    prefix=mcp__astlens__
+    if [ "$opencode" = 1 ]; then prefix=astlens_; fi
+    reason=$(jq -n --arg c "$WS" \
+      '{tool_name: "Read", cwd: $c, tool_input: {file_path: "src/main.rs"}}' |
+      ASTLENS_OPENCODE=$opencode $runner | jq -r '.hookSpecificOutput.permissionDecisionReason // empty')
+    # ToolSearch uses qualified names, while its prose may name tools without
+    # the provider prefix. Verify names separately from recommendation order.
+    if [[ "$reason" != *"${prefix}read_symbols"* || "$reason" != *"${prefix}get_context"* ]]; then
+      printf 'FAIL batch read tool names (%s/%s): %s\n' "$runner" "$opencode" "$reason"; fail=1
+    fi
+    case "$reason" in
+      *"read_symbols for known symbols across files;"*"get_context symbol/text/regex"*"config/docs"*"optional task mode"*"max_tokens 2000–4000"*"known small file"*"after 2–3 retrieval calls reassess"*"edit and test when sufficient"*"not a cap"*) ;;
+      *) printf 'FAIL batch read hint (%s/%s): %s\n' "$runner" "$opencode" "$reason"; fail=1 ;;
+    esac
+    reason=$(jq -n --arg c "$WS" \
+      '{tool_name: "Grep", cwd: $c, tool_input: {pattern: "main", glob: "*.rs"}}' |
+      ASTLENS_OPENCODE=$opencode $runner | jq -r '.hookSpecificOutput.permissionDecisionReason // empty')
+    case "$reason" in
+      *"${prefix}get_context"*"config/docs"*"search_text for raw matches only"*"Avoid search/read loops"*) ;;
+      *) printf 'FAIL context search hint (%s/%s): %s\n' "$runner" "$opencode" "$reason"; fail=1 ;;
+    esac
+  done
 done
 
 # Native Rust Antigravity guard tracks workspace root and enforces PreToolUse without python3.
@@ -474,7 +490,7 @@ agy_verdict() {
 out=$(agy_verdict read_file "{\"Path\": \"$WS/src/main.rs\"}")
 [ "$(jq -r '.decision' <<<"$out")" = "deny" ] || { printf 'FAIL agy whole read: %s\n' "$out"; fail=1; }
 case "$(jq -r '.reason' <<<"$out")" in
-  *call_mcp_tool*) ;;
+  *call_mcp_tool*read_symbols*get_context*"optional task mode"*"max_tokens 2000–4000"*"known small file"*"after 2–3 retrieval calls reassess"*"edit and test when sufficient"*"not a cap"*) ;;
   *) printf 'FAIL agy reason: %s\n' "$out"; fail=1 ;;
 esac
 

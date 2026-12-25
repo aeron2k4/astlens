@@ -42,7 +42,16 @@ is Linux-only; profiles and trusted toolchain setup are explicit. The
 existing focused hybrid API remains experimental and does not claim full
 ranking quality or stable semantic navigation.
 
-## v0.13.0 — semantic navigation and context
+## v0.13.0 — task-first agent context
+
+- Batched exact reads, combined discovery/retrieval, grouped literal evidence,
+  bounded same-file related context, and instructions to switch retrieval
+  strategies instead of repeating search/read loops.
+- Measured agent time-to-first-edit, retrieval calls, output context and
+  correctness on frozen paired repair tasks. Larger-repository evaluations
+  remain a gate for broader performance claims.
+
+## Next semantic-navigation milestones (version TBD)
 
 - Use a shared, stable source identity for definition, references and call
   graph. Stabilize the experimental exact-position find_definition; add
@@ -54,11 +63,10 @@ ranking quality or stable semantic navigation.
   bridge; no automatic attachment or extra analyzer by default.
 - Prefer server capabilities over assumptions; add Go and TypeScript
   adapters once Rust lifecycle and correctness are proven.
-- Evaluate bounded, multi-file context bundles against the existing
-  read_symbol(names) workflow. Add a tool only when it reduces real agent
-  calls or tokens without reducing task success.
+- Continue measuring actual agent calls/output context and task completion on
+  held-out real-repository workloads. Keep AST-only as the default.
 
-## v0.14.0 — guarded refactoring
+## Subsequent milestone — guarded refactoring
 
 - Integrate and review the earlier transaction work separately, retaining
   exact source spans, content hashes, bounded preview and syntax checks.

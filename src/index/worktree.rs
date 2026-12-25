@@ -12,7 +12,66 @@ pub(crate) struct WorktreeRoot {
 
 impl WorktreeRoot {
     pub(crate) fn new(root: &Path) -> Option<Self> {
-        let root = root.canonicalize().ok()?;
+        Self::from_canonical(root.canonicalize().ok()?)
+    }
+
+    /// Pin an already-authorized canonical scope without following a later
+    /// symlink substitution of that scope.
+    pub(crate) fn new_canonical(root: &Path) -> Option<Self> {
+        let canonical = root.canonicalize().ok()?;
+        if canonical != root {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, open, openat};
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let origin = open("/", flags, Mode::empty()).ok()?;
+            let relative = canonical.strip_prefix("/").ok()?;
+            if relative.as_os_str().is_empty() {
+                return Some(Self {
+                    root: canonical,
+                    directory: origin,
+                });
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                use rustix::fs::{ResolveFlags, openat2};
+                use rustix::io::Errno;
+                match openat2(
+                    &origin,
+                    relative,
+                    flags,
+                    Mode::empty(),
+                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+                ) {
+                    Ok(directory) => {
+                        return Some(Self {
+                            root: canonical,
+                            directory,
+                        });
+                    }
+                    Err(Errno::NOSYS | Errno::INVAL | Errno::PERM) => {}
+                    Err(_) => return None,
+                }
+            }
+            let mut directory = origin;
+            for part in relative.components() {
+                let Component::Normal(name) = part else {
+                    return None;
+                };
+                directory = openat(&directory, name, flags, Mode::empty()).ok()?;
+            }
+            Some(Self {
+                root: canonical,
+                directory,
+            })
+        }
+        #[cfg(not(unix))]
+        Self::from_canonical(canonical)
+    }
+
+    fn from_canonical(root: PathBuf) -> Option<Self> {
         if !root.is_dir() {
             return None;
         }

@@ -31,6 +31,10 @@ use crate::index::text::{self, TextHit, TextOptions};
 use crate::index::{self, SearchOptions};
 use crate::libraries;
 
+#[path = "context_tools.rs"]
+mod context_tools;
+pub use context_tools::{GetContextParams, ReadSymbolsParams};
+
 const DEFAULT_MAX_TOKENS: usize = 4000;
 const DEFAULT_MAP_TOKENS: usize = 2000;
 const DEFAULT_SEARCH_LIMIT: usize = 50;
@@ -2273,7 +2277,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "List the symbols (functions, classes, structs, ...) defined in a file with their signatures and line ranges. Much cheaper than reading the file.",
+        description = "Inventory only: list symbols defined in a file with signatures and line ranges. For code needed for an edit, prefer read_symbols or get_context rather than outline followed by reads.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2289,7 +2293,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Search symbol definitions by name across the workspace. Returns path:lines, kind, qualified name and signature.",
+        description = "Inventory only: search definitions by name across the workspace. Returns path:lines, kind, qualified name and signature. If you need bodies, get_context mode symbol searches and reads together.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2313,7 +2317,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Map of a codebase for a first look: the symbols the rest of the code uses most (ranked by references between files), with signatures and line ranges, grouped by file, within a token budget. `focus` ranks around given files, directories or identifiers. `mode` defaults to ast; experimental hybrid requires an explicit Rust file or directory focus and only samples a ready, locally configured trusted LSP; it starts at most one bounded background warmup and returns AST immediately if unavailable.",
+        description = "Map of unfamiliar architecture, not a prerequisite for targeted edits: symbols ranked by references between files, with signatures and line ranges, grouped by file, within a token budget. `focus` ranks around given files, directories or identifiers. `mode` defaults to ast; experimental hybrid requires an explicit Rust file or directory focus and only samples a ready, locally configured trusted LSP; it starts at most one bounded background warmup and returns AST immediately if unavailable.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2337,7 +2341,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Return the exact source of one or more symbols (functions, classes, ...) in a file, with line numbers (1 MiB source limit). Pass `name` for one symbol or `names` for up to 20 in one call.",
+        description = "Return complete numbered source for one or more symbols in a file (1 MiB source limit). Pass name or names (up to 20). Batch known symbols across files with read_symbols. Reuse returned source for edits.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2363,6 +2367,38 @@ impl AstLens {
             }
         })
         .await
+    }
+
+    #[tool(
+        description = "Discover source with queries [{query,dir?,kind?,mode?}]. Mode symbol (default) for names, text/regex for exact clues including config keys/docs (group variants), task for vague code symptoms. Scope dir; max_tokens 2000–4000, limit 2–3. If a candidate identifies a small file, read_file_pruned once for full context or batch exact symbols; avoid speculative repeated searches. Reuse source, edit when sufficient. 1–8 queries, limit default 3/max 5; per-query errors, unauthorized scopes fail closed. Unique exact symbol queries include bounded same-file related definitions (include_related=false disables; true extends other modes). Related candidates and optional include_references are syntax-only, not semantic bindings.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_context(
+        &self,
+        Parameters(p): Parameters<GetContextParams>,
+    ) -> Result<String, String> {
+        self.run(move |ws| ws.get_context(&p)).await
+    }
+
+    #[tool(
+        description = "Read exact numbered source for a batch of up to 20 symbols across files in one call. Pass items [{path,name,line?}] and a shared max_tokens budget (default 4000). Returns missing/ambiguous/budget statuses and complete bodies that fit. Prefer for known multi-file definitions. Start with max_tokens 2000–4000; reuse bodies and retrieve only missing evidence.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn read_symbols(
+        &self,
+        Parameters(p): Parameters<ReadSymbolsParams>,
+    ) -> Result<String, String> {
+        self.run(move |ws| ws.read_symbols_batch(&p)).await
     }
 
     #[tool(
@@ -2424,7 +2460,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Return lines start..end of a file, numbered, at most 400 lines and 1 MiB per call: for code that is not one definition, such as the line of a compiler error or a search hit. Prefer read_symbol for a whole function or class.",
+        description = "Fallback for a known line range outside a symbol, compiler-error location, or missing exact snippet. Numbered lines start..end, at most 400 lines and 1 MiB. For definitions prefer read_symbols; for search plus source use get_context. Avoid overlapping reads unless source changed.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2466,7 +2502,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Read a file within a soft token estimate (roughly 4 bytes/token), eliding bodies then falling back to an outline or truncation. Requested keep bodies stay intact and may exceed the budget; overflow is reported.",
+        description = "Read a known file: full text if it fits a soft estimate (roughly 4 bytes/token), else elide bodies, outline or truncate. Prefer one read for a small file needing several definitions or broader context after an excerpt. Requested keep bodies may exceed budget; overflow is reported.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2557,7 +2593,7 @@ impl AstLens {
     }
 
     #[tool(
-        description = "Search file contents for a literal string or regex, respecting .gitignore and skipping hidden files unless `dir` names a hidden directory. Returns path:line, the line and the enclosing symbol; `context` adds the lines around each match. Use instead of grep.",
+        description = "Fallback for raw literal/regex matches when get_context is unsuitable, or when only match locations are needed. Respects .gitignore, skips hidden files unless dir names one. Returns path:line and enclosing symbol; context adds surrounding lines. Prefer get_context text/regex if you need source to edit.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2670,18 +2706,9 @@ impl ServerHandler for AstLens {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "AST-aware code navigation. Start in an unfamiliar codebase with codebase_map, \
-                 which shows the symbols the rest of the code uses most. Prefer get_file_outline \
-                 and search_symbols to locate code, read_symbol to read one or several definitions, read_lines for a range of \
-                 lines such as a compiler error's, and read_file_pruned to read a whole file \
-                 within a token budget. Use find_definition for experimental exact-position Rust definitions with configured trust, find_references to see where a symbol is used and \
-                 search_text instead of grep. To rewrite a whole function or class, use \
-                 replace_symbol (pass expected_source from a prior read to reject stale replacements), and insert_symbol to add one, instead of reading and editing \
-                 the file. For other changes (an import, a few lines, several spots in a file) \
-                 use replace_text with the exact text to replace, or replace_lines with the \
-                 lines as they are now. changed_symbols summarises a git diff by symbol. The \
-                 tools that read also open dependency sources by absolute path (package caches \
-                 such as ~/.cargo/registry/src, toolchain sources, system headers).",
+                "Task-first code navigation. Retrieve enough exact source to edit. Known small file needing several definitions or broader context: read_file_pruned once (full text if it fits). Known path/name pairs: batch read_symbols, read_symbol for one. Unknown location: get_context symbol for names, text/regex for exact clues including config/docs (group distinctive key/value variants), task only for vague code symptoms. Group implementation and test clues; narrow dir, start with max_tokens 2000–4000 and limit 2–3. \
+                 After 2–3 retrieval calls, reassess: if evidence is sufficient, make the change and test it; otherwise identify the missing fact and switch to focused retrieval. This is a checkpoint, not a cap. When results identify the file but omit a type/method, read the small file once or batch exact definitions instead of guessing more names. Reuse source; avoid search_text/read_lines loops and overlapping reads. Search_text for raw matches, read_lines for known missing ranges, codebase_map only for unfamiliar architecture. \
+                 Use exact source with replace_symbol (expected_source), replace_text, replace_lines or insert_symbol. Never guess from partial/ambiguous results. Read tools allow permitted absolute dependency paths.",
             )
     }
 }

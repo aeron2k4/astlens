@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "description": "Second frozen synthetic corpus: archive vault import and retention. Fresh copies for each task/arm; oracle hidden from the agent.",
+  "tasks": [
+    {
+      "id": "manifest-collision",
+      "prompt": "A malformed incoming archive manifest silently replaces an earlier member when the same member appears again, including aliases that normalize to the same member name. The import must reject any duplicate canonical member with the existing 'duplicate archive member: <canonical path>' diagnostic, even if sizes match. Keep member normalization, unique entries, comments and existing invalid-input diagnostics unchanged. Fix and test.",
+      "oracle_file": "manifest_collision.rs",
+      "acceptance": ["aliases_conflict_at_the_import_boundary", "canonical_unique_members_and_existing_validation_are_unchanged"]
+    },
+    {
+      "id": "stale-cleanup-plan",
+      "prompt": "Fix the two-step archive retention cleanup so that a stale plan cannot delete a leased or replaced catalog object. Planning must exclude objects with active leases; at apply time recheck lease activity and the original catalog generation for each candidate. If the object is missing, newly leased or replaced, skip it without reclaiming bytes. Preserve the strict age cutoff and return accurate deletion, skipped and reclaimed-byte counts. Keep existing public entry points working and test both phases.",
+      "oracle_file": "cleanup_stale.rs",
+      "acceptance": ["planning_excludes_live_leases_and_preserves_retention_boundary", "applying_old_plan_checks_new_leases_replacements_and_missing_objects"]
+    },
+    {
+      "id": "incoming-import-policy",
+      "prompt": "Apply the updated installed incoming archive policy: by default cap incoming processing at 2 parallel imports and enable checksum verification. Update the actual configuration source and its operator runbook. Explicit overrides for either field must still work independently, and outgoing export defaults must not change. Test effective settings.",
+      "oracle_file": "import_policy.rs",
+      "acceptance": ["installed_policy_defaults_and_independent_overrides", "configuration_and_operator_runbook_agree"]
+    }
+  ]
+}

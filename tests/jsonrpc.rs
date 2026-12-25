@@ -124,11 +124,37 @@ async fn mcp_session_over_jsonrpc() {
         .await;
     assert_eq!(init["result"]["serverInfo"]["name"], "astlens");
     assert!(init["result"]["capabilities"]["tools"].is_object());
+    let guidance = init["result"]["instructions"].as_str().unwrap();
+    for phrase in [
+        "Task-first code navigation",
+        "After 2–3 retrieval calls, reassess",
+        "including config/docs",
+        "read the small file once or batch exact definitions",
+        "if evidence is sufficient, make the change and test it",
+        "checkpoint, not a cap",
+        "avoid search_text/read_lines loops",
+    ] {
+        assert!(guidance.contains(phrase), "missing guidance: {phrase}");
+    }
     client
         .send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         .await;
 
     let list = client.call(2, "tools/list", json!({})).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    for (name, phrase) in [
+        ("get_context", "edit when sufficient"),
+        ("read_symbols", "retrieve only missing evidence"),
+        ("read_file_pruned", "Prefer one read for a small file"),
+        ("get_context", "including config keys/docs"),
+        ("search_text", "Fallback for raw"),
+        ("read_lines", "Fallback for a known line range"),
+        ("codebase_map", "not a prerequisite for targeted edits"),
+    ] {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.contains(phrase), "{name}: {description}");
+    }
     let mut names: Vec<&str> = list["result"]["tools"]
         .as_array()
         .unwrap()
@@ -143,6 +169,7 @@ async fn mcp_session_over_jsonrpc() {
             "codebase_map",
             "find_definition",
             "find_references",
+            "get_context",
             "get_file_outline",
             "git_status",
             "insert_symbol",
@@ -150,6 +177,7 @@ async fn mcp_session_over_jsonrpc() {
             "read_file_pruned",
             "read_lines",
             "read_symbol",
+            "read_symbols",
             "replace_lines",
             "replace_symbol",
             "replace_text",

@@ -254,7 +254,9 @@ one command that uses the network.
 | `codebase_map`     | The symbols the rest of the code uses most, by file, within `max_tokens`         | read   |
 | `get_file_outline` | Symbols in a file with signatures and line ranges                                | read   |
 | `search_symbols`   | Ranked name search across the workspace (exact > prefix > substring)             | read   |
+| `get_context`      | Rank task symptoms or search symbol/text clues and read relevant definitions in one budgeted response | read   |
 | `read_symbol`      | Exact source of one or more definitions in a file, line-numbered                 | read   |
+| `read_symbols`     | Batch exact definition reads across files with one shared token budget         | read   |
 | `read_lines`       | A line range of a file, line-numbered, at most 400 lines per call                | read   |
 | `replace_symbol`   | Rewrite or delete one definition without reading the file; rejects syntax errors | write  |
 | `replace_text`     | Exact-text edits, each matching once, applied all or none; rejects syntax errors | write  |
@@ -277,8 +279,111 @@ means `readOnlyHint: true`. `write` means `readOnlyHint: false`, and
 throughout. `update` is a command, not a tool, and is the only thing that
 does.
 
+### Task-first workflow for coding agents
+
+Choose the smallest operation that returns enough exact source to act on,
+not an inventory of everything:
+
+- When a known small file contains several relevant definitions, use
+  `read_file_pruned` once with a token budget (full text if it fits). For
+  known path/name pairs, batch `read_symbols`, or `read_symbol` for one.
+- For precise names, use `get_context` mode `symbol`; for an exact error
+  message or literal, use `text`; for a pattern, use `regex`. Use
+  `text`/`regex` first for config/docs and other non-AST data: group distinctive
+  key/value variants rather than passing a vague symptom.
+- Use `get_context` mode `task` for vague **code** symptoms without precise
+  clues. Pass distinctive technical keywords. If results identify the file
+  but omit needed type/method bodies, switch to one small-file read or an
+  exact symbol batch rather than repeatedly guessing names.
+- After 2–3 retrieval calls, reassess. If the exact edit site and necessary
+  context are clear, edit and test. Otherwise identify the specific missing
+  fact and switch to focused retrieval. This is a checkpoint, not a call cap;
+  changes spanning many modules may need more investigation.
+
+Task mode ranks AST definitions using
+lexical term rarity within the scanned scope, compound identifier anchors,
+path/name affinity and co-occurrence in signatures and bodies. Invalid directory,
+kind or regex errors are reported individually; valid sibling queries continue,
+while unauthorized scopes or root changes fail closed. This is heuristic, not semantic binding or root-cause proof.
+Literal/regex hits inside the same verified definition are grouped, with bounded match-line evidence. Distinct files and matching test-like regions can share the result budget rather than crowding each other out. Plain-text windows are merged where they overlap.
+Unique exact symbol queries also return bounded same-file related definitions: referenced local callables and types, owner declarations, and callables mentioning a selected type. This is syntax-only evidence, not semantic resolution. Disable with `include_related: false` or request it in other modes with `include_related: true`.
+Candidates are bounded and large definitions return **explicitly labeled
+partial excerpts** with exact numbered source, signature and full declaration
+range. Reuse an exact excerpt for `replace_text` or batch any missing exact
+definitions with `read_symbols`; do not reread returned bodies.
+
+Group related implementation and test clues into one request scoped with `dir`.
+Start with `max_tokens` 2000–4000 and `limit` 2–3; increase only when the
+missing evidence matters (the default budget is 4000). Task candidates use at most
+about 700 tokens each. The default query mode is `symbol`; choose `text` for a
+literal or `regex` for a regular expression.
+Task lookup is bounded by file count, scan bytes and a cooperative deadline;
+narrow the scope when search coverage is incomplete.
+
+For example, discover a config parser, an exact error message and relevant
+tests in one request (adjust paths and test names to the repository):
+
+```json
+{
+  "queries": [
+    {"query": "parse_config", "mode": "symbol", "dir": "src"},
+    {"query": "invalid configuration", "mode": "text", "dir": "src"},
+    {"query": "parse_config", "mode": "text", "dir": "tests"}
+  ],
+  "max_tokens": 2000,
+  "limit": 2
+}
+```
+
+For configuration or documentation, use literal/regex variants in one call
+rather than task mode. For example, a timeout key may appear in several forms:
+
+```json
+{
+  "queries": [
+    {"query": "(?i)connect[._-]?timeout|CONNECT_TIMEOUT", "mode": "regex"},
+    {"query": "connect timeout", "mode": "text"}
+  ],
+  "max_tokens": 2000,
+  "limit": 3
+}
+```
+
+When discovery points to a small file with several definitions or missing
+type/method context, one `read_file_pruned` with a suitable budget is often
+cheaper than another search. Inspect any elision/overflow notices before edits.
+When the relevant files and names are already known, use `read_symbols`
+instead of separate reads in each file:
+
+```json
+{
+  "items": [
+    {"path": "src/config.rs", "name": "parse_config"},
+    {"path": "src/runtime.rs", "name": "start", "line": 42}
+  ],
+  "max_tokens": 2000
+}
+```
+
+Omit `line` unless needed to identify the declaration by its starting line.
+For both tools, inspect candidate, missing, ambiguity and budget notices.
+Search candidates and optional syntax references are not proof of semantic
+binding. Narrow an ambiguous query or request an exact path/name/line; do
+not assume omitted results mean no matches. Neither tool invokes LSP.
+
+Use `codebase_map` only when the architecture is unfamiliar (with `focus`).
+Use `search_symbols` or `get_file_outline` for inventory, `search_text` for
+raw matches, and `read_lines` for known missing ranges or snippets outside a
+symbol. These are fallbacks, not steps required before editing. Reuse exact
+source for edits; reread only changed source or specific missing evidence.
+Use `replace_symbol` with a complete body and `expected_source`, or
+`replace_text` with a unique exact snippet from the returned source. Test
+the change. Keep scope and stale-write checks; use ordinary tools when
+needed for non-code or unsupported files.
+
 `replace_symbol` accepts optional `expected_source`: the exact source from
-`read_symbol`, without headers or line numbers, including indentation and attached
+`read_symbol` (or a complete exact definition returned by a batched/context
+lookup), without headers or line numbers, including indentation and attached
 comments. A mismatch refuses the write, protecting edits made since that read.
 Without it, the symbol is replaced using its current name and optional start line.
 Edit locks serialize calls within one server process; the pre-write content check

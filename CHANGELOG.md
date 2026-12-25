@@ -3,6 +3,21 @@
 All notable changes to astlens. Versions follow [Semantic Versioning](https://semver.org/).
 Each entry ends with the commits that made it.
 
+## 0.13.0 (2026-12-25)
+
+### Added
+
+- Add AST-only, read-only `read_symbols` for exact multi-file batched symbol reads under a shared token budget, and `get_context` for search plus source retrieval (precise symbol, text, regex, and optional lexical task modes).
+- Group repeated literal/regex matches by verified declaration or bounded nearby range. Deduplicate source across queries, favor diverse files and matching test evidence, and label partial excerpts and incomplete coverage.
+- For unique exact symbol queries, include bounded same-file related types, owner declarations, callable references and consumers; opt out with `include_related: false`. These are syntax-only candidates, not semantic bindings. No additional analyzer starts.
+- Add a task-first agent workflow across MCP instructions, installer and guards: retrieve enough exact source, reassess after 2–3 retrieval calls, use a single small-file read or targeted batch when necessary, and edit/test once enough evidence is available. No hard read cap.
+- Add independent agent repair benchmarks and explicit tool-call trace tooling. On the second frozen three-task synthetic corpus, both arms passed all acceptance tests; pre-edit reads 13→8, total calls 27→21, time to first edit 72.2→66.1 s and elapsed 109.5→99.6 s. Tool-output byte/4 estimate excluding tool discovery decreased 34%; including larger tool schema discovery increased 8%. Small descriptive sample, not a general speed/token guarantee.
+
+### Changed
+
+- Preserve the AST-first default and the existing explicit experimental Rust LSP profiles. Semantic references, semantic rename and change impact remain future work.
+- Keep developer benchmark fixtures and harnesses in the source repository rather than the published crate.
+
 ## 0.12.0 (2026-12-25)
 
 ### Added
