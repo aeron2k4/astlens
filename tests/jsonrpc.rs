@@ -132,7 +132,7 @@ async fn mcp_session_over_jsonrpc() {
         "read the small file once or batch exact definitions",
         "if evidence is sufficient, make the change and test it",
         "checkpoint, not a cap",
-        "Avoid search_text/read_lines loops",
+        "avoid search_text/read_lines loops",
     ] {
         assert!(guidance.contains(phrase), "missing guidance: {phrase}");
     }
